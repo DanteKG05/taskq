@@ -58,6 +58,8 @@ export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
 pytest
 ```
 
+If a local Postgres already uses port 5432, run `TASKQ_PG_PORT=5433 docker compose up -d` and use port 5433 in `DATABASE_URL`.
+
 CI runs the same Postgres 16 image as a service container and sets `TASKQ_REQUIRE_POSTGRES=1`, so the Postgres tests fail instead of skipping if the database is missing there.
 
 Development uses an AI-assisted workflow: a builder agent proposes changes as pull requests, a panel of reviewer agents critiques them, and I set direction, review the discussion, and own the design decisions. See [AGENTS.md](AGENTS.md).
