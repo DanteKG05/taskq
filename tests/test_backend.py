@@ -1,4 +1,7 @@
-"""Contract tests every Backend must pass."""
+"""Contract tests every Backend must pass.
+
+The `backend` fixture (tests/conftest.py) is parametrized over all backends.
+"""
 
 from __future__ import annotations
 
@@ -7,20 +10,15 @@ from datetime import timedelta
 
 import pytest
 
-from taskq import InMemoryBackend, Job, JobStatus
+from taskq import Backend, Job, JobStatus
 from taskq.job import _now
 
 
-@pytest.fixture
-def backend() -> InMemoryBackend:
-    return InMemoryBackend()
-
-
-def test_claim_empty_returns_none(backend: InMemoryBackend) -> None:
+def test_claim_empty_returns_none(backend: Backend) -> None:
     assert backend.claim() is None
 
 
-def test_enqueue_claim_ack(backend: InMemoryBackend) -> None:
+def test_enqueue_claim_ack(backend: Backend) -> None:
     job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
     claimed = backend.claim()
     assert claimed is not None and claimed.id == job.id
@@ -33,7 +31,7 @@ def test_enqueue_claim_ack(backend: InMemoryBackend) -> None:
     assert backend.claim() is None
 
 
-def test_fifo_order(backend: InMemoryBackend) -> None:
+def test_fifo_order(backend: Backend) -> None:
     t0 = _now()
     first = backend.enqueue(Job(task="a", run_at=t0))
     backend.enqueue(Job(task="b", run_at=t0 + timedelta(seconds=1)))
@@ -41,19 +39,19 @@ def test_fifo_order(backend: InMemoryBackend) -> None:
     assert claimed is not None and claimed.id == first.id
 
 
-def test_future_jobs_not_claimed(backend: InMemoryBackend) -> None:
+def test_future_jobs_not_claimed(backend: Backend) -> None:
     t0 = _now()
     backend.enqueue(Job(task="later", run_at=t0 + timedelta(hours=1)))
     assert backend.claim(now=t0) is None
 
 
-def test_queues_are_isolated(backend: InMemoryBackend) -> None:
+def test_queues_are_isolated(backend: Backend) -> None:
     backend.enqueue(Job(task="x", queue="emails"))
     assert backend.claim("default") is None
     assert backend.claim("emails") is not None
 
 
-def test_retry_then_dead(backend: InMemoryBackend) -> None:
+def test_retry_then_dead(backend: Backend) -> None:
     job = backend.enqueue(Job(task="flaky", max_attempts=2))
 
     backend.claim()
@@ -67,13 +65,13 @@ def test_retry_then_dead(backend: InMemoryBackend) -> None:
     assert backend.claim() is None
 
 
-def test_ack_requires_running(backend: InMemoryBackend) -> None:
+def test_ack_requires_running(backend: Backend) -> None:
     job = backend.enqueue(Job(task="x"))
     with pytest.raises(ValueError):
         backend.ack(job.id)
 
 
-def test_concurrent_claims_never_double_claim(backend: InMemoryBackend) -> None:
+def test_concurrent_claims_never_double_claim(backend: Backend) -> None:
     n = 200
     for i in range(n):
         backend.enqueue(Job(task=f"t{i}"))
