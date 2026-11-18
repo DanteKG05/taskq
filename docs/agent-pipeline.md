@@ -76,11 +76,7 @@ There is no round 3.
 - the PR does **not** modify `.github/workflows/`, `AGENTS.md`, `docs/agent-pipeline.md`, `LICENSE`, or reverse an existing entry in `DECISIONS.md`
 - the PR does not add a new third-party dependency without a DECISIONS.md entry justifying it
 
-To auto-merge, run **both** commands below. Deleting the branch is required, not optional:
-1. `gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash`
-2. `gh api -X DELETE "repos/$R/git/refs/heads/<branch>"`, then confirm the branch is gone with `gh api "repos/$R/branches" --jq '.[].name'`.
-
-Also during step 0 (Orient): delete any `agent/*` branch whose PR is already merged or closed.
+To auto-merge: `gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash`. Do not try to delete the branch yourself: branch deletion is blocked in these sessions, and the repo's "Automatically delete head branches" setting removes it on merge.
 
 Otherwise: add label `needs-dante` and post `### Needs Dante's call`, a 3–5 line summary of the disagreement or the reason it can't auto-merge, with the specific question to answer.
 
@@ -112,10 +108,9 @@ gh api "repos/$R/issues/$N/comments" -F body=@review.md
 SHA=$(gh api "repos/$R/pulls/$N" --jq .head.sha)
 gh api "repos/$R/commits/$SHA/check-runs" --jq '.check_runs[] | {name, status, conclusion}'
 
-# mergeability, merge, delete branch
+# mergeability, merge
 gh api "repos/$R/pulls/$N" --jq '{mergeable, mergeable_state}'
-gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash
-gh api -X DELETE "repos/$R/git/refs/heads/agent/12-slug"
+gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash   # GitHub deletes the branch automatically
 
 # create an issue (JSON so labels are an array)
 echo '{"title":"...","body":"...","labels":["ready","M2"]}' | gh api "repos/$R/issues" --input -
