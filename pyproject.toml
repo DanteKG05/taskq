@@ -18,7 +18,9 @@ packages = ["src/taskq"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -rs"
+# Lets tests import shared helpers (tests/pg_env.py) regardless of import mode.
+pythonpath = ["tests"]
 
 [tool.ruff]
 line-length = 100
