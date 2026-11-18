@@ -1,0 +1,27 @@
+# Local Postgres for development and the Postgres-backed test suite.
+#
+#   docker compose up -d
+#   export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+#   pytest
+#
+# Credentials are for local development only. CI uses the same image and
+# credentials via a service container (.github/workflows/ci.yml).
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: taskq
+      POSTGRES_PASSWORD: taskq
+      POSTGRES_DB: taskq
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskq -d taskq"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    volumes:
+      - taskq-pgdata:/var/lib/postgresql/data
+
+volumes:
+  taskq-pgdata:

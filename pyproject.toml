@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "A durable background job queue backed by Postgres"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["psycopg[binary]>=3.2,<4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
