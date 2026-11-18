@@ -17,7 +17,7 @@ Reviewers are spawned fresh for every round, with no access to the builder's rea
 
 ### 0. Orient
 - Read `AGENTS.md`, `DECISIONS.md`, `README.md`.
-- `gh pr list --state open` and `gh issue list --state open --label ready`.
+- List open PRs and `ready` issues (see *GitHub commands* below).
 
 ### 1. Handle leftovers first
 - For every open PR labeled `needs-dante`: if Dante has commented since the last agent comment, do what he said (that counts as today's work if it involves code). If not, leave it alone.
@@ -46,12 +46,12 @@ Closes #N
 (2–4 sentences Dante could say out loud about this change)
 ```
 
-- Wait for CI: `gh pr checks <n> --watch`. Fix failures before review.
+- Wait for CI to finish on the PR's head commit (poll check-runs, see below). Fix failures before review.
 
 ### 4. Review round 1 (independent)
 Spawn Reviewers A, B, C **in parallel** as separate subagents. Give each only: the repo path, the PR number, its role description from the table above, and these instructions:
 
-> Review PR #N in this repo from your role's perspective. Read AGENTS.md and DECISIONS.md first, then the diff (`gh pr diff N`) and any files you need for context. Check out the branch and run the tests if useful. Do not read other reviews on the PR. Post exactly one comment with `gh pr comment N --body-file <file>`, formatted:
+> Review PR #N in this repo from your role's perspective. Read AGENTS.md, DECISIONS.md and the "GitHub commands" section of docs/agent-pipeline.md first, then the diff (`git diff origin/main...origin/<branch>`) and any files you need for context. Check out the branch and run the tests if useful. Do not read other reviews on the PR. Post exactly one comment with `gh api repos/DanteKG05/<repo>/issues/N/comments -F body=@<file>`, formatted:
 >
 > `### Review: <Role name> (round 1)`
 > then numbered findings, each tagged **[blocking]** or **[non-blocking]**, with file:line and a concrete suggestion,
@@ -69,7 +69,7 @@ Spawn Reviewers A, B, C again, fresh. This time each reads the **whole PR thread
 There is no round 3.
 
 ### 7. Merge or escalate
-**Auto-merge** (`gh pr merge N --squash --delete-branch`) only if **all** of these hold:
+**Auto-merge** (squash merge, then delete the branch; see below) only if **all** of these hold:
 - all three round-2 verdicts are `APPROVE`
 - CI is green on the latest commit
 - the PR is mergeable without conflicts
@@ -85,6 +85,37 @@ Otherwise: add label `needs-dante` and post `### Needs Dante's call`, a 3–5 li
 
 ### 9. Report
 End the run with a short summary: issue worked on, PR link, verdicts, merged or escalated, and anything Dante should look at.
+
+## GitHub commands (REST only)
+GraphQL is not available in these sessions, so most `gh pr …` / `gh issue …` subcommands fail. Use `gh api` with REST endpoints. `R=DanteKG05/<repo>`.
+
+```bash
+# open PRs / ready issues
+gh api "repos/$R/pulls?state=open" --jq '.[] | {number, title, head: .head.ref, labels: [.labels[].name]}'
+gh api "repos/$R/issues?state=open&labels=ready&per_page=100" --jq '.[] | select(.pull_request | not) | {number, title, labels: [.labels[].name]}'
+
+# open a PR, then label it
+gh api "repos/$R/pulls" -f title="..." -f head="agent/12-slug" -f base=main -F body=@pr.md --jq .number
+gh api "repos/$R/issues/$N/labels" -f 'labels[]=agent-pr'
+
+# read / post PR conversation comments
+gh api "repos/$R/issues/$N/comments" --jq '.[] | "--- \(.user.login) \(.created_at)\n\(.body)"'
+gh api "repos/$R/issues/$N/comments" -F body=@review.md
+
+# CI status of the PR head (poll every 20s until no run is queued/in_progress; give up after 20 min)
+SHA=$(gh api "repos/$R/pulls/$N" --jq .head.sha)
+gh api "repos/$R/commits/$SHA/check-runs" --jq '.check_runs[] | {name, status, conclusion}'
+
+# mergeability, merge, delete branch
+gh api "repos/$R/pulls/$N" --jq '{mergeable, mergeable_state}'
+gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash
+gh api -X DELETE "repos/$R/git/refs/heads/agent/12-slug"
+
+# create an issue (JSON so labels are an array)
+echo '{"title":"...","body":"...","labels":["ready","M2"]}' | gh api "repos/$R/issues" --input -
+```
+
+Push branches with `git -c push.negotiate=true push -u origin <branch>`. Clones may be shallow; fetch `--depth=50` before rebasing.
 
 ## Hard rules
 - Never push directly to `main`. Never force-push to `main`. Everything goes through a PR.
