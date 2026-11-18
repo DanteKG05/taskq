@@ -1,0 +1,86 @@
+"""Storage backends.
+
+`Backend` is the contract every storage engine implements. `InMemoryBackend`
+is the reference implementation used in tests; the Postgres backend (using
+`SELECT ... FOR UPDATE SKIP LOCKED`) implements the same contract and must
+pass the same test suite.
+"""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import datetime
+from typing import Protocol
+
+from taskq.job import Job, JobStatus, _now
+
+
+class Backend(Protocol):
+    def enqueue(self, job: Job) -> Job: ...
+
+    def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+        """Atomically take the oldest due QUEUED job and mark it RUNNING."""
+        ...
+
+    def ack(self, job_id: uuid.UUID) -> None:
+        """Mark a RUNNING job as SUCCEEDED."""
+        ...
+
+    def fail(self, job_id: uuid.UUID, error: str) -> Job:
+        """Record a failure: requeue if attempts remain, otherwise mark DEAD."""
+        ...
+
+    def get(self, job_id: uuid.UUID) -> Job | None: ...
+
+
+class InMemoryBackend:
+    """Thread-safe in-memory backend. Not durable; for tests and local dev."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[uuid.UUID, Job] = {}
+        self._lock = threading.Lock()
+
+    def enqueue(self, job: Job) -> Job:
+        with self._lock:
+            self._jobs[job.id] = job
+        return job
+
+    def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+        now = now or _now()
+        with self._lock:
+            due = [
+                j
+                for j in self._jobs.values()
+                if j.queue == queue and j.status is JobStatus.QUEUED and j.run_at <= now
+            ]
+            if not due:
+                return None
+            job = min(due, key=lambda j: (j.run_at, j.created_at))
+            job.status = JobStatus.RUNNING
+            job.attempts += 1
+            return job
+
+    def ack(self, job_id: uuid.UUID) -> None:
+        with self._lock:
+            job = self._require_running(job_id)
+            job.status = JobStatus.SUCCEEDED
+
+    def fail(self, job_id: uuid.UUID, error: str) -> Job:
+        with self._lock:
+            job = self._require_running(job_id)
+            job.last_error = error
+            job.status = JobStatus.DEAD if job.attempts >= job.max_attempts else JobStatus.QUEUED
+            return job
+
+    def get(self, job_id: uuid.UUID) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def _require_running(self, job_id: uuid.UUID) -> Job:
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise KeyError(f"unknown job {job_id}")
+        if job.status is not JobStatus.RUNNING:
+            raise ValueError(f"job {job_id} is {job.status}, expected running")
+        return job
