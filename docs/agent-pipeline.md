@@ -69,12 +69,18 @@ Spawn Reviewers A, B, C again, fresh. This time each reads the **whole PR thread
 There is no round 3.
 
 ### 7. Merge or escalate
-**Auto-merge** (squash merge, then delete the branch; see below) only if **all** of these hold:
+**Auto-merge** only if **all** of these hold:
 - all three round-2 verdicts are `APPROVE`
 - CI is green on the latest commit
 - the PR is mergeable without conflicts
 - the PR does **not** modify `.github/workflows/`, `AGENTS.md`, `docs/agent-pipeline.md`, `LICENSE`, or reverse an existing entry in `DECISIONS.md`
 - the PR does not add a new third-party dependency without a DECISIONS.md entry justifying it
+
+To auto-merge, run **both** commands below. Deleting the branch is required, not optional:
+1. `gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash`
+2. `gh api -X DELETE "repos/$R/git/refs/heads/<branch>"`, then confirm the branch is gone with `gh api "repos/$R/branches" --jq '.[].name'`.
+
+Also during step 0 (Orient): delete any `agent/*` branch whose PR is already merged or closed.
 
 Otherwise: add label `needs-dante` and post `### Needs Dante's call`, a 3–5 line summary of the disagreement or the reason it can't auto-merge, with the specific question to answer.
 
