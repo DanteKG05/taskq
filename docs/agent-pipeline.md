@@ -24,8 +24,13 @@ Reviewers are spawned fresh for every round, with no access to the builder's rea
 - If there are already **2 or more** open `needs-dante` PRs, do not open a new PR this run. Post nothing, groom the backlog (step 8), and stop. This prevents a pileup Dante can't keep up with.
 
 ### 2. Pick one issue
-- Choose the lowest-numbered open issue labeled `ready` that has no open PR, respecting milestone order (`M1` before `M2`, ...).
-- If it is too big for one reviewable PR (rule of thumb: >400 changed lines excluding tests), split it into smaller issues labeled `ready`, link them from the parent, and do the first one.
+- Every issue body starts with a dependency line: `**Depends on:** #12, #14` or `**Depends on:** none`.
+- An issue is **eligible** only if every issue it depends on is **closed**. A dependency that only has an open PR (including a `needs-dante` PR) does not count as done. Never build on code that exists only in an unmerged PR.
+- Choose the lowest-numbered **eligible** open `ready` issue that has no open PR. Prefer lower milestones (`M1` before `M2`), but dependencies are the binding constraint: an eligible `M2` issue beats a blocked `M1` issue.
+- If no `ready` issue is eligible, take the lowest-numbered eligible `follow-up` issue instead.
+- If nothing is eligible, do not open a PR. Groom the backlog (step 8), say in the run summary which PR is blocking progress, and stop.
+- If an issue has no dependency line, work out its dependencies from its content, add the line to the issue (`gh api -X PATCH "repos/$R/issues/$N" -F body=@body.md`), then apply the rules above.
+- If it is too big for one reviewable PR (rule of thumb: >400 changed lines excluding tests), split it into smaller issues labeled `ready`, each with its own dependency line, link them from the parent, and do the first one.
 
 ### 3. Build
 - Branch: `agent/<issue-number>-<short-slug>`.
@@ -81,9 +86,11 @@ To auto-merge: `gh api -X PUT "repos/$R/pulls/$N/merge" -f merge_method=squash`.
 Otherwise: add label `needs-dante` and post `### Needs Dante's call`, a 3–5 line summary of the disagreement or the reason it can't auto-merge, with the specific question to answer.
 
 ### 8. Groom the backlog
-- Keep at least 5 open `ready` issues. Create new ones from the README roadmap, each small enough for one PR, with: goal, acceptance criteria, and a milestone label (`M1`, `M2`, ...).
+- Keep at least 5 open `ready` issues. Create new ones from the README roadmap, each small enough for one PR, with: a `**Depends on:**` first line, goal, acceptance criteria, and a milestone label (`M1`, `M2`, ...).
+- Prefer a backlog where some `ready` issues are independent of each other, so one blocked PR doesn't stall the next run.
 - Close issues fully done by merged PRs (GitHub does this via `Closes #N`).
-- Record follow-ups that reviewers raised as non-blocking findings as new issues labeled `follow-up` (not `ready`, unless important).
+- Record follow-ups that reviewers raised as non-blocking findings as new issues labeled `follow-up` (not `ready`, unless important), with a dependency line.
+- If a follow-up must land before a `ready` issue (e.g. a refactor "before #3"), add it to that issue's dependency line and label the follow-up `ready`.
 
 ### 9. Report
 End the run with a short summary: issue worked on, PR link, verdicts, merged or escalated, and anything Dante should look at.
