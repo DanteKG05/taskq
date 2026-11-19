@@ -10,10 +10,21 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 
+import psycopg
 import pytest
-from pg_env import database_url_or_skip
+from pg_env import database_url_or_skip, fresh_schema
 
-from taskq import Backend, InMemoryBackend
+from taskq import Backend, InMemoryBackend, PostgresBackend
+from taskq.migrate import migrate
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "postgres_pending(reason): the test uses a PostgresBackend operation that is not "
+        "implemented yet; on the postgres backend it is a strict xfail that only accepts "
+        "NotImplementedError",
+    )
 
 
 @pytest.fixture(scope="session")
@@ -22,14 +33,37 @@ def database_url() -> str:
     return database_url_or_skip(os.environ)
 
 
+@pytest.fixture(scope="session")
+def jobs_conninfo(database_url: str) -> Iterator[str]:
+    """Conninfo for a migrated schema shared by the session's Postgres backend tests."""
+    with fresh_schema(database_url) as conninfo:
+        with psycopg.connect(conninfo) as conn:
+            migrate(conn)
+        yield conninfo
+
+
+@pytest.fixture
+def postgres_backend(jobs_conninfo: str) -> Iterator[PostgresBackend]:
+    try:
+        yield PostgresBackend(jobs_conninfo)
+    finally:
+        # The schema is shared by the whole session, so empty the table after
+        # each test to keep tests independent.
+        with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+            conn.execute("TRUNCATE taskq_jobs")
+
+
 @pytest.fixture(params=["memory", "postgres"])
 def backend(request: pytest.FixtureRequest) -> Iterator[Backend]:
-    # A generator so backends that hold resources (the Postgres one) can add
-    # per-test cleanup after the yield.
     if request.param == "memory":
         yield InMemoryBackend()
         return
-    # Resolve the database first so a misconfigured CI fails loudly even
-    # before the Postgres backend exists.
-    request.getfixturevalue("database_url")
-    pytest.skip("PostgresBackend not implemented yet (#3)")
+
+    pending = request.node.get_closest_marker("postgres_pending")
+    if pending is not None:
+        # strict: the test fails as soon as the operation is implemented (XPASS),
+        # so the marker has to be removed. raises=: any other error is a real failure.
+        request.applymarker(
+            pytest.mark.xfail(raises=NotImplementedError, strict=True, reason=pending.args[0])
+        )
+    yield request.getfixturevalue("postgres_backend")

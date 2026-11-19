@@ -16,8 +16,8 @@ from pathlib import Path
 
 import psycopg
 import pytest
+from pg_env import fresh_schema
 from psycopg import IsolationLevel, errors, sql
-from psycopg.conninfo import make_conninfo
 
 from taskq import Job, JobStatus
 from taskq.migrate import Migration, load_migrations, main, migrate
@@ -76,14 +76,8 @@ def test_packaged_migrations_can_run_in_one_transaction(migration: Migration) ->
 @pytest.fixture
 def conninfo(database_url: str) -> Iterator[str]:
     """Connection string whose default schema is a fresh, empty one, dropped afterwards."""
-    schema = f"taskq_test_{uuid.uuid4().hex[:12]}"
-    with psycopg.connect(database_url, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-    try:
-        yield make_conninfo(database_url, options=f"-c search_path={schema}")
-    finally:
-        with psycopg.connect(database_url, autocommit=True) as admin:
-            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+    with fresh_schema(database_url) as info:
+        yield info
 
 
 def _exists(conn: psycopg.Connection[tuple[object, ...]], relation: str) -> bool:

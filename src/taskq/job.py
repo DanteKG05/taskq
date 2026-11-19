@@ -49,3 +49,9 @@ class Job:
             raise ValueError("task name must be non-empty")
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
+        # A naive datetime has no single meaning: Postgres would read it in the
+        # session's TimeZone, and claim() could not compare it with an aware `now`
+        # (DECISIONS.md D008).
+        for name in ("run_at", "created_at"):
+            if getattr(self, name).utcoffset() is None:
+                raise ValueError(f"{name} must be timezone-aware")

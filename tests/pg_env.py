@@ -12,9 +12,14 @@ without relying on pytest's conftest import mechanics.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 
+import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 DATABASE_URL_ENV = "DATABASE_URL"
 REQUIRE_POSTGRES_ENV = "TASKQ_REQUIRE_POSTGRES"
@@ -65,3 +70,21 @@ def database_url_or_skip(environ: Mapping[str, str]) -> str:
         return url
     # Outside the except block so the report shows one clean line, not a chained traceback.
     pytest.fail(message, pytrace=False)
+
+
+@contextmanager
+def fresh_schema(database_url: str) -> Iterator[str]:
+    """Create an empty, uniquely named schema and yield a conninfo that uses it.
+
+    The yielded connection string sets `search_path` to the new schema, so
+    tables created through it (e.g. by `migrate()`) cannot collide with other
+    tests sharing the database. The schema is dropped on exit.
+    """
+    schema = f"taskq_test_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(database_url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    try:
+        yield make_conninfo(database_url, options=f"-c search_path={schema}")
+    finally:
+        with psycopg.connect(database_url, autocommit=True) as admin:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

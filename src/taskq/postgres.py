@@ -1,0 +1,147 @@
+"""Postgres storage backend.
+
+Jobs live in the `taskq_jobs` table created by `taskq.migrate` (DECISIONS.md
+D006). Run the migrations before using the backend; it does not create tables
+itself.
+
+Each operation opens its own short-lived connection from `conninfo`, so one
+`PostgresBackend` can be shared by many threads (see DECISIONS.md D007).
+`enqueue` can instead run on a connection the caller passes in, so the job is
+inserted in the caller's transaction and commits or rolls back with their
+own writes (D001).
+
+Implemented so far: `enqueue` and `get`. `claim` (with `FOR UPDATE SKIP
+LOCKED`), `ack` and `fail` are not implemented yet and raise
+NotImplementedError.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from taskq.job import Job, JobStatus
+
+if TYPE_CHECKING:
+    from taskq.backend import Backend
+
+logger = logging.getLogger(__name__)
+
+_INSERT = """
+    INSERT INTO taskq_jobs
+        (id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at)
+    VALUES
+        (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
+         %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s)
+"""
+
+_SELECT_BY_ID = """
+    SELECT id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at
+    FROM taskq_jobs
+    WHERE id = %s
+"""
+
+
+class PostgresBackend:
+    """Backend that stores jobs in Postgres.
+
+    `conninfo` is a libpq connection string or URL, e.g.
+    `postgresql://user:pass@localhost:5432/app`.
+    """
+
+    def __init__(self, conninfo: str) -> None:
+        self._conninfo = conninfo
+
+    def enqueue(self, job: Job, *, conn: psycopg.Connection[Any] | None = None) -> Job:
+        """Insert `job` and return it.
+
+        Without `conn`, the insert is committed before this returns. With
+        `conn`, it runs on that connection and is neither committed nor rolled
+        back here: the job becomes visible to workers only when the caller
+        commits, and disappears if the caller rolls back. (If `conn` is in
+        autocommit mode and not inside `conn.transaction()`, there is no
+        caller transaction and the insert commits immediately.)
+
+        Raises `psycopg.errors.UniqueViolation` if a job with the same id
+        exists. On a caller's `conn`, that error aborts the caller's whole
+        transaction, as any failed statement does in Postgres; wrap the call in
+        `conn.transaction()` (a savepoint) to recover from it and continue.
+        """
+        params = {
+            "id": job.id,
+            "queue": job.queue,
+            "task": job.task,
+            "payload": Jsonb(job.payload),
+            "status": job.status.value,
+            "attempts": job.attempts,
+            "max_attempts": job.max_attempts,
+            "last_error": job.last_error,
+            "run_at": job.run_at,
+            "created_at": job.created_at,
+        }
+        if conn is None:
+            with self._connect() as own:
+                own.execute(_INSERT, params)
+        else:
+            conn.execute(_INSERT, params)
+        # With a caller's connection this is logged before their commit, so the
+        # job may still be rolled back.
+        logger.debug(
+            "enqueued job",
+            extra={
+                "job_id": str(job.id),
+                "queue": job.queue,
+                "task": job.task,
+                "in_caller_transaction": conn is not None,
+            },
+        )
+        return job
+
+    def get(self, job_id: uuid.UUID) -> Job | None:
+        """Return the committed state of the job, or None if there is no such job."""
+        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
+            row = cur.execute(_SELECT_BY_ID, (job_id,)).fetchone()
+        return None if row is None else _job_from_row(row)
+
+    def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+        raise NotImplementedError("PostgresBackend.claim is not implemented yet")
+
+    def ack(self, job_id: uuid.UUID) -> None:
+        raise NotImplementedError("PostgresBackend.ack is not implemented yet")
+
+    def fail(self, job_id: uuid.UUID, error: str) -> Job:
+        raise NotImplementedError("PostgresBackend.fail is not implemented yet")
+
+    def _connect(self) -> psycopg.Connection[Any]:
+        # autocommit: every operation here is a single statement, so it needs
+        # no explicit transaction, and the connection is never left idle in one.
+        return psycopg.connect(self._conninfo, autocommit=True)
+
+
+if TYPE_CHECKING:
+    # Static check that PostgresBackend implements the Backend protocol: mypy
+    # rejects this line if a method's signature drifts from backend.Backend.
+    _protocol_check: type[Backend] = PostgresBackend
+
+
+def _job_from_row(row: dict[str, Any]) -> Job:
+    return Job(
+        id=row["id"],
+        queue=row["queue"],
+        task=row["task"],
+        payload=row["payload"],
+        status=JobStatus(row["status"]),
+        attempts=row["attempts"],
+        max_attempts=row["max_attempts"],
+        last_error=row["last_error"],
+        # psycopg returns timestamptz in the session's TimeZone; normalize to
+        # UTC so jobs read back look like jobs created in Python (job._now).
+        run_at=row["run_at"].astimezone(UTC),
+        created_at=row["created_at"].astimezone(UTC),
+    )
