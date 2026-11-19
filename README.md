@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment, CI service container and schema migrations are in place, and the Postgres backend is in progress. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment, CI service container and schema migrations are in place, and `PostgresBackend` can enqueue (including inside your own transaction) and read jobs; claiming with `SKIP LOCKED`, ack and fail are next. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -26,7 +26,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
-| `taskq.postgres` | Postgres backend (`SKIP LOCKED`) *(planned)* |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction) and get; claim with `SKIP LOCKED`, ack and fail *(in progress)* |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
@@ -42,6 +42,26 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [ ] M5: Admin HTTP API (FastAPI) + CLI
 - [ ] M6: Per-queue rate limiting and priorities
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
+
+## Usage (so far)
+
+```python
+import psycopg
+from taskq import Job, PostgresBackend
+from taskq.migrate import migrate
+
+url = "postgresql://taskq:taskq@localhost:5432/taskq"
+with psycopg.connect(url) as conn:
+    migrate(conn)  # creates taskq_jobs; safe to run repeatedly
+
+backend = PostgresBackend(url)
+job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
+
+# Enqueue in your own transaction: the job only exists if the order commits.
+with psycopg.connect(url) as conn, conn.transaction():
+    conn.execute("INSERT INTO orders (id) VALUES (%s)", (42,))
+    backend.enqueue(Job(task="send_receipt", payload={"order_id": 42}), conn=conn)
+```
 
 ## Development
 
