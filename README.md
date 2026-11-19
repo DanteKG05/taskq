@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 0: core model.** The job lifecycle and an in-memory reference backend with a contract test suite. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment and CI service container are in place and the Postgres backend is in progress. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -49,5 +49,17 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 ruff check . && ruff format --check . && mypy && pytest
 ```
+
+`pytest` runs without a database; Postgres-backed tests are skipped. To run them, start the local Postgres 16 and point `DATABASE_URL` at it:
+
+```bash
+docker compose up -d
+export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+pytest
+```
+
+If a local Postgres already uses port 5432, run `TASKQ_PG_PORT=5433 docker compose up -d` and use port 5433 in `DATABASE_URL`.
+
+CI runs the same Postgres 16 image as a service container and sets `TASKQ_REQUIRE_POSTGRES=1`, so the Postgres tests fail instead of skipping if the database is missing there.
 
 Development uses an AI-assisted workflow: a builder agent proposes changes as pull requests, a panel of reviewer agents critiques them, and I set direction, review the discussion, and own the design decisions. See [AGENTS.md](AGENTS.md).

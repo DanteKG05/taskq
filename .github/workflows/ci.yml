@@ -8,6 +8,24 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: taskq
+          POSTGRES_PASSWORD: taskq
+          POSTGRES_DB: taskq
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U taskq -d taskq"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgresql://taskq:taskq@localhost:5432/taskq
+      # Fail (rather than skip) Postgres tests if DATABASE_URL is ever missing here.
+      TASKQ_REQUIRE_POSTGRES: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
