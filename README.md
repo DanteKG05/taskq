@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment and CI service container are in place and the Postgres backend is in progress. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment, CI service container and schema migrations are in place, and the Postgres backend is in progress. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -25,6 +25,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
 |---|---|
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
+| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
 | `taskq.postgres` | Postgres backend (`SKIP LOCKED`) *(planned)* |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
@@ -57,6 +58,8 @@ docker compose up -d
 export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
 pytest
 ```
+
+To create or update the taskq tables in a database, run `python -m taskq.migrate` with `DATABASE_URL` set (or call `taskq.migrate.migrate(conn)` from Python). It is safe to run repeatedly and from several processes at once.
 
 If a local Postgres already uses port 5432, run `TASKQ_PG_PORT=5433 docker compose up -d` and use port 5433 in `DATABASE_URL`.
 
