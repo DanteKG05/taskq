@@ -1,15 +1,16 @@
--- Jobs table: one row per job, mirroring taskq.job.Job.
+-- Jobs table: one row per job, mirroring taskq.job.Job (same defaults, so a
+-- raw INSERT in the application's transaction gets the same job as Job(task=...)).
 -- Applied by taskq.migrate inside a transaction; see DECISIONS.md D006.
 
 CREATE TABLE taskq_jobs (
-    id           uuid        PRIMARY KEY,
-    queue        text        NOT NULL,
+    id           uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    queue        text        NOT NULL DEFAULT 'default',
     task         text        NOT NULL CHECK (task <> ''),
     payload      jsonb       NOT NULL DEFAULT '{}',
     status       text        NOT NULL DEFAULT 'queued'
                              CHECK (status IN ('queued', 'running', 'succeeded', 'dead')),
     attempts     integer     NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-    max_attempts integer     NOT NULL CHECK (max_attempts >= 1),
+    max_attempts integer     NOT NULL DEFAULT 3 CHECK (max_attempts >= 1),
     last_error   text,
     run_at       timestamptz NOT NULL DEFAULT now(),
     created_at   timestamptz NOT NULL DEFAULT now(),

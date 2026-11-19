@@ -7,6 +7,7 @@ with each other or with other tests sharing the session database.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -15,9 +16,10 @@ from pathlib import Path
 
 import psycopg
 import pytest
-from psycopg import errors, sql
+from psycopg import IsolationLevel, errors, sql
 from psycopg.conninfo import make_conninfo
 
+from taskq import Job, JobStatus
 from taskq.migrate import Migration, load_migrations, main, migrate
 
 PACKAGED = ["0001_jobs"]
@@ -55,6 +57,19 @@ def test_load_rejects_duplicate_versions(tmp_path: Path) -> None:
         load_migrations(tmp_path)
 
 
+_TRANSACTION_CONTROL = re.compile(
+    r"\b(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|CONCURRENTLY|VACUUM)\b", re.IGNORECASE
+)
+
+
+@pytest.mark.parametrize("migration", load_migrations(), ids=lambda m: m.name)
+def test_packaged_migrations_can_run_in_one_transaction(migration: Migration) -> None:
+    # migrate() relies on running every migration inside its own transaction
+    # (DECISIONS.md D006); a COMMIT or CONCURRENTLY in a file would break that.
+    code = re.sub(r"--[^\n]*", "", migration.sql.decode())
+    assert _TRANSACTION_CONTROL.search(code) is None
+
+
 # --- applying migrations (Postgres) ------------------------------------------
 
 
@@ -82,21 +97,33 @@ def _recorded(conn: psycopg.Connection[tuple[object, ...]]) -> list[str]:
     return [str(name) for (name,) in rows]
 
 
-def test_migrate_creates_jobs_table(conninfo: str) -> None:
-    with psycopg.connect(conninfo) as conn:
+@pytest.mark.parametrize("autocommit", [False, True], ids=["transaction", "autocommit"])
+def test_migrate_creates_jobs_table(conninfo: str, autocommit: bool) -> None:
+    with psycopg.connect(conninfo, autocommit=autocommit) as conn:
         assert migrate(conn) == PACKAGED
+    with psycopg.connect(conninfo) as conn:
         assert _recorded(conn) == PACKAGED
 
-        job_id = uuid.uuid4()
-        conn.execute(
-            "INSERT INTO taskq_jobs (id, queue, task, max_attempts) VALUES (%s, 'default', 't', 3)",
-            (job_id,),
-        )
+
+def test_column_defaults_match_job(conninfo: str) -> None:
+    # An application may enqueue with a raw INSERT in its own transaction (D001);
+    # that should give the same job as Job(task=...).
+    expected = Job(task="t")
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn)
         row = conn.execute(
-            "SELECT status, attempts, payload, last_error FROM taskq_jobs WHERE id = %s",
-            (job_id,),
+            "INSERT INTO taskq_jobs (task) VALUES ('t') RETURNING "
+            "id IS NOT NULL, queue, payload, status, attempts, max_attempts, last_error"
         ).fetchone()
-    assert row == ("queued", 0, {}, None)
+    assert row == (
+        True,
+        expected.queue,
+        expected.payload,
+        expected.status.value,
+        expected.attempts,
+        expected.max_attempts,
+        expected.last_error,
+    )
 
 
 def test_migrate_twice_is_a_noop(conninfo: str) -> None:
@@ -120,6 +147,22 @@ def test_only_new_migrations_are_applied(conninfo: str) -> None:
         migrate(conn)
         assert migrate(conn, [*load_migrations(), extra]) == ["0002_extra"]
         assert _recorded(conn) == [*PACKAGED, "0002_extra"]
+
+
+def test_different_migration_recorded_under_same_version_is_an_error(conninfo: str) -> None:
+    ours = Migration(version=2, name="0002_ours", sql=b"SELECT 1;")
+    theirs = Migration(version=2, name="0002_theirs", sql=b"SELECT 1;")
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn, [*load_migrations(), theirs])
+        with pytest.raises(RuntimeError, match="'0002_theirs' as version 2"):
+            migrate(conn, [*load_migrations(), ours])
+
+
+def test_migrate_rejects_duplicate_versions(conninfo: str) -> None:
+    a = Migration(version=1, name="0001_a", sql=b"SELECT 1;")
+    b = Migration(version=1, name="0001_b", sql=b"SELECT 1;")
+    with psycopg.connect(conninfo) as conn, pytest.raises(ValueError, match="share version 1"):
+        migrate(conn, [a, b])
 
 
 def test_failed_migration_leaves_database_unchanged(conninfo: str) -> None:
@@ -166,6 +209,14 @@ def test_schema_rejects_invalid_values(conninfo: str, column: str, value: object
             conn.execute(insert, (uuid.uuid4(), *row.values()))
 
 
+@pytest.mark.parametrize("status", list(JobStatus))
+def test_schema_accepts_every_job_status(conninfo: str, status: JobStatus) -> None:
+    # Fails if a state is added to JobStatus without a migration widening the CHECK.
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn)
+        conn.execute("INSERT INTO taskq_jobs (task, status) VALUES ('t', %s)", (status.value,))
+
+
 def _wait_for_advisory_lock_wait(
     observer: psycopg.Connection[tuple[object, ...]], pid: int
 ) -> None:
@@ -182,11 +233,20 @@ def _wait_for_advisory_lock_wait(
     pytest.fail(f"backend {pid} never waited on the migration advisory lock")
 
 
-def test_concurrent_migrate_applies_each_migration_once(conninfo: str) -> None:
+@pytest.mark.parametrize(
+    "isolation",
+    [None, IsolationLevel.REPEATABLE_READ, IsolationLevel.SERIALIZABLE],
+    ids=["default", "repeatable_read", "serializable"],
+)
+def test_concurrent_migrate_applies_each_migration_once(
+    conninfo: str, isolation: IsolationLevel | None
+) -> None:
     """A second migrate() waits on the advisory lock, then finds nothing to do.
 
     Deterministic: the first caller's transaction is held open until the second
     is observed blocked on the lock, so the race window is forced, not hoped for.
+    The second connection's default isolation level must not matter: migrate()
+    runs its own transaction as READ COMMITTED.
     """
     results: dict[str, list[str]] = {}
     failures: list[BaseException] = []
@@ -196,6 +256,7 @@ def test_concurrent_migrate_applies_each_migration_once(conninfo: str) -> None:
         psycopg.connect(conninfo) as second,
         psycopg.connect(conninfo, autocommit=True) as observer,
     ):
+        second.isolation_level = isolation
 
         def run_second() -> None:
             try:
@@ -215,6 +276,26 @@ def test_concurrent_migrate_applies_each_migration_once(conninfo: str) -> None:
         assert failures == []
         assert results == {"first": PACKAGED, "second": []}
         assert _recorded(observer) == PACKAGED
+
+
+def test_outer_transaction_must_be_read_committed(conninfo: str) -> None:
+    with psycopg.connect(conninfo) as conn:
+        conn.isolation_level = IsolationLevel.REPEATABLE_READ
+        with conn.transaction(), pytest.raises(RuntimeError, match="READ COMMITTED"):
+            migrate(conn)
+
+
+def test_migrate_in_callers_transaction_commits_with_it(conninfo: str) -> None:
+    with psycopg.connect(conninfo) as conn:
+        conn.execute("SELECT 1")  # opens an implicit transaction
+        assert migrate(conn) == PACKAGED
+        conn.rollback()
+        assert not _exists(conn, "taskq_jobs")
+
+        conn.execute("SELECT 1")
+        assert migrate(conn) == PACKAGED
+        conn.commit()
+        assert _exists(conn, "taskq_jobs")
 
 
 def test_cli_migrates_database_url(
