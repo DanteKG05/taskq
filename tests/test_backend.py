@@ -26,7 +26,12 @@ def test_enqueue_then_get_round_trips_every_field(backend: Backend) -> None:
         task="resize_image",
         payload={"path": "a.png", "sizes": [64, 128], "opts": {"crop": True, "q": None}},
         queue="images",
+        # Non-default lifecycle fields, so a backend that drops or hard-codes
+        # any of them on the way in or out fails here.
+        status=JobStatus.RUNNING,
+        attempts=2,
         max_attempts=5,
+        last_error="timeout talking to the image service",
         run_at=datetime(2030, 1, 2, 3, 4, 5, 123456, tzinfo=UTC),
         created_at=datetime(2030, 1, 1, tzinfo=UTC),
     )

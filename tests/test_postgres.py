@@ -73,9 +73,28 @@ def test_enqueue_duplicate_id_raises(postgres_backend: PostgresBackend) -> None:
     assert stored is not None and stored.task == "t"
 
 
-def test_get_returns_utc_whatever_the_session_timezone(
-    jobs_conninfo: str, postgres_backend: PostgresBackend
+def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
 ) -> None:
+    existing = postgres_backend.enqueue(Job(task="t"))
+    fresh = Job(task="fresh")
+    with psycopg.connect(jobs_conninfo) as conn:
+        conn.execute("CREATE TEMP TABLE orders (id int)")
+        conn.execute("INSERT INTO orders VALUES (1)")  # the caller's transaction is open
+        with pytest.raises(errors.UniqueViolation), conn.transaction():  # a savepoint
+            postgres_backend.enqueue(Job(task="dup", id=existing.id), conn=conn)
+        # Only the savepoint was rolled back: the order row survives and the
+        # transaction can go on and commit.
+        postgres_backend.enqueue(fresh, conn=conn)
+        conn.commit()
+        orders = conn.execute("SELECT count(*) FROM orders").fetchone()
+    assert orders == (1,)
+    assert postgres_backend.get(fresh.id) == fresh
+
+
+# postgres_backend is unused, but its teardown empties taskq_jobs afterwards.
+@pytest.mark.usefixtures("postgres_backend")
+def test_get_returns_utc_whatever_the_session_timezone(jobs_conninfo: str) -> None:
     options = conninfo_to_dict(jobs_conninfo).get("options", "")
     tokyo = PostgresBackend(
         make_conninfo(jobs_conninfo, options=f"{options} -c TimeZone=Asia/Tokyo")

@@ -20,13 +20,16 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from taskq.job import Job, JobStatus
+
+if TYPE_CHECKING:
+    from taskq.backend import Backend
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +64,14 @@ class PostgresBackend:
         Without `conn`, the insert is committed before this returns. With
         `conn`, it runs on that connection and is neither committed nor rolled
         back here: the job becomes visible to workers only when the caller
-        commits, and disappears if the caller rolls back.
+        commits, and disappears if the caller rolls back. (If `conn` is in
+        autocommit mode and not inside `conn.transaction()`, there is no
+        caller transaction and the insert commits immediately.)
 
-        Raises `psycopg.errors.UniqueViolation` if a job with the same id exists.
+        Raises `psycopg.errors.UniqueViolation` if a job with the same id
+        exists. On a caller's `conn`, that error aborts the caller's whole
+        transaction, as any failed statement does in Postgres; wrap the call in
+        `conn.transaction()` (a savepoint) to recover from it and continue.
         """
         params = {
             "id": job.id,
@@ -114,6 +122,12 @@ class PostgresBackend:
         # autocommit: every operation here is a single statement, so it needs
         # no explicit transaction, and the connection is never left idle in one.
         return psycopg.connect(self._conninfo, autocommit=True)
+
+
+if TYPE_CHECKING:
+    # Static check that PostgresBackend implements the Backend protocol: mypy
+    # rejects this line if a method's signature drifts from backend.Backend.
+    _protocol_check: type[Backend] = PostgresBackend
 
 
 def _job_from_row(row: dict[str, Any]) -> Job:
