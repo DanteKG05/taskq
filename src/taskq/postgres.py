@@ -90,6 +90,7 @@ _CLAIM = f"""
 # clause against the committed result; the loser matches no row instead of
 # overwriting the winner. When no row matches, the caller reads the job back
 # only to explain why (unknown id or wrong status).
+# ack returns None, so _ACK returns only the columns its log line needs.
 _ACK = """
     UPDATE taskq_jobs
     SET status = 'succeeded', updated_at = now()
@@ -206,11 +207,7 @@ class PostgresBackend:
         return job
 
     def ack(self, job_id: uuid.UUID) -> None:
-        """See `Backend.ack`. Committed before this returns.
-
-        Raises KeyError if there is no such job and ValueError if it is not
-        RUNNING (e.g. already acked or failed, possibly by a concurrent call).
-        """
+        """See `Backend.ack`. Committed before this returns."""
         with self._connect() as conn:
             row = conn.execute(_ACK, {"id": job_id}).fetchone()
             if row is None:
@@ -224,10 +221,8 @@ class PostgresBackend:
     def fail(self, job_id: uuid.UUID, error: str) -> Job:
         """See `Backend.fail`. Committed before this returns.
 
-        Returns the job as stored: QUEUED with the same `run_at` if attempts
-        remain (retry backoff is #8), otherwise DEAD; `last_error` is `error`.
-        Raises KeyError if there is no such job and ValueError if it is not
-        RUNNING.
+        A requeued job keeps its `run_at`, so it is due again at once (retry
+        backoff is #8).
         """
         with self._connect() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -248,7 +243,9 @@ class PostgresBackend:
         return job
 
     @staticmethod
-    def _not_running_error(conn: psycopg.Connection[Any], job_id: uuid.UUID) -> Exception:
+    def _not_running_error(
+        conn: psycopg.Connection[Any], job_id: uuid.UUID
+    ) -> KeyError | ValueError:
         """Explain why ack/fail matched no row: KeyError or ValueError, as InMemoryBackend.
 
         This read happens after the update, so on a busy job the status shown
@@ -258,7 +255,7 @@ class PostgresBackend:
         row = conn.execute(_SELECT_STATUS, (job_id,)).fetchone()
         if row is None:
             return KeyError(f"unknown job {job_id}")
-        return ValueError(f"job {job_id} is not running (status is now {row[0]})")
+        return ValueError(f"job {job_id} was not running when finished (status is now {row[0]})")
 
     def _connect(self) -> psycopg.Connection[Any]:
         # autocommit: every operation here is a single statement, so it needs

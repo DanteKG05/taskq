@@ -36,7 +36,9 @@ class Backend(Protocol):
 
         Raises KeyError if there is no such job and ValueError if it is not
         RUNNING. The check and the update are atomic: of several concurrent
-        ack/fail calls on one job, exactly one succeeds.
+        ack/fail calls on one claim of a job, exactly one succeeds. A late
+        call from a worker whose job was requeued and claimed again since is
+        not detected yet (DECISIONS.md D010, #24).
         """
         ...
 

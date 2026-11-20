@@ -15,7 +15,7 @@ Most apps already run Postgres. Using it as the queue means one fewer system to 
 ```
 QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
    ▲                 │
-   └────retry────────┤ attempts < max_attempts (with backoff)
+   └────retry────────┤ attempts < max_attempts (backoff: M3)
                      └──────────▶ DEAD (dead-letter, inspectable, re-drivable)
 ```
 

@@ -5,6 +5,7 @@ The `backend` fixture (tests/conftest.py) is parametrized over all backends.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -134,16 +135,15 @@ def test_fail_requeues_with_the_error_until_attempts_run_out(backend: Backend) -
     job = backend.enqueue(Job(task="flaky", payload={"n": 1}, max_attempts=3))
     claimed = backend.claim()
     assert claimed is not None
+    # A copy, because InMemoryBackend hands out its stored Job objects.
+    before = dataclasses.replace(claimed)
 
     failed = backend.fail(job.id, "connection reset")
-    assert (failed.status, failed.attempts, failed.last_error) == (
-        JobStatus.QUEUED,
-        1,
-        "connection reset",
-    )
-    # fail() returns the stored job, and only status and last_error changed.
-    assert backend.get(job.id) == failed
-    assert (failed.task, failed.payload, failed.run_at) == ("flaky", {"n": 1}, job.run_at)
+    # Only status and last_error changed (attempts was counted by the claim),
+    # and fail() returns the job as stored.
+    expected = dataclasses.replace(before, status=JobStatus.QUEUED, last_error="connection reset")
+    assert failed == expected
+    assert backend.get(job.id) == expected
 
     # The requeued job is claimable again, and the next claim counts attempt 2.
     reclaimed = backend.claim()
@@ -188,9 +188,10 @@ def test_ack_and_fail_require_running_and_change_nothing(
     backend: Backend, op: str, status: JobStatus
 ) -> None:
     job = backend.enqueue(Job(task="x", status=status, attempts=1, last_error="earlier"))
+    before = dataclasses.replace(job)  # a copy: InMemoryBackend stores `job` itself
     with pytest.raises(ValueError, match="not running"):
         _finish(backend, op, job.id)
-    assert backend.get(job.id) == job
+    assert backend.get(job.id) == before
 
 
 def test_a_job_can_only_be_finished_once(backend: Backend) -> None:
@@ -293,11 +294,14 @@ def test_concurrent_ack_and_fail_on_one_job_have_exactly_one_winner(backend: Bac
 
     if failures:
         raise failures[0]
-    expected = {"ack": JobStatus.SUCCEEDED, "fail": JobStatus.DEAD}
+    # The winner's write, and nothing from the losers.
+    expected = {"ack": (JobStatus.SUCCEEDED, None), "fail": (JobStatus.DEAD, "boom")}
     for job in jobs:
         assert len(wins[job.id]) == 1, (job.id, wins[job.id])
         stored = backend.get(job.id)
-        assert stored is not None and stored.status is expected[wins[job.id][0]]
+        assert stored is not None
+        assert (stored.status, stored.last_error) == expected[wins[job.id][0]]
+        assert stored.attempts == 1
 
 
 @pytest.mark.parametrize(
