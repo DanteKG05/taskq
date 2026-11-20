@@ -12,10 +12,9 @@ own writes (D001).
 
 `claim` takes the oldest due job in one statement, locking it with `FOR
 UPDATE SKIP LOCKED` so concurrent workers each get a different job without
-waiting on each other (D009).
-
-Implemented so far: `enqueue`, `get` and `claim`. `ack` and `fail` are not
-implemented yet and raise NotImplementedError.
+waiting on each other (D009). `ack` and `fail` finish a claimed job with one
+conditional `UPDATE … WHERE status = 'running'`, so of two concurrent calls
+on the same job exactly one wins (D010).
 """
 
 from __future__ import annotations
@@ -36,8 +35,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The columns that make up a Job, in one place: every statement that reads a
-# job back (SELECT, RETURNING) uses this list, and _job_from_row reads it.
+# The columns that make up a Job, in one place: _INSERT writes them, every
+# statement that reads a job back (SELECT, RETURNING) uses this list, and
+# _job_from_row reads it.
 _JOB_COLUMNS = (
     "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at"
 )
@@ -80,6 +80,39 @@ _CLAIM = f"""
         FOR UPDATE SKIP LOCKED
     )
     RETURNING {_JOB_COLUMNS}
+"""
+
+
+# ack and fail are compare-and-set updates (DECISIONS.md D010): the
+# `status = 'running'` condition and the write happen in one statement, so a
+# job can only be finished once. Under READ COMMITTED, an UPDATE that finds the
+# row locked by a concurrent ack/fail waits for it, then re-checks the WHERE
+# clause against the committed result; the loser matches no row instead of
+# overwriting the winner. When no row matches, the caller reads the job back
+# only to explain why (unknown id or wrong status).
+_ACK = """
+    UPDATE taskq_jobs
+    SET status = 'succeeded', updated_at = now()
+    WHERE id = %(id)s AND status = 'running'
+    RETURNING queue, task, attempts
+"""
+
+# `attempts` was incremented by the claim, so it already counts this run:
+# the job is dead once it has been tried max_attempts times. Column references
+# on the right of SET read the row before the update.
+_FAIL = f"""
+    UPDATE taskq_jobs
+    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+        last_error = %(error)s,
+        updated_at = now()
+    WHERE id = %(id)s AND status = 'running'
+    RETURNING {_JOB_COLUMNS}
+"""
+
+_SELECT_STATUS = """
+    SELECT status
+    FROM taskq_jobs
+    WHERE id = %s
 """
 
 
@@ -173,10 +206,59 @@ class PostgresBackend:
         return job
 
     def ack(self, job_id: uuid.UUID) -> None:
-        raise NotImplementedError("PostgresBackend.ack is not implemented yet")
+        """See `Backend.ack`. Committed before this returns.
+
+        Raises KeyError if there is no such job and ValueError if it is not
+        RUNNING (e.g. already acked or failed, possibly by a concurrent call).
+        """
+        with self._connect() as conn:
+            row = conn.execute(_ACK, {"id": job_id}).fetchone()
+            if row is None:
+                raise self._not_running_error(conn, job_id)
+        queue, task, attempts = row
+        logger.debug(
+            "acked job",
+            extra={"job_id": str(job_id), "queue": queue, "task": task, "attempt": attempts},
+        )
 
     def fail(self, job_id: uuid.UUID, error: str) -> Job:
-        raise NotImplementedError("PostgresBackend.fail is not implemented yet")
+        """See `Backend.fail`. Committed before this returns.
+
+        Returns the job as stored: QUEUED with the same `run_at` if attempts
+        remain (retry backoff is #8), otherwise DEAD; `last_error` is `error`.
+        Raises KeyError if there is no such job and ValueError if it is not
+        RUNNING.
+        """
+        with self._connect() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                row = cur.execute(_FAIL, {"id": job_id, "error": error}).fetchone()
+            if row is None:
+                raise self._not_running_error(conn, job_id)
+        job = _job_from_row(row)
+        logger.debug(
+            "failed job",
+            extra={
+                "job_id": str(job.id),
+                "queue": job.queue,
+                "task": job.task,
+                "attempt": job.attempts,
+                "status": job.status.value,
+            },
+        )
+        return job
+
+    @staticmethod
+    def _not_running_error(conn: psycopg.Connection[Any], job_id: uuid.UUID) -> Exception:
+        """Explain why ack/fail matched no row: KeyError or ValueError, as InMemoryBackend.
+
+        This read happens after the update, so on a busy job the status shown
+        may already have moved on (e.g. requeued and claimed again); the update
+        itself was atomic either way.
+        """
+        row = conn.execute(_SELECT_STATUS, (job_id,)).fetchone()
+        if row is None:
+            return KeyError(f"unknown job {job_id}")
+        return ValueError(f"job {job_id} is not running (status is now {row[0]})")
 
     def _connect(self) -> psycopg.Connection[Any]:
         # autocommit: every operation here is a single statement, so it needs

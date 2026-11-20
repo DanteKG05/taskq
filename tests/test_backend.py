@@ -1,8 +1,6 @@
 """Contract tests every Backend must pass.
 
 The `backend` fixture (tests/conftest.py) is parametrized over all backends.
-Tests marked `postgres_pending` use operations PostgresBackend does not have
-yet; they are strict xfails on Postgres until those land, then the marker goes.
 """
 
 from __future__ import annotations
@@ -43,7 +41,6 @@ def test_claim_empty_returns_none(backend: Backend) -> None:
     assert backend.claim() is None
 
 
-@pytest.mark.postgres_pending("ack/fail land in #5")
 def test_enqueue_claim_ack(backend: Backend) -> None:
     job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
     claimed = backend.claim()
@@ -113,7 +110,6 @@ def test_queues_are_isolated(backend: Backend) -> None:
     assert backend.claim("emails") is not None
 
 
-@pytest.mark.postgres_pending("ack/fail land in #5")
 def test_retry_then_dead(backend: Backend) -> None:
     job = backend.enqueue(Job(task="flaky", max_attempts=2))
 
@@ -128,11 +124,93 @@ def test_retry_then_dead(backend: Backend) -> None:
     assert backend.claim() is None
 
 
-@pytest.mark.postgres_pending("ack lands in #5")
 def test_ack_requires_running(backend: Backend) -> None:
     job = backend.enqueue(Job(task="x"))
     with pytest.raises(ValueError):
         backend.ack(job.id)
+
+
+def test_fail_requeues_with_the_error_until_attempts_run_out(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="flaky", payload={"n": 1}, max_attempts=3))
+    claimed = backend.claim()
+    assert claimed is not None
+
+    failed = backend.fail(job.id, "connection reset")
+    assert (failed.status, failed.attempts, failed.last_error) == (
+        JobStatus.QUEUED,
+        1,
+        "connection reset",
+    )
+    # fail() returns the stored job, and only status and last_error changed.
+    assert backend.get(job.id) == failed
+    assert (failed.task, failed.payload, failed.run_at) == ("flaky", {"n": 1}, job.run_at)
+
+    # The requeued job is claimable again, and the next claim counts attempt 2.
+    reclaimed = backend.claim()
+    assert reclaimed is not None and reclaimed.id == job.id
+    assert (reclaimed.status, reclaimed.attempts) == (JobStatus.RUNNING, 2)
+    assert reclaimed.last_error == "connection reset"
+
+
+def test_fail_with_max_attempts_one_goes_straight_to_dead(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="once", max_attempts=1))
+    backend.claim()
+    dead = backend.fail(job.id, "boom")
+    assert (dead.status, dead.attempts, dead.last_error) == (JobStatus.DEAD, 1, "boom")
+    assert backend.get(job.id) == dead
+
+
+def test_ack_after_a_retry_succeeds(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="flaky", max_attempts=2))
+    backend.claim()
+    backend.fail(job.id, "boom")
+    backend.claim()
+    backend.ack(job.id)
+    stored = backend.get(job.id)
+    assert stored is not None
+    # last_error is kept from the failed attempt: it is history, not current state.
+    assert (stored.status, stored.attempts, stored.last_error) == (
+        JobStatus.SUCCEEDED,
+        2,
+        "boom",
+    )
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_ack_and_fail_unknown_job_raise_key_error(backend: Backend, op: str) -> None:
+    with pytest.raises(KeyError):
+        _finish(backend, op, uuid.uuid4())
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.SUCCEEDED, JobStatus.DEAD])
+def test_ack_and_fail_require_running_and_change_nothing(
+    backend: Backend, op: str, status: JobStatus
+) -> None:
+    job = backend.enqueue(Job(task="x", status=status, attempts=1, last_error="earlier"))
+    with pytest.raises(ValueError, match="not running"):
+        _finish(backend, op, job.id)
+    assert backend.get(job.id) == job
+
+
+def test_a_job_can_only_be_finished_once(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="x"))
+    backend.claim()
+    backend.ack(job.id)
+    with pytest.raises(ValueError):
+        backend.ack(job.id)
+    with pytest.raises(ValueError):
+        backend.fail(job.id, "late failure")
+    stored = backend.get(job.id)
+    assert stored is not None
+    assert (stored.status, stored.last_error) == (JobStatus.SUCCEEDED, None)
+
+
+def _finish(backend: Backend, op: str, job_id: uuid.UUID) -> None:
+    if op == "ack":
+        backend.ack(job_id)
+    else:
+        backend.fail(job_id, "boom")
 
 
 def test_concurrent_claims_never_double_claim(backend: Backend) -> None:
@@ -176,6 +254,50 @@ def test_concurrent_claims_never_double_claim(backend: Backend) -> None:
         stored = backend.get(job.id)
         assert stored is not None
         assert (stored.status, stored.attempts) == (JobStatus.RUNNING, 1)
+
+
+def test_concurrent_ack_and_fail_on_one_job_have_exactly_one_winner(backend: Backend) -> None:
+    # Several threads race to finish each running job, half with ack and half
+    # with fail. Exactly one call per job may succeed; every other call must
+    # raise ValueError, and the stored state must be the winner's.
+    n, n_threads = 50, 4
+    jobs = [backend.enqueue(Job(task=f"t{i}", max_attempts=1)) for i in range(n)]
+    for _ in jobs:
+        assert backend.claim() is not None
+
+    wins: dict[uuid.UUID, list[str]] = {job.id: [] for job in jobs}
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    start = threading.Barrier(n_threads, timeout=30)
+
+    def worker(op: str) -> None:
+        try:
+            start.wait()
+            for job in jobs:
+                try:
+                    _finish(backend, op, job.id)
+                except ValueError:
+                    continue
+                with lock:
+                    wins[job.id].append(op)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    ops = ["ack", "fail"] * (n_threads // 2)
+    threads = [threading.Thread(target=worker, args=(op,)) for op in ops]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if failures:
+        raise failures[0]
+    expected = {"ack": JobStatus.SUCCEEDED, "fail": JobStatus.DEAD}
+    for job in jobs:
+        assert len(wins[job.id]) == 1, (job.id, wins[job.id])
+        stored = backend.get(job.id)
+        assert stored is not None and stored.status is expected[wins[job.id][0]]
 
 
 @pytest.mark.parametrize(
