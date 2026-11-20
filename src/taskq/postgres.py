@@ -36,16 +36,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_INSERT = """
-    INSERT INTO taskq_jobs
-        (id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at)
+# The columns that make up a Job, in one place: every statement that reads a
+# job back (SELECT, RETURNING) uses this list, and _job_from_row reads it.
+_JOB_COLUMNS = (
+    "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at"
+)
+
+_INSERT = f"""
+    INSERT INTO taskq_jobs ({_JOB_COLUMNS})
     VALUES
         (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
          %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s)
 """
 
-_SELECT_BY_ID = """
-    SELECT id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at
+_SELECT_BY_ID = f"""
+    SELECT {_JOB_COLUMNS}
     FROM taskq_jobs
     WHERE id = %s
 """
@@ -63,7 +68,7 @@ _SELECT_BY_ID = """
 # - Under READ COMMITTED, FOR UPDATE re-checks the WHERE clause against the
 #   newest version of a row it locks, so a job another worker claimed and
 #   committed since our snapshot no longer matches `status = 'queued'`.
-_CLAIM = """
+_CLAIM = f"""
     UPDATE taskq_jobs
     SET status = 'running', attempts = attempts + 1, updated_at = now()
     WHERE id = (
@@ -74,8 +79,7 @@ _CLAIM = """
         LIMIT 1
         FOR UPDATE SKIP LOCKED
     )
-    RETURNING id, queue, task, payload, status, attempts, max_attempts, last_error, run_at,
-        created_at
+    RETURNING {_JOB_COLUMNS}
 """
 
 
@@ -141,14 +145,15 @@ class PostgresBackend:
         return None if row is None else _job_from_row(row)
 
     def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
-        """Mark the oldest due QUEUED job in `queue` RUNNING and return it.
+        """See `Backend.claim`. Postgres specifics (DECISIONS.md D009):
 
-        A job is due when `run_at <= now`; `now` defaults to this process's
-        clock (`datetime.now(UTC)`), like `InMemoryBackend`, and must be
-        timezone-aware (D008). Ties on `run_at` go to the job created first.
-        Returns None if no job is due. The claim is committed before this
-        returns, and many threads or processes can claim from the same queue
-        at once without ever getting the same job.
+        - The claim is committed before this returns, and any number of
+          threads or processes can claim from one queue at once without ever
+          getting the same job.
+        - Due jobs that another session holds a row lock on are skipped, not
+          waited for, so None means "nothing claimable right now", not
+          necessarily "queue empty".
+        - `now` defaults to this process's clock, not the database's.
         """
         now = _require_aware_now(now)
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:

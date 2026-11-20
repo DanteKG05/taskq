@@ -64,6 +64,7 @@ with psycopg.connect(url) as conn, conn.transaction():
 
 # Take the oldest due job in a queue (it is now RUNNING), or None if nothing is due.
 # Safe to call from many threads and processes at once: each job goes to one caller.
+# ack()/fail() land in #5; until then a claimed job stays RUNNING.
 claimed = backend.claim("default")
 ```
 

@@ -8,7 +8,6 @@ query is served by the partial claim index without a sort (D006, D009).
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
@@ -26,6 +25,12 @@ from taskq.postgres import _CLAIM
 
 class Boom(Exception):
     pass
+
+
+def _with_options(conninfo: str, extra: str) -> str:
+    """`conninfo` with extra server `-c` options, keeping the test schema's search_path."""
+    options = conninfo_to_dict(conninfo).get("options", "")
+    return make_conninfo(conninfo, options=f"{options} {extra}")
 
 
 def test_job_enqueued_in_rolled_back_transaction_does_not_exist(
@@ -100,10 +105,7 @@ def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
 # postgres_backend is unused, but its teardown empties taskq_jobs afterwards.
 @pytest.mark.usefixtures("postgres_backend")
 def test_get_returns_utc_whatever_the_session_timezone(jobs_conninfo: str) -> None:
-    options = conninfo_to_dict(jobs_conninfo).get("options", "")
-    tokyo = PostgresBackend(
-        make_conninfo(jobs_conninfo, options=f"{options} -c TimeZone=Asia/Tokyo")
-    )
+    tokyo = PostgresBackend(_with_options(jobs_conninfo, "-c TimeZone=Asia/Tokyo"))
     run_at = datetime(2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
     job = tokyo.enqueue(Job(task="t", run_at=run_at))
 
@@ -143,12 +145,6 @@ def test_one_backend_can_be_shared_by_threads(postgres_backend: PostgresBackend)
 
 
 # --- claim -------------------------------------------------------------------
-
-
-def _with_options(conninfo: str, extra: str) -> str:
-    """`conninfo` with extra server `-c` options, keeping the test schema's search_path."""
-    options = conninfo_to_dict(conninfo).get("options", "")
-    return make_conninfo(conninfo, options=f"{options} {extra}")
 
 
 def test_claim_skips_a_job_locked_by_another_transaction(
@@ -209,7 +205,8 @@ def test_claim_query_uses_the_claim_index_without_sorting(jobs_conninfo: str) ->
         ).fetchone()
         conn.rollback()
     assert row is not None
-    plan = row[0] if isinstance(row[0], list) else json.loads(row[0])
+    plan = row[0]  # psycopg already decodes the json result
+    assert isinstance(plan, list)
     nodes = list(_plan_nodes(plan[0]["Plan"]))
     node_types = [n["Node Type"] for n in nodes]
     assert "Sort" not in node_types and "Incremental Sort" not in node_types, node_types
@@ -218,11 +215,12 @@ def test_claim_query_uses_the_claim_index_without_sorting(jobs_conninfo: str) ->
 
 def test_claim_sets_updated_at(postgres_backend: PostgresBackend, jobs_conninfo: str) -> None:
     job = postgres_backend.enqueue(Job(task="t"))
-    query = "SELECT updated_at FROM taskq_jobs WHERE id = %s"
+    long_ago = datetime(2000, 1, 1, tzinfo=UTC)
     with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
-        before = conn.execute(query, (job.id,)).fetchone()
+        # Pin updated_at far in the past so the check does not depend on the
+        # database clock moving between the enqueue and the claim.
+        conn.execute("UPDATE taskq_jobs SET updated_at = %s WHERE id = %s", (long_ago, job.id))
         assert postgres_backend.claim() is not None
-        after = conn.execute(query, (job.id,)).fetchone()
-    assert before is not None and after is not None
+        row = conn.execute("SELECT updated_at FROM taskq_jobs WHERE id = %s", (job.id,)).fetchone()
     # D006: updated_at is maintained by the backend's UPDATEs, not a trigger.
-    assert after[0] > before[0]
+    assert row is not None and row[0] > long_ago

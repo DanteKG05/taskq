@@ -24,8 +24,10 @@ class Backend(Protocol):
 
         Due means `run_at <= now`; ties on `run_at` go to the job created
         first. Increments `attempts`. `now` defaults to the current time and
-        must be timezone-aware (ValueError otherwise). Returns None if no job
-        in `queue` is due.
+        must be timezone-aware (ValueError otherwise). Returns None if no due
+        job is available; a backend may skip due jobs it cannot take without
+        waiting (Postgres skips row-locked ones, D009), so None does not
+        always mean the queue is empty.
         """
         ...
 

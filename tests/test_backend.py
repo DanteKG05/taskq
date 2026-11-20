@@ -89,6 +89,12 @@ def test_claim_marks_job_running_and_counts_the_attempt(backend: Backend) -> Non
     assert backend.claim() is None
 
 
+@pytest.mark.parametrize("status", [JobStatus.RUNNING, JobStatus.SUCCEEDED, JobStatus.DEAD])
+def test_due_jobs_that_are_not_queued_are_not_claimed(backend: Backend, status: JobStatus) -> None:
+    backend.enqueue(Job(task="t", status=status))
+    assert backend.claim() is None
+
+
 def test_claim_rejects_naive_now(backend: Backend) -> None:
     backend.enqueue(Job(task="t"))
     with pytest.raises(ValueError, match="timezone-aware"):
@@ -130,15 +136,17 @@ def test_ack_requires_running(backend: Backend) -> None:
 
 
 def test_concurrent_claims_never_double_claim(backend: Backend) -> None:
-    # 8 threads; on Postgres every claim opens its own connection, so this is
-    # 8 sessions racing for the same rows.
-    n = 500
+    # On Postgres every claim opens its own connection, so this is n_threads
+    # sessions racing for the same rows.
+    n, n_threads = 500, 8
     jobs = [backend.enqueue(Job(task=f"t{i}")) for i in range(n)]
 
     claimed: list[uuid.UUID] = []
     failures: list[BaseException] = []
     lock = threading.Lock()
-    start = threading.Barrier(8)
+    # timeout: if a thread never arrives, the others fail with
+    # BrokenBarrierError (collected below) instead of hanging the test run.
+    start = threading.Barrier(n_threads, timeout=30)
 
     def worker() -> None:
         try:
@@ -150,7 +158,7 @@ def test_concurrent_claims_never_double_claim(backend: Backend) -> None:
             with lock:
                 failures.append(exc)
 
-    threads = [threading.Thread(target=worker) for _ in range(8)]
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
     for t in threads:
         t.start()
     for t in threads:
