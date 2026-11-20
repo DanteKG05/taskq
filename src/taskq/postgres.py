@@ -10,9 +10,12 @@ Each operation opens its own short-lived connection from `conninfo`, so one
 inserted in the caller's transaction and commits or rolls back with their
 own writes (D001).
 
-Implemented so far: `enqueue` and `get`. `claim` (with `FOR UPDATE SKIP
-LOCKED`), `ack` and `fail` are not implemented yet and raise
-NotImplementedError.
+`claim` takes the oldest due job in one statement, locking it with `FOR
+UPDATE SKIP LOCKED` so concurrent workers each get a different job without
+waiting on each other (D009).
+
+Implemented so far: `enqueue`, `get` and `claim`. `ack` and `fail` are not
+implemented yet and raise NotImplementedError.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from taskq.job import Job, JobStatus
+from taskq.job import Job, JobStatus, _require_aware_now
 
 if TYPE_CHECKING:
     from taskq.backend import Backend
@@ -45,6 +48,34 @@ _SELECT_BY_ID = """
     SELECT id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at
     FROM taskq_jobs
     WHERE id = %s
+"""
+
+
+# One statement, so the claim is atomic without an explicit transaction
+# (DECISIONS.md D009):
+# - The subquery finds the oldest due queued job through taskq_jobs_claim_idx
+#   (its WHERE and ORDER BY match the partial index, D006) and locks it.
+#   SKIP LOCKED makes it pass over rows other claims have locked instead of
+#   waiting for them, so concurrent claims each take a different job.
+# - `id = (subquery)` makes the subquery a scalar InitPlan that runs exactly
+#   once. `id IN (subquery)` could be planned as a join that re-runs the
+#   LIMIT 1 subquery and locks (and claims) more than one row.
+# - Under READ COMMITTED, FOR UPDATE re-checks the WHERE clause against the
+#   newest version of a row it locks, so a job another worker claimed and
+#   committed since our snapshot no longer matches `status = 'queued'`.
+_CLAIM = """
+    UPDATE taskq_jobs
+    SET status = 'running', attempts = attempts + 1, updated_at = now()
+    WHERE id = (
+        SELECT id
+        FROM taskq_jobs
+        WHERE queue = %(queue)s AND status = 'queued' AND run_at <= %(now)s
+        ORDER BY run_at, created_at
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, queue, task, payload, status, attempts, max_attempts, last_error, run_at,
+        created_at
 """
 
 
@@ -110,7 +141,31 @@ class PostgresBackend:
         return None if row is None else _job_from_row(row)
 
     def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
-        raise NotImplementedError("PostgresBackend.claim is not implemented yet")
+        """Mark the oldest due QUEUED job in `queue` RUNNING and return it.
+
+        A job is due when `run_at <= now`; `now` defaults to this process's
+        clock (`datetime.now(UTC)`), like `InMemoryBackend`, and must be
+        timezone-aware (D008). Ties on `run_at` go to the job created first.
+        Returns None if no job is due. The claim is committed before this
+        returns, and many threads or processes can claim from the same queue
+        at once without ever getting the same job.
+        """
+        now = _require_aware_now(now)
+        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
+            row = cur.execute(_CLAIM, {"queue": queue, "now": now}).fetchone()
+        if row is None:
+            return None
+        job = _job_from_row(row)
+        logger.debug(
+            "claimed job",
+            extra={
+                "job_id": str(job.id),
+                "queue": job.queue,
+                "task": job.task,
+                "attempt": job.attempts,
+            },
+        )
+        return job
 
     def ack(self, job_id: uuid.UUID) -> None:
         raise NotImplementedError("PostgresBackend.ack is not implemented yet")

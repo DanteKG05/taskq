@@ -62,3 +62,21 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 **Decision:** `Job.__post_init__` raises `ValueError` if `run_at` or `created_at` is naive. Timestamps read back from Postgres are converted to UTC, whatever the session `TimeZone`, so they look like the ones `Job` creates by default. (PR #18)
 **Alternatives:** Assume naive means UTC and attach `tzinfo` (silently wrong for callers who meant local time); validate only in `PostgresBackend.enqueue` (the in-memory backend would still accept jobs it cannot claim, so the backends would drift).
 **Consequences:** Callers must pass aware datetimes, e.g. `datetime.now(UTC)`. This applies to every backend.
+
+## D009: Claiming with `FOR UPDATE SKIP LOCKED`
+
+**Context:** Many workers poll the same queue. A claim must hand each due job to exactly one worker (no double claims), must never leave a job unclaimable (no lost jobs), and should not make workers wait on each other.
+**Decision:**
+- `PostgresBackend.claim` is one autocommit statement: `UPDATE taskq_jobs SET status = 'running', attempts = attempts + 1 … WHERE id = (SELECT id … WHERE queue = $1 AND status = 'queued' AND run_at <= $2 ORDER BY run_at, created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING …`. The row lock is held only for that statement; the RUNNING status, not a lock, is what keeps the job claimed afterwards.
+- `SKIP LOCKED` makes a claim pass over rows another claim has locked and take the next due job, instead of queueing behind that claim. Under READ COMMITTED, `FOR UPDATE` re-checks the `WHERE` against the newest version of a row it locks, so a job another worker has just claimed and committed no longer matches `status = 'queued'` and is not taken again.
+- The subquery is compared with `=`, not `IN`: a scalar subquery is an InitPlan that runs once, while `IN (…)` can be planned as a join that re-runs `LIMIT 1` and claims more than one row.
+- `claim`'s `now` defaults to the worker's clock (`datetime.now(UTC)`), as in `InMemoryBackend`, and must be timezone-aware in every backend (a naive `now` raises `ValueError`; this extends D008 to the claim side).
+- Tests: the contract suite races 8 threads (each claim on its own connection) over 500 jobs and checks every job ends RUNNING with `attempts == 1`; a Postgres test holds a row lock in another session and checks the claim skips it rather than waiting (`lock_timeout` turns a regression into a failure, not a hang); and an `EXPLAIN` of the real claim SQL must use `taskq_jobs_claim_idx` with no Sort node, so the D006 index reasoning stays tested. (PR for #4)
+
+**Alternatives:**
+- *Advisory locks* (`pg_try_advisory_lock(hashtext(id::text))` while scanning candidates): the lock lives outside the row, so the query must still filter out already-claimed jobs, session-level advisory locks must be released explicitly (and leak if a connection is reused without releasing them), and the planner may evaluate the lock function on rows the `LIMIT` later discards, taking locks nobody uses. Row locks with `SKIP LOCKED` are released by the statement's commit and are what Postgres designed for this.
+- *Plain `FOR UPDATE`* (no `SKIP LOCKED`): correct, but every concurrent claim waits on the same oldest row, so workers serialize.
+- *`SERIALIZABLE` and retry on serialization failure*: correct, but concurrent claims mostly conflict on the same row, so throughput collapses into retries.
+- *The database clock* (`now()`) as the default `now`: one clock for all workers, but producers set `run_at` with their own clocks anyway, and the two backends would then default differently.
+
+**Consequences:** Claims do not block each other; contention costs a skipped row, not a wait. Claim order is strict FIFO by `(run_at, created_at)` per queue only among unlocked rows: under concurrency a claim may take the second-oldest job while the oldest is being claimed by someone else. Scheduling precision depends on clock sync between producers and workers (NTP); a worker whose clock runs ahead claims scheduled jobs early by the skew. A job claimed by a worker that then dies stays RUNNING until the M3 visibility timeout / reaper exists.

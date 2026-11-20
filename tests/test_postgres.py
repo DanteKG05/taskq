@@ -1,14 +1,18 @@
 """PostgresBackend behavior beyond the shared contract tests in test_backend.py.
 
-Mainly transactional enqueue: a job enqueued on the caller's connection
-commits or rolls back together with the caller's other writes (DECISIONS.md
-D001, D007).
+Transactional enqueue: a job enqueued on the caller's connection commits or
+rolls back together with the caller's other writes (DECISIONS.md D001, D007).
+Claim: rows locked by other sessions are skipped, not waited on, and the claim
+query is served by the partial claim index without a sort (D006, D009).
 """
 
 from __future__ import annotations
 
+import json
 import threading
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 
 import psycopg
 import pytest
@@ -17,6 +21,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.pq import TransactionStatus
 
 from taskq import Job, PostgresBackend
+from taskq.postgres import _CLAIM
 
 
 class Boom(Exception):
@@ -135,3 +140,89 @@ def test_one_backend_can_be_shared_by_threads(postgres_backend: PostgresBackend)
     for batch in jobs:
         for job in batch:
             assert postgres_backend.get(job.id) == job
+
+
+# --- claim -------------------------------------------------------------------
+
+
+def _with_options(conninfo: str, extra: str) -> str:
+    """`conninfo` with extra server `-c` options, keeping the test schema's search_path."""
+    options = conninfo_to_dict(conninfo).get("options", "")
+    return make_conninfo(conninfo, options=f"{options} {extra}")
+
+
+def test_claim_skips_a_job_locked_by_another_transaction(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    first = postgres_backend.enqueue(Job(task="first", run_at=t0))
+    second = postgres_backend.enqueue(Job(task="second", run_at=t0 + timedelta(seconds=1)))
+    # lock_timeout: if claim ever waited on the lock instead of skipping the
+    # row, this test would fail with LockNotAvailable instead of hanging.
+    impatient = PostgresBackend(_with_options(jobs_conninfo, "-c lock_timeout=2s"))
+
+    with psycopg.connect(jobs_conninfo) as other:
+        # Another session (e.g. a worker mid-claim) holds a row lock on the oldest job.
+        other.execute("SELECT 1 FROM taskq_jobs WHERE id = %s FOR UPDATE", (first.id,))
+        claimed = impatient.claim(now=t0 + timedelta(seconds=2))
+        assert claimed is not None and claimed.id == second.id
+        assert impatient.claim(now=t0 + timedelta(seconds=2)) is None
+        other.rollback()
+
+    # Once the lock is released the skipped job is claimable again.
+    claimed = impatient.claim(now=t0 + timedelta(seconds=2))
+    assert claimed is not None and claimed.id == first.id
+
+
+def test_claim_returns_utc_whatever_the_session_timezone(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    tokyo = PostgresBackend(_with_options(jobs_conninfo, "-c TimeZone=Asia/Tokyo"))
+    run_at = datetime(2030, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
+    job = postgres_backend.enqueue(Job(task="t", run_at=run_at))
+
+    # run_at is 10:00Z. The session TimeZone must not shift that boundary.
+    assert tokyo.claim(now=datetime(2030, 1, 1, 9, 59, 59, tzinfo=UTC)) is None
+    claimed = tokyo.claim(now=datetime(2030, 1, 1, 10, tzinfo=UTC))
+    assert claimed is not None and claimed.id == job.id
+    assert claimed.run_at == run_at
+    assert claimed.run_at.tzinfo is UTC
+
+
+def _plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield node
+    for child in node.get("Plans", []):
+        yield from _plan_nodes(child)
+
+
+@pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
+def test_claim_query_uses_the_claim_index_without_sorting(jobs_conninfo: str) -> None:
+    # The claim index (D006) is only useful if Postgres can read the oldest due
+    # job straight off it: an index scan on taskq_jobs_claim_idx and no Sort.
+    # enable_seqscan=off stops the planner from preferring a seq scan just
+    # because the test table is tiny; it still chooses among the indexes.
+    with psycopg.connect(jobs_conninfo) as conn:
+        conn.execute("SET LOCAL enable_seqscan = off")
+        row = conn.execute(
+            "EXPLAIN (FORMAT JSON) " + _CLAIM,
+            {"queue": "default", "now": datetime(2030, 1, 1, tzinfo=UTC)},
+        ).fetchone()
+        conn.rollback()
+    assert row is not None
+    plan = row[0] if isinstance(row[0], list) else json.loads(row[0])
+    nodes = list(_plan_nodes(plan[0]["Plan"]))
+    node_types = [n["Node Type"] for n in nodes]
+    assert "Sort" not in node_types and "Incremental Sort" not in node_types, node_types
+    assert any(n.get("Index Name") == "taskq_jobs_claim_idx" for n in nodes), nodes
+
+
+def test_claim_sets_updated_at(postgres_backend: PostgresBackend, jobs_conninfo: str) -> None:
+    job = postgres_backend.enqueue(Job(task="t"))
+    query = "SELECT updated_at FROM taskq_jobs WHERE id = %s"
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        before = conn.execute(query, (job.id,)).fetchone()
+        assert postgres_backend.claim() is not None
+        after = conn.execute(query, (job.id,)).fetchone()
+    assert before is not None and after is not None
+    # D006: updated_at is maintained by the backend's UPDATEs, not a trigger.
+    assert after[0] > before[0]

@@ -29,6 +29,20 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _require_aware_now(now: datetime | None) -> datetime:
+    """Return `now`, or the current time if it is None; reject naive datetimes.
+
+    Backends compare `now` with stored `run_at` values, which are always aware
+    (D008). A naive `now` would raise TypeError in Python and be read in the
+    session's TimeZone by Postgres, so the backends would disagree.
+    """
+    if now is None:
+        return _now()
+    if now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now
+
+
 @dataclass
 class Job:
     """A unit of work: a named task plus a JSON-serializable payload."""
