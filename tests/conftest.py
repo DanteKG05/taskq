@@ -18,15 +18,6 @@ from taskq import Backend, InMemoryBackend, PostgresBackend
 from taskq.migrate import migrate
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers",
-        "postgres_pending(reason): the test uses a PostgresBackend operation that is not "
-        "implemented yet; on the postgres backend it is a strict xfail that only accepts "
-        "NotImplementedError",
-    )
-
-
 @pytest.fixture(scope="session")
 def database_url() -> str:
     """URL of the Postgres test database; skips (or fails in CI) if none is configured."""
@@ -57,13 +48,5 @@ def postgres_backend(jobs_conninfo: str) -> Iterator[PostgresBackend]:
 def backend(request: pytest.FixtureRequest) -> Iterator[Backend]:
     if request.param == "memory":
         yield InMemoryBackend()
-        return
-
-    pending = request.node.get_closest_marker("postgres_pending")
-    if pending is not None:
-        # strict: the test fails as soon as the operation is implemented (XPASS),
-        # so the marker has to be removed. raises=: any other error is a real failure.
-        request.applymarker(
-            pytest.mark.xfail(raises=NotImplementedError, strict=True, reason=pending.args[0])
-        )
-    yield request.getfixturevalue("postgres_backend")
+    else:
+        yield request.getfixturevalue("postgres_backend")

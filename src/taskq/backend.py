@@ -32,11 +32,24 @@ class Backend(Protocol):
         ...
 
     def ack(self, job_id: uuid.UUID) -> None:
-        """Mark a RUNNING job as SUCCEEDED."""
+        """Mark a RUNNING job as SUCCEEDED.
+
+        Raises KeyError if there is no such job and ValueError if it is not
+        RUNNING. The check and the update are atomic: of several concurrent
+        ack/fail calls on one claim of a job, exactly one succeeds. A late
+        call from a worker whose job was requeued and claimed again since is
+        not detected yet (DECISIONS.md D010, #24).
+        """
         ...
 
     def fail(self, job_id: uuid.UUID, error: str) -> Job:
-        """Record a failure: requeue if attempts remain, otherwise mark DEAD."""
+        """Record a failure of a RUNNING job and return the updated job.
+
+        Sets `last_error` to `error`, then requeues the job (QUEUED) if
+        attempts remain, otherwise marks it DEAD. `attempts` already counts
+        the failed run (claim incremented it). Raises like `ack`, with the
+        same atomicity.
+        """
         ...
 
     def get(self, job_id: uuid.UUID) -> Job | None: ...
@@ -90,5 +103,5 @@ class InMemoryBackend:
         if job is None:
             raise KeyError(f"unknown job {job_id}")
         if job.status is not JobStatus.RUNNING:
-            raise ValueError(f"job {job_id} is {job.status}, expected running")
+            raise ValueError(f"job {job_id} is not running (status is {job.status})")
         return job

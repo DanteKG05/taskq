@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment, CI service container and schema migrations are in place, and `PostgresBackend` can enqueue (including inside your own transaction), read and claim jobs (with `FOR UPDATE SKIP LOCKED`, so concurrent workers never get the same job); ack and fail are next. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -15,7 +15,7 @@ Most apps already run Postgres. Using it as the queue means one fewer system to 
 ```
 QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
    ▲                 │
-   └────retry────────┤ attempts < max_attempts (with backoff)
+   └────retry────────┤ attempts < max_attempts (backoff: M3)
                      └──────────▶ DEAD (dead-letter, inspectable, re-drivable)
 ```
 
@@ -26,7 +26,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, and claim with `SKIP LOCKED`; ack and fail *(in progress)* |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
@@ -35,7 +35,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 ## Roadmap
 
 - [x] M0: Job model, backend contract, in-memory backend, CI
-- [ ] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
+- [x] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
 - [ ] M2: Worker pool + task registry + graceful shutdown
 - [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [ ] M4: Dead-letter inspection and re-drive; idempotency keys
@@ -62,10 +62,19 @@ with psycopg.connect(url) as conn, conn.transaction():
     conn.execute("INSERT INTO orders (id) VALUES (%s)", (42,))
     backend.enqueue(Job(task="send_receipt", payload={"order_id": 42}), conn=conn)
 
-# Take the oldest due job in a queue (it is now RUNNING), or None if nothing is due.
-# Safe to call from many threads and processes at once: each job goes to one caller.
-# ack()/fail() land in #5; until then a claimed job stays RUNNING.
+# Take the oldest due job in a queue (it is now RUNNING), or None if no due job
+# is available right now. Safe to call from many threads and processes at once:
+# each job goes to one caller.
 claimed = backend.claim("default")
+# Finish it with ack() or fail(); the M2 worker loop will do this for you.
+if claimed is not None:
+    try:
+        handle(claimed)  # your code for claimed.task
+    except Exception as exc:
+        # Requeued if attempts remain, otherwise DEAD.
+        backend.fail(claimed.id, repr(exc))
+    else:
+        backend.ack(claimed.id)  # SUCCEEDED
 ```
 
 ## Development

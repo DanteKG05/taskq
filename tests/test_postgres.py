@@ -4,11 +4,14 @@ Transactional enqueue: a job enqueued on the caller's connection commits or
 rolls back together with the caller's other writes (DECISIONS.md D001, D007).
 Claim: rows locked by other sessions are skipped, not waited on, and the claim
 query is served by the partial claim index without a sort (D006, D009).
+Ack/fail: a call that waits on a concurrent update re-checks the job's status
+afterwards and does not overwrite it (D010).
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -19,7 +22,7 @@ from psycopg import errors
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.pq import TransactionStatus
 
-from taskq import Job, PostgresBackend
+from taskq import Job, JobStatus, PostgresBackend
 from taskq.postgres import _CLAIM
 
 
@@ -224,3 +227,80 @@ def test_claim_sets_updated_at(postgres_backend: PostgresBackend, jobs_conninfo:
         row = conn.execute("SELECT updated_at FROM taskq_jobs WHERE id = %s", (job.id,)).fetchone()
     # D006: updated_at is maintained by the backend's UPDATEs, not a trigger.
     assert row is not None and row[0] > long_ago
+
+
+# --- ack / fail ----------------------------------------------------------------
+
+
+def _wait_until_blocked_on_a_lock(conninfo: str, application_name: str) -> None:
+    """Return once a session named `application_name` is waiting on a lock."""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        while time.monotonic() < deadline:
+            row = conn.execute(
+                "SELECT 1 FROM pg_stat_activity"
+                " WHERE application_name = %s AND wait_event_type = 'Lock'",
+                (application_name,),
+            ).fetchone()
+            if row is not None:
+                return
+            time.sleep(0.01)
+    raise AssertionError(f"{application_name} never blocked on a lock")
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_ack_or_fail_that_loses_a_race_does_not_overwrite_the_winner(
+    postgres_backend: PostgresBackend, jobs_conninfo: str, op: str
+) -> None:
+    # Deterministic version of the contract race test: another session has
+    # already locked the running job and is about to requeue it (as a
+    # concurrent fail() would). Our call must wait for that transaction, then
+    # see the job is no longer running, rather than finishing it anyway.
+    job = postgres_backend.enqueue(Job(task="t", max_attempts=3))
+    assert postgres_backend.claim() is not None
+    name = f"taskq-race-{op}"
+    # lock_timeout: a regression that waits forever fails instead of hanging.
+    loser = PostgresBackend(
+        make_conninfo(_with_options(jobs_conninfo, "-c lock_timeout=10s"), application_name=name)
+    )
+    outcome: list[BaseException | None] = []
+
+    def finish() -> None:
+        try:
+            if op == "ack":
+                loser.ack(job.id)
+            else:
+                loser.fail(job.id, "late")
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    with psycopg.connect(jobs_conninfo) as winner:
+        winner.execute(
+            "UPDATE taskq_jobs SET status = 'queued', last_error = 'first' WHERE id = %s",
+            (job.id,),
+        )
+        thread = threading.Thread(target=finish)
+        thread.start()
+        _wait_until_blocked_on_a_lock(jobs_conninfo, name)
+        winner.commit()
+    thread.join(timeout=30)
+
+    assert len(outcome) == 1 and isinstance(outcome[0], ValueError), outcome
+    stored = postgres_backend.get(job.id)
+    assert stored is not None
+    assert (stored.status, stored.last_error) == (JobStatus.QUEUED, "first")
+
+
+def test_ack_and_fail_set_updated_at(postgres_backend: PostgresBackend, jobs_conninfo: str) -> None:
+    acked = postgres_backend.enqueue(Job(task="a"))
+    failed = postgres_backend.enqueue(Job(task="f"))
+    long_ago = datetime(2000, 1, 1, tzinfo=UTC)
+    assert postgres_backend.claim() is not None
+    assert postgres_backend.claim() is not None
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        conn.execute("UPDATE taskq_jobs SET updated_at = %s", (long_ago,))
+        postgres_backend.ack(acked.id)
+        postgres_backend.fail(failed.id, "boom")
+        rows = conn.execute("SELECT updated_at FROM taskq_jobs").fetchall()
+    assert len(rows) == 2 and all(row[0] > long_ago for row in rows)
