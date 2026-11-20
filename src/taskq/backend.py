@@ -13,14 +13,22 @@ import uuid
 from datetime import datetime
 from typing import Protocol
 
-from taskq.job import Job, JobStatus, _now
+from taskq.job import Job, JobStatus, _require_aware_now
 
 
 class Backend(Protocol):
     def enqueue(self, job: Job) -> Job: ...
 
     def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
-        """Atomically take the oldest due QUEUED job and mark it RUNNING."""
+        """Atomically take the oldest due QUEUED job and mark it RUNNING.
+
+        Due means `run_at <= now`; ties on `run_at` go to the job created
+        first. Increments `attempts`. `now` defaults to the current time and
+        must be timezone-aware (ValueError otherwise). Returns None if no due
+        job is available; a backend may skip due jobs it cannot take without
+        waiting (Postgres skips row-locked ones, D009), so None does not
+        always mean the queue is empty.
+        """
         ...
 
     def ack(self, job_id: uuid.UUID) -> None:
@@ -47,7 +55,7 @@ class InMemoryBackend:
         return job
 
     def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
-        now = now or _now()
+        now = _require_aware_now(now)
         with self._lock:
             due = [
                 j

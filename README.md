@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment, CI service container and schema migrations are in place, and `PostgresBackend` can enqueue (including inside your own transaction) and read jobs; claiming with `SKIP LOCKED`, ack and fail are next. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 1: Postgres backend.** M0 (job lifecycle, in-memory reference backend, contract test suite) is done; the Postgres dev environment, CI service container and schema migrations are in place, and `PostgresBackend` can enqueue (including inside your own transaction), read and claim jobs (with `FOR UPDATE SKIP LOCKED`, so concurrent workers never get the same job); ack and fail are next. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -26,7 +26,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction) and get; claim with `SKIP LOCKED`, ack and fail *(in progress)* |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, and claim with `SKIP LOCKED`; ack and fail *(in progress)* |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
@@ -61,6 +61,11 @@ job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
 with psycopg.connect(url) as conn, conn.transaction():
     conn.execute("INSERT INTO orders (id) VALUES (%s)", (42,))
     backend.enqueue(Job(task="send_receipt", payload={"order_id": 42}), conn=conn)
+
+# Take the oldest due job in a queue (it is now RUNNING), or None if nothing is due.
+# Safe to call from many threads and processes at once: each job goes to one caller.
+# ack()/fail() land in #5; until then a claimed job stays RUNNING.
+claimed = backend.claim("default")
 ```
 
 ## Development

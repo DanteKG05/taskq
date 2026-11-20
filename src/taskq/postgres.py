@@ -10,9 +10,12 @@ Each operation opens its own short-lived connection from `conninfo`, so one
 inserted in the caller's transaction and commits or rolls back with their
 own writes (D001).
 
-Implemented so far: `enqueue` and `get`. `claim` (with `FOR UPDATE SKIP
-LOCKED`), `ack` and `fail` are not implemented yet and raise
-NotImplementedError.
+`claim` takes the oldest due job in one statement, locking it with `FOR
+UPDATE SKIP LOCKED` so concurrent workers each get a different job without
+waiting on each other (D009).
+
+Implemented so far: `enqueue`, `get` and `claim`. `ack` and `fail` are not
+implemented yet and raise NotImplementedError.
 """
 
 from __future__ import annotations
@@ -26,25 +29,57 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from taskq.job import Job, JobStatus
+from taskq.job import Job, JobStatus, _require_aware_now
 
 if TYPE_CHECKING:
     from taskq.backend import Backend
 
 logger = logging.getLogger(__name__)
 
-_INSERT = """
-    INSERT INTO taskq_jobs
-        (id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at)
+# The columns that make up a Job, in one place: every statement that reads a
+# job back (SELECT, RETURNING) uses this list, and _job_from_row reads it.
+_JOB_COLUMNS = (
+    "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at"
+)
+
+_INSERT = f"""
+    INSERT INTO taskq_jobs ({_JOB_COLUMNS})
     VALUES
         (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
          %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s)
 """
 
-_SELECT_BY_ID = """
-    SELECT id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at
+_SELECT_BY_ID = f"""
+    SELECT {_JOB_COLUMNS}
     FROM taskq_jobs
     WHERE id = %s
+"""
+
+
+# One statement, so the claim is atomic without an explicit transaction
+# (DECISIONS.md D009):
+# - The subquery finds the oldest due queued job through taskq_jobs_claim_idx
+#   (its WHERE and ORDER BY match the partial index, D006) and locks it.
+#   SKIP LOCKED makes it pass over rows other claims have locked instead of
+#   waiting for them, so concurrent claims each take a different job.
+# - `id = (subquery)` makes the subquery a scalar InitPlan that runs exactly
+#   once. `id IN (subquery)` could be planned as a join that re-runs the
+#   LIMIT 1 subquery and locks (and claims) more than one row.
+# - Under READ COMMITTED, FOR UPDATE re-checks the WHERE clause against the
+#   newest version of a row it locks, so a job another worker claimed and
+#   committed since our snapshot no longer matches `status = 'queued'`.
+_CLAIM = f"""
+    UPDATE taskq_jobs
+    SET status = 'running', attempts = attempts + 1, updated_at = now()
+    WHERE id = (
+        SELECT id
+        FROM taskq_jobs
+        WHERE queue = %(queue)s AND status = 'queued' AND run_at <= %(now)s
+        ORDER BY run_at, created_at
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING {_JOB_COLUMNS}
 """
 
 
@@ -110,7 +145,32 @@ class PostgresBackend:
         return None if row is None else _job_from_row(row)
 
     def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
-        raise NotImplementedError("PostgresBackend.claim is not implemented yet")
+        """See `Backend.claim`. Postgres specifics (DECISIONS.md D009):
+
+        - The claim is committed before this returns, and any number of
+          threads or processes can claim from one queue at once without ever
+          getting the same job.
+        - Due jobs that another session holds a row lock on are skipped, not
+          waited for, so None means "nothing claimable right now", not
+          necessarily "queue empty".
+        - `now` defaults to this process's clock, not the database's.
+        """
+        now = _require_aware_now(now)
+        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
+            row = cur.execute(_CLAIM, {"queue": queue, "now": now}).fetchone()
+        if row is None:
+            return None
+        job = _job_from_row(row)
+        logger.debug(
+            "claimed job",
+            extra={
+                "job_id": str(job.id),
+                "queue": job.queue,
+                "task": job.task,
+                "attempt": job.attempts,
+            },
+        )
+        return job
 
     def ack(self, job_id: uuid.UUID) -> None:
         raise NotImplementedError("PostgresBackend.ack is not implemented yet")
