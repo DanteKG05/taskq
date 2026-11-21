@@ -253,10 +253,15 @@ def test_a_job_that_vanished_while_its_handler_ran_is_a_lost_claim(
     assert "unknown job" in record.__dict__["claim_lost_reason"]
 
 
-@pytest.mark.parametrize("op", ["ack", "fail"])
+@pytest.mark.parametrize("op", ["claim", "ack", "fail"])
 def test_other_backend_errors_escape_the_loop(op: str) -> None:
     # A worker that cannot reach its database should stop, not log forever (D011).
     class UnreachableBackend(InMemoryBackend):
+        def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+            if op == "claim":
+                raise ConnectionError("database unreachable")
+            return super().claim(queue, now)
+
         def ack(self, job_id: uuid.UUID) -> None:
             raise ConnectionError("database unreachable")
 
@@ -267,7 +272,7 @@ def test_other_backend_errors_escape_the_loop(op: str) -> None:
     registry = TaskRegistry()
     registry.register("ack", lambda job: None)
     registry.register("fail", lambda job: 1 / 0)
-    backend.enqueue(Job(task=op))
+    backend.enqueue(Job(task="fail" if op == "fail" else "ack"))
     worker, _ = _worker_that_stops_when_idle(backend, registry)
 
     with pytest.raises(ConnectionError):
