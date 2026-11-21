@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** Next: the task registry and worker loop. Done so far:
+🚧 **Milestone 2: workers.** The task registry and a single-worker run loop are in; next: a pool of concurrent workers with graceful shutdown. Done so far:
 
 - **M0:** job lifecycle, in-memory reference backend, contract test suite.
 - **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
@@ -41,7 +41,8 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.cli` | `python -m taskq`: `enqueue` and `get` commands, printing jobs as JSON (`taskq.job.job_to_dict`) |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
-| `taskq.worker` | Worker pool (calls `reap()` periodically), task registry, graceful shutdown *(planned)* |
+| `taskq.registry` | `TaskRegistry`: maps task names to handler functions |
+| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail); worker pool (calls `reap()` periodically) and graceful shutdown *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
@@ -87,13 +88,33 @@ stored = backend.enqueue(receipt)
 if stored.id != receipt.id:
     print("already enqueued:", stored.id, stored.status)
 
+# Run jobs: register a handler per task name, then start a worker on a queue.
+from taskq import TaskRegistry, Worker
+
+registry = TaskRegistry()
+
+
+@registry.task("send_email")  # the name stored in Job.task
+def send_email(job: Job) -> None:
+    mailer.send(to=job.payload["to"])  # raising fails the attempt; it is retried
+
+
+worker = Worker(backend, registry, queue="default")
+worker.run()  # until worker.stop() is called, e.g. from another thread
+```
+
+`Worker.run()` claims due jobs one at a time and acks each one whose handler returns. If the handler raises (or no handler is registered for the task), the job is failed with the error text and requeued until `max_attempts`, then marked DEAD. A failing handler never stops the loop. When no job is due it waits `idle_wait` seconds (default 0.5) and tries again. Each attempt is logged once on the `taskq.worker` logger with `job_id`, `queue`, `task`, `attempt`, `outcome` and `duration_ms`.
+
+You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
+
+```python
 # Take the oldest due job in a queue (it is now RUNNING), or None if no due job
 # is available right now. Safe to call from many threads and processes at once:
 # each job goes to one caller. The claim expires after visibility_timeout.
 claimed = backend.claim("default", visibility_timeout=timedelta(minutes=10))
-# Finish it with ack() or fail(), passing the job claim() returned. The M2
-# worker loop will do this for you, and will apply a per-task backoff once #31
-# lands. Both raise ClaimLostError if the claim expired and the job was reaped.
+# Finish it with ack() or fail(), passing the job claim() returned. `Worker`
+# does this for you (a per-task backoff is planned in #31). Both raise
+# ClaimLostError if the claim expired and the job was reaped.
 if claimed is not None:
     try:
         handle(claimed)  # your code for claimed.task
