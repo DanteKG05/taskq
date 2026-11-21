@@ -8,12 +8,14 @@ not orphan the jobs already queued under its old name (DECISIONS.md D011).
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 
 from taskq.job import Job
 
 #: A task handler receives the claimed job (payload, id, attempt number).
 #: Its return value is ignored; raising an exception fails the attempt.
+#: Handlers are synchronous: the worker does not run an event loop.
 Handler = Callable[[Job], object]
 
 
@@ -37,7 +39,13 @@ class TaskRegistry:
 
         Raises ValueError if `name` is empty or already registered: two
         handlers for one name would make which one runs depend on import order.
+        Raises TypeError for an `async def` handler: calling it only creates a
+        coroutine, so the job would be acked without its body ever running.
         """
+        if inspect.iscoroutinefunction(handler):
+            raise TypeError(
+                f"task {name!r}: async handlers are not supported; register a regular function"
+            )
         if not name:
             raise ValueError("task name must be non-empty")
         if name in self._handlers:

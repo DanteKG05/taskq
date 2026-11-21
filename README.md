@@ -103,7 +103,7 @@ worker = Worker(backend, registry, queue="default")
 worker.run()  # until worker.stop() is called, e.g. from another thread
 ```
 
-`Worker.run()` claims due jobs one at a time and acks each one whose handler returns. If the handler raises (or no handler is registered for the task), the job is failed with the error text and requeued until `max_attempts`, then marked DEAD. A failing handler never stops the loop. When no job is due it waits `idle_wait` seconds (default 0.5) and tries again. Each attempt is logged once on the `taskq.worker` logger with `job_id`, `queue`, `task`, `attempt`, `outcome` and `duration_ms`.
+`Worker.run()` claims due jobs one at a time and acks each one whose handler returns. Handlers are regular (synchronous) functions. If the handler raises (or no handler is registered for the task), the job is failed with a one-line error summary and requeued until `max_attempts`, then marked DEAD. A failing handler never stops the loop. When no job is due it waits `idle_wait` seconds (default 0.5) and tries again. Each attempt is logged once on the `taskq.worker` logger with `job_id`, `queue`, `task`, `attempt`, `outcome` and `duration_ms` (the handler's run time).
 
 You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 

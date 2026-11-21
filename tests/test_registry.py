@@ -41,3 +41,14 @@ def test_registering_a_name_twice_raises() -> None:
 def test_empty_task_name_is_rejected() -> None:
     with pytest.raises(ValueError, match="non-empty"):
         TaskRegistry().register("", lambda job: None)
+
+
+def test_async_handlers_are_rejected() -> None:
+    registry = TaskRegistry()
+
+    async def send_email(job: Job) -> None:
+        pass
+
+    with pytest.raises(TypeError, match="async handlers are not supported"):
+        registry.task("send_email")(send_email)
+    assert registry.get("send_email") is None

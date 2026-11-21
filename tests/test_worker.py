@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from taskq import Backend, InMemoryBackend, Job, JobStatus, TaskRegistry, Worker
+from taskq.worker import MAX_ERROR_LENGTH
 
 
 def _stored(backend: Backend, job_id: uuid.UUID) -> Job:
@@ -229,6 +230,118 @@ def test_a_lost_claim_is_logged_not_raised(
     [record] = _attempt_records(caplog)
     assert record.levelno == logging.WARNING
     assert record.__dict__["outcome"] == "claim_lost"
+    assert "not running" in record.__dict__["claim_lost_reason"]
+
+
+def test_a_job_that_vanished_while_its_handler_ran_is_a_lost_claim(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class ForgetfulBackend(InMemoryBackend):
+        def ack(self, job_id: uuid.UUID) -> None:
+            raise KeyError(f"unknown job {job_id}")
+
+    backend = ForgetfulBackend()
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    backend.enqueue(Job(task="t"))
+    caplog.set_level(logging.INFO, logger="taskq.worker")
+
+    assert Worker(backend, registry).run_once() is True
+
+    [record] = _attempt_records(caplog)
+    assert record.__dict__["outcome"] == "claim_lost"
+    assert "unknown job" in record.__dict__["claim_lost_reason"]
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_other_backend_errors_escape_the_loop(op: str) -> None:
+    # A worker that cannot reach its database should stop, not log forever (D011).
+    class UnreachableBackend(InMemoryBackend):
+        def ack(self, job_id: uuid.UUID) -> None:
+            raise ConnectionError("database unreachable")
+
+        def fail(self, job_id: uuid.UUID, error: str) -> Job:
+            raise ConnectionError("database unreachable")
+
+    backend = UnreachableBackend()
+    registry = TaskRegistry()
+    registry.register("ack", lambda job: None)
+    registry.register("fail", lambda job: 1 / 0)
+    backend.enqueue(Job(task=op))
+    worker, _ = _worker_that_stops_when_idle(backend, registry)
+
+    with pytest.raises(ConnectionError):
+        worker.run()
+
+
+@pytest.mark.parametrize(
+    ("message", "stored"),
+    [
+        # Postgres text cannot hold NUL: storing it raw would make fail() raise.
+        ("bad byte \x00 here", "ValueError: bad byte  here"),
+        ("first line\nsecond line\n  third", "ValueError: first line"),
+        ("", "ValueError"),
+        ("x" * 2000, ("ValueError: " + "x" * 2000)[: MAX_ERROR_LENGTH - 1] + "…"),
+    ],
+    ids=["nul", "multi-line", "empty", "long"],
+)
+def test_the_stored_error_is_one_safe_capped_line(
+    backend: Backend, message: str, stored: str
+) -> None:
+    registry = TaskRegistry()
+
+    @registry.task("t")
+    def raises(job: Job) -> None:
+        raise ValueError(message)
+
+    job = backend.enqueue(Job(task="t"))
+    assert Worker(backend, registry).run_once() is True
+
+    stored_job = _stored(backend, job.id)
+    assert stored_job.status is JobStatus.QUEUED
+    assert stored_job.last_error == stored
+    assert len(stored) <= MAX_ERROR_LENGTH
+
+
+def test_an_exception_whose_str_raises_is_still_recorded(backend: Backend) -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no str for you")
+
+    registry = TaskRegistry()
+
+    @registry.task("t")
+    def raises(job: Job) -> None:
+        raise Unprintable
+
+    job = backend.enqueue(Job(task="t"))
+    assert Worker(backend, registry).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.QUEUED
+    assert stored.last_error == "Unprintable: <str() of the exception failed>"
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_a_handler_that_returns_an_awaitable_fails_the_job(backend: Backend) -> None:
+    # register() rejects `async def` functions, but a callable object can still
+    # hand back a coroutine. Its body never ran, so the job must not be acked.
+    ran: list[str] = []
+
+    class AsyncCallable:
+        async def __call__(self, job: Job) -> None:
+            ran.append("body")
+
+    registry = TaskRegistry()
+    registry.register("t", AsyncCallable())
+    job = backend.enqueue(Job(task="t"))
+
+    assert Worker(backend, registry).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert ran == []
+    assert stored.status is JobStatus.QUEUED
+    assert stored.last_error == "handler returned an awaitable; async handlers are not supported"
 
 
 def test_keyboard_interrupt_in_a_handler_propagates(backend: Backend) -> None:

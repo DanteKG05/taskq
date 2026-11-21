@@ -4,9 +4,10 @@ A `Worker` takes jobs from one queue of a `Backend` and runs each with the
 handler its `TaskRegistry` has for the job's task name:
 
 - the handler returns: the job is acked (SUCCEEDED);
-- the handler raises an `Exception`, or no handler is registered: the job is
-  failed with the error text, so the backend requeues it while attempts
-  remain and marks it DEAD after that.
+- the handler raises an `Exception`, returns an awaitable (async handlers are
+  not supported), or no handler is registered: the job is failed with a
+  one-line error summary, so the backend requeues it while attempts remain
+  and marks it DEAD after that.
 
 Handler exceptions never escape the loop. Errors from the backend itself
 (e.g. the database is unreachable) do, so a misconfigured worker stops
@@ -16,11 +17,13 @@ ran (see `Worker.run_once`). Design notes are in DECISIONS.md D011.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Literal
 
 from taskq.backend import Backend
 from taskq.job import JobStatus
@@ -28,8 +31,10 @@ from taskq.registry import TaskRegistry
 
 logger = logging.getLogger(__name__)
 
+Outcome = Literal["succeeded", "retrying", "dead", "claim_lost"]
+
 # Log level of the one record written per job attempt, by outcome.
-_OUTCOME_LEVELS = {
+_OUTCOME_LEVELS: dict[Outcome, int] = {
     "succeeded": logging.INFO,
     "retrying": logging.WARNING,
     "dead": logging.ERROR,
@@ -37,8 +42,36 @@ _OUTCOME_LEVELS = {
 }
 
 
+#: Longest `last_error` the worker writes; longer summaries are truncated.
+MAX_ERROR_LENGTH = 500
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _one_line(text: str) -> str:
+    """Make `text` safe and small to store: no NUL, first line only, capped length.
+
+    Postgres `text` cannot hold NUL, so an unsanitized message would make
+    `fail` itself raise and take the worker down with the job still RUNNING.
+    """
+    lines = text.replace("\x00", "").strip().splitlines()
+    line = lines[0] if lines else ""
+    if len(line) > MAX_ERROR_LENGTH:
+        line = line[: MAX_ERROR_LENGTH - 1] + "…"
+    return line
+
+
+def _error_summary(exc: Exception) -> str:
+    """`"<ExceptionType>: <first line of message>"`, made safe by `_one_line`."""
+    try:
+        message = str(exc)
+    except Exception:
+        # A broken __str__ must not turn into an error the loop cannot record.
+        message = "<str() of the exception failed>"
+    name = type(exc).__name__
+    return _one_line(f"{name}: {message}" if message else name)
 
 
 class Worker:
@@ -108,20 +141,32 @@ class Worker:
         if job is None:
             return False
 
-        started = time.monotonic()
         handler = self.registry.get(job.task)
         exc: Exception | None = None
         error: str | None = None
+        started = time.monotonic()
         if handler is None:
-            error = f"no handler registered for task {job.task!r}"
+            error = _one_line(f"no handler registered for task {job.task!r}")
         else:
             try:
-                handler(job)
+                result = handler(job)
             except Exception as e:
                 exc = e
                 # The job keeps a one-line summary; the traceback goes to the log.
-                error = f"{type(e).__qualname__}: {e}"
+                error = _error_summary(e)
+            else:
+                if inspect.isawaitable(result):
+                    # An async handler that slipped past register()'s check
+                    # (e.g. a callable object): its body has not run, so
+                    # acking would record work that never happened.
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    error = "handler returned an awaitable; async handlers are not supported"
+        # Handler time only; the ack/fail round trip below is not included.
+        duration_ms = round((time.monotonic() - started) * 1000, 3)
 
+        outcome: Outcome
+        lost_reason: str | None = None
         try:
             if error is None:
                 self.backend.ack(job.id)
@@ -129,9 +174,9 @@ class Worker:
             else:
                 failed = self.backend.fail(job.id, error)
                 outcome = "dead" if failed.status is JobStatus.DEAD else "retrying"
-        except (KeyError, ValueError):
+        except (KeyError, ValueError) as e:
             outcome = "claim_lost"
-        duration_ms = round((time.monotonic() - started) * 1000, 3)
+            lost_reason = str(e)
 
         extra: dict[str, object] = {
             "job_id": str(job.id),
@@ -143,6 +188,8 @@ class Worker:
         }
         if error is not None:
             extra["error"] = error
+        if lost_reason is not None:
+            extra["claim_lost_reason"] = lost_reason
         logger.log(
             _OUTCOME_LEVELS[outcome],
             "job attempt finished: %s",
