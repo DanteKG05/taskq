@@ -186,7 +186,7 @@ def test_failed_job_is_not_claimable_until_its_backoff_elapses(backend: Backend)
     # A seeded delay with a microsecond part, so a backend that rounds the
     # stored run_at (or drops it) fails the boundary checks below.
     delay = Backoff(base=timedelta(seconds=1), cap=timedelta(minutes=1)).delay(
-        claimed.attempts, random.Random(8)
+        claimed.attempts, rng=random.Random(8)
     )
     assert delay.microseconds != 0
     retry_at = t0 + delay
@@ -203,13 +203,18 @@ def test_failed_job_is_not_claimable_until_its_backoff_elapses(backend: Backend)
 
 def test_a_backing_off_job_does_not_hold_up_the_queue(backend: Backend) -> None:
     t0 = datetime(2030, 1, 1, tzinfo=UTC)
-    flaky = backend.enqueue(Job(task="flaky", run_at=t0, created_at=t0))
+    flaky = backend.enqueue(Job(task="flaky", run_at=t0, created_at=t0, max_attempts=3))
     backend.claim(now=t0)
-    backend.fail(flaky.id, "boom", retry_at=t0 + timedelta(minutes=5))
-    # Created later, but due now: it is claimed while the retry waits.
+    retry_at = t0 + timedelta(minutes=5)
+    assert backend.fail(flaky.id, "boom", retry_at=retry_at).status is JobStatus.QUEUED
+    # Created later, but due now: it is claimed while the retry waits...
     other = backend.enqueue(Job(task="other", run_at=t0, created_at=t0 + timedelta(seconds=1)))
     claimed = backend.claim(now=t0 + timedelta(minutes=1))
     assert claimed is not None and claimed.id == other.id
+    # ...and the retry is still waiting afterwards.
+    assert backend.claim(now=t0 + timedelta(minutes=1)) is None
+    retried = backend.claim(now=retry_at)
+    assert retried is not None and retried.id == flaky.id
 
 
 def test_retry_at_is_ignored_when_the_job_goes_dead(backend: Backend) -> None:
@@ -266,7 +271,12 @@ def _finish(backend: Backend, op: str, job_id: uuid.UUID) -> None:
     if op == "ack":
         backend.ack(job_id)
     else:
-        backend.fail(job_id, "boom")
+        # With a retry_at, so tests that expect a refused fail() to change
+        # nothing also check that it leaves run_at alone.
+        backend.fail(job_id, "boom", retry_at=_FAR_FUTURE)
+
+
+_FAR_FUTURE = datetime(2100, 1, 1, tzinfo=UTC)
 
 
 def test_concurrent_claims_never_double_claim(backend: Backend) -> None:

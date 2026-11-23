@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -47,8 +47,6 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 ## Usage (so far)
 
 ```python
-from datetime import UTC, datetime
-
 import psycopg
 from taskq import Backoff, Job, PostgresBackend
 from taskq.migrate import migrate
@@ -58,6 +56,7 @@ with psycopg.connect(url) as conn:
     migrate(conn)  # creates taskq_jobs; safe to run repeatedly
 
 backend = PostgresBackend(url)
+backoff = Backoff()  # after failed attempt n, a random delay in [0, min(10 min, 1 s * 2**(n-1))]
 job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
 
 # Enqueue in your own transaction: the job only exists if the order commits.
@@ -69,15 +68,15 @@ with psycopg.connect(url) as conn, conn.transaction():
 # is available right now. Safe to call from many threads and processes at once:
 # each job goes to one caller.
 claimed = backend.claim("default")
-# Finish it with ack() or fail(); the M2 worker loop will do this for you.
-backoff = Backoff()  # after failed attempt n: a random delay in [0, min(10 min, 1 s * 2**(n-1))]
+# Finish it with ack() or fail(). The M2 worker loop will do this for you, and
+# will apply a per-task backoff once #31 lands.
 if claimed is not None:
     try:
         handle(claimed)  # your code for claimed.task
     except Exception as exc:
         # Requeued if attempts remain, and not claimable again until retry_at;
         # otherwise DEAD. Without retry_at, a requeued job is due again at once.
-        retry_at = datetime.now(UTC) + backoff.delay(claimed.attempts)
+        retry_at = backoff.retry_at(claimed.attempts)  # now + a random delay
         backend.fail(claimed.id, repr(exc), retry_at=retry_at)
     else:
         backend.ack(claimed.id)  # SUCCEEDED

@@ -2,10 +2,10 @@
 
 `Backoff` is exponential backoff with full jitter and a cap (DECISIONS.md
 D012). After the n-th failed attempt the delay is drawn uniformly from
-`[0, min(cap, base * 2 ** (n - 1))]`. The caller turns the delay into a time
-and passes it to `Backend.fail(..., retry_at=...)`:
+`[0, min(cap, base * 2 ** (n - 1))]`. `retry_at` turns the delay into the time
+to pass to `Backend.fail(..., retry_at=...)`:
 
-    retry_at = now + backoff.delay(claimed.attempts)
+    retry_at = backoff.retry_at(claimed.attempts, now=now)
     backend.fail(claimed.id, error, retry_at=retry_at)
 
 Delays are whole microseconds, the precision of a Postgres `timestamptz`, so
@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+
+from taskq.job import _require_aware_now
 
 _MICROSECOND = timedelta(microseconds=1)
 
@@ -42,7 +44,7 @@ class Backoff:
         """The largest delay after failed attempt number `attempt` (1-based)."""
         return timedelta(microseconds=self._ceiling_us(attempt))
 
-    def delay(self, attempt: int, rng: random.Random | None = None) -> timedelta:
+    def delay(self, attempt: int, *, rng: random.Random | None = None) -> timedelta:
         """A random delay in `[0, ceiling(attempt)]`, both ends included.
 
         `attempt` is the number of the attempt that just failed, i.e. the
@@ -53,6 +55,21 @@ class Backoff:
         ceiling_us = self._ceiling_us(attempt)
         randint = rng.randint if rng is not None else random.randint
         return timedelta(microseconds=randint(0, ceiling_us))
+
+    def retry_at(
+        self,
+        attempt: int,
+        *,
+        now: datetime | None = None,
+        rng: random.Random | None = None,
+    ) -> datetime:
+        """When a job whose attempt number `attempt` just failed is due again.
+
+        `now + delay(attempt)`. `now` defaults to the current time and must
+        be timezone-aware (ValueError otherwise), like `claim`'s `now`: both
+        are on the workers' clock (DECISIONS.md D009, D012).
+        """
+        return _require_aware_now(now) + self.delay(attempt, rng=rng)
 
     def _ceiling_us(self, attempt: int) -> int:
         if attempt < 1:

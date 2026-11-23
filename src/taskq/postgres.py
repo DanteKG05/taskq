@@ -241,17 +241,18 @@ class PostgresBackend:
             if row is None:
                 raise self._not_running_error(conn, job_id)
         job = _job_from_row(row)
-        logger.debug(
-            "failed job",
-            extra={
-                "job_id": str(job.id),
-                "queue": job.queue,
-                "task": job.task,
-                "attempt": job.attempts,
-                "status": job.status.value,
-                "run_at": job.run_at.isoformat(),
-            },
-        )
+        extra = {
+            "job_id": str(job.id),
+            "queue": job.queue,
+            "task": job.task,
+            "attempt": job.attempts,
+            "status": job.status.value,
+        }
+        if job.status is JobStatus.QUEUED:
+            # When the retry is due. A DEAD job's run_at is its old schedule,
+            # which would read like a retry time, so it is not logged.
+            extra["retry_at"] = job.run_at.isoformat()
+        logger.debug("failed job", extra=extra)
         return job
 
     @staticmethod

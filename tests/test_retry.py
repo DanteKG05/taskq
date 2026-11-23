@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -35,7 +35,7 @@ def test_delay_is_full_jitter_between_zero_and_the_ceiling() -> None:
     rng = random.Random(1234)
     for attempt in range(1, 10):
         ceiling = backoff.ceiling(attempt)
-        delays = [backoff.delay(attempt, rng) for _ in range(500)]
+        delays = [backoff.delay(attempt, rng=rng) for _ in range(500)]
         assert all(timedelta(0) <= d <= ceiling for d in delays)
         # Full jitter: the delays spread over the whole range, not just near the
         # ceiling ("equal jitter") or at it (no jitter).
@@ -47,14 +47,14 @@ def test_delay_includes_both_ends() -> None:
     # A one-microsecond ceiling leaves exactly two possible delays.
     backoff = Backoff(base=timedelta(microseconds=1), cap=timedelta(microseconds=1))
     rng = random.Random(0)
-    seen = {backoff.delay(1, rng) for _ in range(100)}
+    seen = {backoff.delay(1, rng=rng) for _ in range(100)}
     assert seen == {timedelta(0), timedelta(microseconds=1)}
 
 
 def test_delay_with_the_same_seed_is_reproducible() -> None:
     backoff = Backoff()
-    first = [backoff.delay(a, random.Random(42)) for a in range(1, 8)]
-    second = [backoff.delay(a, random.Random(42)) for a in range(1, 8)]
+    first = [backoff.delay(a, rng=random.Random(42)) for a in range(1, 8)]
+    second = [backoff.delay(a, rng=random.Random(42)) for a in range(1, 8)]
     assert first == second
 
 
@@ -64,13 +64,39 @@ def test_delay_is_whole_microseconds() -> None:
     backoff = Backoff(base=timedelta(milliseconds=1500), cap=timedelta(seconds=7))
     rng = random.Random(7)
     for attempt in range(1, 6):
-        delay = backoff.delay(attempt, rng)
+        delay = backoff.delay(attempt, rng=rng)
         assert delay == timedelta(microseconds=delay // timedelta(microseconds=1))
 
 
-def test_delay_without_an_rng_uses_the_shared_generator() -> None:
+def test_delay_without_an_rng_uses_the_shared_generator(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, int]] = []
+
+    def fake_randint(a: int, b: int) -> int:
+        calls.append((a, b))
+        return b
+
+    monkeypatch.setattr(random, "randint", fake_randint)
+    assert Backoff(base=SECOND, cap=SECOND).delay(3) == SECOND
+    assert calls == [(0, 1_000_000)]
+
+
+def test_retry_at_is_now_plus_the_delay() -> None:
+    backoff = Backoff(base=SECOND, cap=timedelta(minutes=1))
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    expected = now + backoff.delay(4, rng=random.Random(3))
+    assert backoff.retry_at(4, now=now, rng=random.Random(3)) == expected
+
+
+def test_retry_at_defaults_now_to_the_current_time() -> None:
     backoff = Backoff(base=SECOND, cap=SECOND)
-    assert timedelta(0) <= backoff.delay(3) <= SECOND
+    before = datetime.now(UTC)
+    retry_at = backoff.retry_at(1)
+    assert before <= retry_at <= datetime.now(UTC) + SECOND
+
+
+def test_retry_at_rejects_a_naive_now() -> None:
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
+        Backoff().retry_at(1, now=datetime(2030, 1, 1))
 
 
 @pytest.mark.parametrize(
@@ -93,3 +119,5 @@ def test_attempt_must_be_positive(attempt: int) -> None:
         Backoff().delay(attempt)
     with pytest.raises(ValueError, match="attempt"):
         Backoff().ceiling(attempt)
+    with pytest.raises(ValueError, match="attempt"):
+        Backoff().retry_at(attempt)
