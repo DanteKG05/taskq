@@ -4,9 +4,13 @@ A job moves through these states:
 
     QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
        ▲                 │
-       └────retry────────┤ (attempts < max_attempts)
+       └────retry────────┤ fail, or claim expired and reaped (attempts < max_attempts)
                          │
                          └──────────▶ DEAD (attempts exhausted)
+
+While a job is RUNNING it carries the claim that took it: `claim_id`
+identifies that claim (ack and fail must present it) and `locked_until` is
+when it expires and the reaper may return the job to the queue (D013).
 """
 
 from __future__ import annotations
@@ -62,6 +66,9 @@ class Job:
     last_error: str | None = None
     run_at: datetime = field(default_factory=_now)
     created_at: datetime = field(default_factory=_now)
+    # Set by claim, cleared when the job leaves RUNNING (DECISIONS.md D013).
+    claim_id: uuid.UUID | None = None
+    locked_until: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.task:
@@ -73,3 +80,5 @@ class Job:
         # (DECISIONS.md D008).
         for name in ("run_at", "created_at"):
             _require_aware(getattr(self, name), name)
+        if self.locked_until is not None:
+            _require_aware(self.locked_until, "locked_until")

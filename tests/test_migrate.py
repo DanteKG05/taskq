@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -19,10 +20,10 @@ import pytest
 from pg_env import fresh_schema
 from psycopg import IsolationLevel, errors, sql
 
-from taskq import Job, JobStatus
+from taskq import Job, JobStatus, PostgresBackend
 from taskq.migrate import Migration, load_migrations, main, migrate
 
-PACKAGED = ["0001_jobs"]
+PACKAGED = ["0001_jobs", "0002_claim_expiry"]
 
 
 # --- loading migration files (no database needed) ---------------------------
@@ -31,7 +32,7 @@ PACKAGED = ["0001_jobs"]
 def test_packaged_migrations_load_in_order() -> None:
     migrations = load_migrations()
     assert [m.name for m in migrations] == PACKAGED
-    assert [m.version for m in migrations] == [1]
+    assert [m.version for m in migrations] == [1, 2]
     assert b"CREATE TABLE taskq_jobs" in migrations[0].sql
 
 
@@ -136,19 +137,19 @@ def test_migrate_twice_is_a_noop(conninfo: str) -> None:
 
 
 def test_only_new_migrations_are_applied(conninfo: str) -> None:
-    extra = Migration(version=2, name="0002_extra", sql=b"CREATE TABLE extra (x int);")
+    extra = Migration(version=100, name="0100_extra", sql=b"CREATE TABLE extra (x int);")
     with psycopg.connect(conninfo) as conn:
         migrate(conn)
-        assert migrate(conn, [*load_migrations(), extra]) == ["0002_extra"]
-        assert _recorded(conn) == [*PACKAGED, "0002_extra"]
+        assert migrate(conn, [*load_migrations(), extra]) == ["0100_extra"]
+        assert _recorded(conn) == [*PACKAGED, "0100_extra"]
 
 
 def test_different_migration_recorded_under_same_version_is_an_error(conninfo: str) -> None:
-    ours = Migration(version=2, name="0002_ours", sql=b"SELECT 1;")
-    theirs = Migration(version=2, name="0002_theirs", sql=b"SELECT 1;")
+    ours = Migration(version=100, name="0100_ours", sql=b"SELECT 1;")
+    theirs = Migration(version=100, name="0100_theirs", sql=b"SELECT 1;")
     with psycopg.connect(conninfo) as conn:
         migrate(conn, [*load_migrations(), theirs])
-        with pytest.raises(RuntimeError, match="'0002_theirs' as version 2"):
+        with pytest.raises(RuntimeError, match="'0100_theirs' as version 100"):
             migrate(conn, [*load_migrations(), ours])
 
 
@@ -161,7 +162,7 @@ def test_migrate_rejects_duplicate_versions(conninfo: str) -> None:
 
 def test_failed_migration_leaves_database_unchanged(conninfo: str) -> None:
     broken = Migration(
-        version=2, name="0002_broken", sql=b"CREATE TABLE extra (x int); SELECT no_such_column;"
+        version=100, name="0100_broken", sql=b"CREATE TABLE extra (x int); SELECT no_such_column;"
     )
     with psycopg.connect(conninfo) as conn:
         with pytest.raises(errors.UndefinedColumn):
@@ -185,6 +186,43 @@ def test_claim_index_is_partial_on_queued_jobs(conninfo: str) -> None:
     indexdef = str(row[0])
     assert "(queue, run_at, created_at)" in indexdef
     assert "WHERE (status = 'queued'::text)" in indexdef
+
+
+def test_reap_index_is_partial_on_running_jobs(conninfo: str) -> None:
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn)
+        row = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'taskq_jobs_reap_idx'"
+        ).fetchone()
+    assert row is not None
+    indexdef = str(row[0])
+    assert "(locked_until)" in indexdef
+    assert "WHERE (status = 'running'::text)" in indexdef
+
+
+def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo: str) -> None:
+    # A job left RUNNING by a claim made before 0002 has no claim_id, so no
+    # ack/fail can finish it; the migration gives it an expiry so reap can.
+    running, queued = uuid.uuid4(), uuid.uuid4()
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn, load_migrations()[:1])
+        conn.execute(
+            "INSERT INTO taskq_jobs (id, task, status, attempts) VALUES"
+            " (%s, 't', 'running', 1), (%s, 't', 'queued', 0)",
+            (running, queued),
+        )
+        conn.commit()
+        assert migrate(conn) == ["0002_claim_expiry"]
+        conn.commit()
+    backend = PostgresBackend(conninfo)
+    backfilled = backend.get(running)
+    assert backfilled is not None
+    assert backfilled.locked_until == datetime(1970, 1, 1, tzinfo=UTC)
+    # Any reap takes it, whatever its clock says.
+    assert backend.reap(now=datetime(1970, 1, 1, tzinfo=UTC)) == 1
+    reaped, untouched = backend.get(running), backend.get(queued)
+    assert reaped is not None and reaped.status is JobStatus.QUEUED
+    assert untouched is not None and untouched.locked_until is None
 
 
 @pytest.mark.parametrize(
@@ -297,7 +335,7 @@ def test_cli_migrates_database_url(
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", conninfo)
     assert main() == 0
-    assert capsys.readouterr().out == "applied 0001_jobs\n"
+    assert capsys.readouterr().out == "applied 0001_jobs\napplied 0002_claim_expiry\n"
     assert main() == 0
     assert capsys.readouterr().out == "database is up to date\n"
 
