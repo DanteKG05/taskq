@@ -120,8 +120,21 @@ def _release_claim(job: Job, status: JobStatus) -> None:
     job.locked_until = None
 
 
+def _end_failed_attempt(job: Job, error: str) -> None:
+    """Record a failed run (fail or reap): QUEUED if attempts remain, else DEAD."""
+    job.last_error = error
+    dead = job.attempts >= job.max_attempts
+    _release_claim(job, JobStatus.DEAD if dead else JobStatus.QUEUED)
+
+
 class InMemoryBackend:
-    """Thread-safe in-memory backend. Not durable; for tests and local dev."""
+    """Thread-safe in-memory backend. Not durable; for tests and local dev.
+
+    It stores its own copies of jobs and hands out copies, as PostgresBackend
+    does, so a caller's Job object never changes under it: in particular, a
+    later claim cannot give an old object the current claim_id (D013). The
+    copies are shallow; `payload` is still shared (#26).
+    """
 
     def __init__(self) -> None:
         self._jobs: dict[uuid.UUID, Job] = {}
@@ -129,7 +142,7 @@ class InMemoryBackend:
 
     def enqueue(self, job: Job) -> Job:
         with self._lock:
-            self._jobs[job.id] = job
+            self._jobs[job.id] = dataclasses.replace(job)
         return job
 
     def claim(
@@ -154,10 +167,6 @@ class InMemoryBackend:
             job.attempts += 1
             job.claim_id = uuid.uuid4()
             job.locked_until = locked_until
-            # A copy: the claim must stay as it was handed out. If the caller
-            # held the stored object, a later re-claim would rewrite its
-            # claim_id and a stale ack would pass the claim check. (Copies
-            # everywhere else are #26.)
             return dataclasses.replace(job)
 
     def ack(self, job: Job) -> None:
@@ -169,14 +178,10 @@ class InMemoryBackend:
             _require_aware(retry_at, "retry_at")
         with self._lock:
             stored = self._require_claim(job)
-            stored.last_error = error
-            if stored.attempts >= stored.max_attempts:
-                _release_claim(stored, JobStatus.DEAD)
-            else:
-                _release_claim(stored, JobStatus.QUEUED)
-                if retry_at is not None:
-                    stored.run_at = retry_at
-            return stored
+            _end_failed_attempt(stored, error)
+            if stored.status is JobStatus.QUEUED and retry_at is not None:
+                stored.run_at = retry_at
+            return dataclasses.replace(stored)
 
     def reap(self, now: datetime | None = None) -> int:
         now = _require_aware_now(now)
@@ -189,14 +194,13 @@ class InMemoryBackend:
                 and j.locked_until <= now
             ]
             for j in expired:
-                j.last_error = CLAIM_EXPIRED_ERROR
-                dead = j.attempts >= j.max_attempts
-                _release_claim(j, JobStatus.DEAD if dead else JobStatus.QUEUED)
+                _end_failed_attempt(j, CLAIM_EXPIRED_ERROR)
             return len(expired)
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+            return None if job is None else dataclasses.replace(job)
 
     def _require_claim(self, job: Job) -> Job:
         """The stored job, if it is RUNNING under `job`'s claim; raise otherwise."""

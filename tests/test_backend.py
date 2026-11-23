@@ -513,6 +513,21 @@ def test_ack_and_fail_need_the_claim_id(backend: Backend, op: str) -> None:
     assert backend.get(job.id) == claimed
 
 
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_a_job_object_from_before_the_claim_cannot_finish_it(backend: Backend, op: str) -> None:
+    # The Job passed to enqueue, or read with get() before the claim, does not
+    # pick up the claim_id later: the backend never changes a caller's object.
+    job = backend.enqueue(Job(task="t"))
+    read_before = backend.get(job.id)
+    assert read_before is not None
+    claimed = _claim(backend)
+    for stale in (job, read_before):
+        assert stale.claim_id is None
+        with pytest.raises(ClaimLostError):
+            _finish(backend, op, stale)
+    assert backend.get(job.id) == claimed
+
+
 def test_an_expired_claim_can_still_finish_until_the_job_is_reaped(backend: Backend) -> None:
     # The rule is "the claim is current", not "the timeout has not passed":
     # a slow worker that finishes before the reaper runs still records its
@@ -587,6 +602,81 @@ def test_concurrent_reaps_and_claims_never_double_claim(backend: Backend) -> Non
         attempts = sorted(a for job_id, a in claims if job_id == job.id)
         # Attempts 1..n, each exactly once, and the stored count agrees.
         assert attempts == list(range(1, stored.attempts + 1))
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_concurrent_finish_and_reap_on_expired_claims_have_exactly_one_winner(
+    backend: Backend, op: str
+) -> None:
+    # Slow workers finish jobs just as the reaper expires their claims. For
+    # each job exactly one side wins: the worker's result (and the reap left
+    # the job alone), or the reap (and the worker got ClaimLostError). Never
+    # both, never neither.
+    n, n_threads = 50, 2
+    for i in range(n):
+        backend.enqueue(Job(task=f"t{i}", run_at=T0, max_attempts=1))
+    claimed = [_claim(backend, now=T0, visibility_timeout=timedelta(seconds=1)) for _ in range(n)]
+
+    finished: list[uuid.UUID] = []
+    reaped: list[int] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    finishers_done = threading.Event()
+    start = threading.Barrier(2 * n_threads, timeout=30)
+
+    def finisher(jobs: list[Job]) -> None:
+        try:
+            start.wait()
+            for job in jobs:
+                try:
+                    _finish(backend, op, job)
+                except ClaimLostError:
+                    continue
+                with lock:
+                    finished.append(job.id)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    def reaper() -> None:
+        try:
+            start.wait()
+            while not finishers_done.is_set():
+                count = backend.reap(now=T0 + timedelta(hours=1))
+                with lock:
+                    reaped.append(count)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    # Each finisher takes every job, in opposite orders, so finishers also
+    # race each other.
+    finisher_threads = [
+        threading.Thread(target=finisher, args=(claimed,)),
+        threading.Thread(target=finisher, args=(claimed[::-1],)),
+    ]
+    reaper_threads = [threading.Thread(target=reaper) for _ in range(n_threads)]
+    for t in finisher_threads + reaper_threads:
+        t.start()
+    for t in finisher_threads:
+        t.join()
+    finishers_done.set()
+    for t in reaper_threads:
+        t.join()
+    reaped.append(backend.reap(now=T0 + timedelta(hours=1)))
+
+    if failures:
+        raise failures[0]
+    assert len(finished) == len(set(finished)), "a claim was finished twice"
+    assert len(finished) + sum(reaped) == n
+    by_worker = {"ack": (JobStatus.SUCCEEDED, None), "fail": (JobStatus.DEAD, "boom")}[op]
+    for job in claimed:
+        stored = backend.get(job.id)
+        assert stored is not None
+        if job.id in finished:
+            assert (stored.status, stored.last_error) == by_worker
+        else:
+            assert (stored.status, stored.last_error) == (JobStatus.DEAD, CLAIM_EXPIRED_ERROR)
 
 
 @pytest.mark.parametrize(

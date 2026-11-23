@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Both backends pass the same contract test suite. The backend side of M3 (backoff, visibility timeout and reaper) is done; using it from the worker waits on M2. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -31,7 +31,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes) |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
-| `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
+| `taskq.worker` | Worker pool (calls `reap()` periodically), task registry, graceful shutdown *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).

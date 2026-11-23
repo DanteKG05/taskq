@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -215,9 +215,11 @@ def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo
         assert migrate(conn) == ["0002_claim_expiry"]
         conn.commit()
     backend = PostgresBackend(conninfo)
-    # A minute ahead, so the database clock (now() in the migration) and this
-    # process's clock need not agree to the microsecond.
-    assert backend.reap(now=datetime.now(UTC) + timedelta(minutes=1)) == 1
+    backfilled = backend.get(running)
+    assert backfilled is not None
+    assert backfilled.locked_until == datetime(1970, 1, 1, tzinfo=UTC)
+    # Any reap takes it, whatever its clock says.
+    assert backend.reap(now=datetime(1970, 1, 1, tzinfo=UTC)) == 1
     reaped, untouched = backend.get(running), backend.get(queued)
     assert reaped is not None and reaped.status is JobStatus.QUEUED
     assert untouched is not None and untouched.locked_until is None
