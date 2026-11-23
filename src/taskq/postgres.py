@@ -137,11 +137,17 @@ _FAIL = f"""
 
 # Reap (D013): every running job whose claim expired by `now` (the workers'
 # clock, like locked_until) counts as a failed attempt, decided by the same
-# CASE as _FAIL. One plain UPDATE, served by taskq_jobs_reap_idx. Under READ
-# COMMITTED, a row that a concurrent ack/fail/reap is updating is waited for
-# and its WHERE re-checked against the committed version, so a job finished in
-# the meantime, or already reaped and claimed again (new locked_until), is
-# left alone. run_at is kept: a reaped job is due again at once.
+# CASE as _FAIL. run_at is kept: a reaped job is due again at once.
+# - The subquery finds the expired claims through taskq_jobs_reap_idx and
+#   locks them. SKIP LOCKED passes over rows another session holds: a
+#   concurrent reap's, or an ack/fail in flight. Without it, two reaps lock
+#   their many rows in no fixed order and can deadlock; a skipped row that is
+#   still expired is reaped by the next call.
+# - Under READ COMMITTED, FOR UPDATE re-checks the WHERE against the newest
+#   version of each row it locks, so a job finished since our snapshot, or
+#   already reaped and claimed again (new locked_until), is left alone. The
+#   locks are held until the UPDATE commits, so nothing changes the rows in
+#   between.
 _REAP = """
     UPDATE taskq_jobs
     SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
@@ -149,7 +155,12 @@ _REAP = """
         claim_id = NULL,
         locked_until = NULL,
         updated_at = now()
-    WHERE status = 'running' AND locked_until <= %(now)s
+    WHERE id IN (
+        SELECT id
+        FROM taskq_jobs
+        WHERE status = 'running' AND locked_until <= %(now)s
+        FOR UPDATE SKIP LOCKED
+    )
     RETURNING id, queue, task, attempts, status
 """
 

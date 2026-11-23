@@ -6,8 +6,9 @@ Claim: rows locked by other sessions are skipped, not waited on, and the claim
 query is served by the partial claim index without a sort (D006, D009).
 Ack/fail: a call that waits on a concurrent update re-checks the job's status
 afterwards and does not overwrite it (D010).
-Reap: likewise waits for and re-checks a concurrent ack, uses the partial reap
-index, and logs each reaped job (D013).
+Reap: skips rows other sessions are finishing instead of waiting, does not
+deadlock with a concurrent reap, uses the partial reap index, and logs each
+reaped job (D013).
 """
 
 from __future__ import annotations
@@ -330,26 +331,20 @@ def test_ack_and_fail_set_updated_at(postgres_backend: PostgresBackend, jobs_con
 # --- reap ------------------------------------------------------------------------
 
 
-def test_reap_waits_for_an_ack_in_flight_and_leaves_its_result(
-    postgres_backend: PostgresBackend, jobs_conninfo: str
+@pytest.mark.parametrize("ack_commits", [True, False])
+def test_reap_skips_a_job_being_finished_instead_of_waiting(
+    postgres_backend: PostgresBackend, jobs_conninfo: str, ack_commits: bool
 ) -> None:
-    # Another session is finishing the expired claim (as a slow worker's ack
-    # would) and holds the row. The reap must wait for it, then see the job is
-    # no longer running, rather than requeueing a job that has succeeded.
+    # Another session holds the row of an expired claim, as a slow worker's
+    # ack in flight would. The reap must neither wait for it (lock_timeout
+    # turns waiting into a failure, not a hang) nor overwrite it. If the ack
+    # goes through, the job stays SUCCEEDED; if it does not, the next reap
+    # takes the job.
     t0 = datetime(2030, 1, 1, tzinfo=UTC)
     job = postgres_backend.enqueue(Job(task="t", run_at=t0))
     assert postgres_backend.claim(now=t0, visibility_timeout=timedelta(seconds=1)) is not None
-    name = "taskq-race-reap"
-    reaper = PostgresBackend(
-        make_conninfo(_with_options(jobs_conninfo, "-c lock_timeout=10s"), application_name=name)
-    )
-    outcome: list[int | BaseException] = []
-
-    def reap() -> None:
-        try:
-            outcome.append(reaper.reap(now=t0 + timedelta(hours=1)))
-        except BaseException as exc:
-            outcome.append(exc)
+    impatient = PostgresBackend(_with_options(jobs_conninfo, "-c lock_timeout=2s"))
+    later = t0 + timedelta(hours=1)
 
     with psycopg.connect(jobs_conninfo) as worker:
         worker.execute(
@@ -357,16 +352,59 @@ def test_reap_waits_for_an_ack_in_flight_and_leaves_its_result(
             " WHERE id = %s",
             (job.id,),
         )
-        thread = threading.Thread(target=reap)
-        thread.start()
-        _wait_until_blocked_on_a_lock(jobs_conninfo, name)
-        worker.commit()
-    thread.join(timeout=30)
+        assert impatient.reap(now=later) == 0
+        if ack_commits:
+            worker.commit()
+        else:
+            worker.rollback()
 
-    assert outcome == [0]
     stored = postgres_backend.get(job.id)
     assert stored is not None
-    assert (stored.status, stored.last_error) == (JobStatus.SUCCEEDED, None)
+    if ack_commits:
+        assert impatient.reap(now=later) == 0
+        assert (stored.status, stored.last_error) == (JobStatus.SUCCEEDED, None)
+    else:
+        assert stored.status is JobStatus.RUNNING
+        assert impatient.reap(now=later) == 1
+
+
+def _reap_from_threads(backend: PostgresBackend, now: datetime, n_threads: int) -> list[int]:
+    """Run `n_threads` reaps at once; return their counts."""
+    counts: list[int] = []
+    failures: list[BaseException] = []
+    start = threading.Barrier(n_threads, timeout=30)
+
+    def reap() -> None:
+        try:
+            start.wait()
+            counts.append(backend.reap(now=now))
+        except BaseException as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=reap) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if failures:
+        raise failures[0]
+    return counts
+
+
+def test_concurrent_reaps_do_not_deadlock(postgres_backend: PostgresBackend) -> None:
+    # Each reap updates many rows. Without SKIP LOCKED, two reaps lock them in
+    # different orders and Postgres aborts one with DeadlockDetected; with it,
+    # each expired claim is reaped by exactly one of them.
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    n = 200
+    for i in range(n):
+        postgres_backend.enqueue(Job(task=f"t{i}", run_at=t0, max_attempts=100))
+    for _ in range(5):
+        while postgres_backend.claim(now=t0, visibility_timeout=timedelta(seconds=1)):
+            pass
+        counts = _reap_from_threads(postgres_backend, t0 + timedelta(hours=1), n_threads=4)
+        # Rows a reap skipped were taken by another one: none is left over.
+        assert sum(counts) == n
 
 
 @pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
