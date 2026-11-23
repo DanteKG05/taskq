@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Protocol
 
-from taskq.job import Job, JobStatus, _require_aware_now
+from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
 
 
 class Backend(Protocol):
@@ -42,13 +42,20 @@ class Backend(Protocol):
         """
         ...
 
-    def fail(self, job_id: uuid.UUID, error: str) -> Job:
+    def fail(self, job_id: uuid.UUID, error: str, *, retry_at: datetime | None = None) -> Job:
         """Record a failure of a RUNNING job and return the updated job.
 
         Sets `last_error` to `error`, then requeues the job (QUEUED) if
         attempts remain, otherwise marks it DEAD. `attempts` already counts
         the failed run (claim incremented it). Raises like `ack`, with the
         same atomicity.
+
+        `retry_at` is when a requeued job becomes due again: it replaces
+        `run_at`, so `claim` skips the job until `now >= retry_at`
+        (`taskq.retry.Backoff` computes the delay, DECISIONS.md D012). None
+        keeps `run_at`, so the job is due again at once. A job that goes DEAD
+        keeps its `run_at` either way. `retry_at` must be timezone-aware
+        (ValueError otherwise, checked before anything changes).
         """
         ...
 
@@ -87,11 +94,18 @@ class InMemoryBackend:
             job = self._require_running(job_id)
             job.status = JobStatus.SUCCEEDED
 
-    def fail(self, job_id: uuid.UUID, error: str) -> Job:
+    def fail(self, job_id: uuid.UUID, error: str, *, retry_at: datetime | None = None) -> Job:
+        if retry_at is not None:
+            _require_aware(retry_at, "retry_at")
         with self._lock:
             job = self._require_running(job_id)
             job.last_error = error
-            job.status = JobStatus.DEAD if job.attempts >= job.max_attempts else JobStatus.QUEUED
+            if job.attempts >= job.max_attempts:
+                job.status = JobStatus.DEAD
+            else:
+                job.status = JobStatus.QUEUED
+                if retry_at is not None:
+                    job.run_at = retry_at
             return job
 
     def get(self, job_id: uuid.UUID) -> Job | None:

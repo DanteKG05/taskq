@@ -270,7 +270,7 @@ def test_ack_or_fail_that_loses_a_race_does_not_overwrite_the_winner(
             if op == "ack":
                 loser.ack(job.id)
             else:
-                loser.fail(job.id, "late")
+                loser.fail(job.id, "late", retry_at=datetime(2100, 1, 1, tzinfo=UTC))
             outcome.append(None)
         except BaseException as exc:
             outcome.append(exc)
@@ -290,6 +290,8 @@ def test_ack_or_fail_that_loses_a_race_does_not_overwrite_the_winner(
     stored = postgres_backend.get(job.id)
     assert stored is not None
     assert (stored.status, stored.last_error) == (JobStatus.QUEUED, "first")
+    # The losing fail() did not move run_at to its retry_at either.
+    assert stored.run_at == job.run_at
 
 
 def test_ack_and_fail_set_updated_at(postgres_backend: PostgresBackend, jobs_conninfo: str) -> None:

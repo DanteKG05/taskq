@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -15,7 +15,7 @@ Most apps already run Postgres. Using it as the queue means one fewer system to 
 ```
 QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
    ▲                 │
-   └────retry────────┤ attempts < max_attempts (backoff: M3)
+   └────retry────────┤ attempts < max_attempts (due again after a backoff delay)
                      └──────────▶ DEAD (dead-letter, inspectable, re-drivable)
 ```
 
@@ -27,6 +27,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
 | `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail |
+| `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
@@ -47,7 +48,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 
 ```python
 import psycopg
-from taskq import Job, PostgresBackend
+from taskq import Backoff, Job, PostgresBackend
 from taskq.migrate import migrate
 
 url = "postgresql://taskq:taskq@localhost:5432/taskq"
@@ -55,6 +56,7 @@ with psycopg.connect(url) as conn:
     migrate(conn)  # creates taskq_jobs; safe to run repeatedly
 
 backend = PostgresBackend(url)
+backoff = Backoff()  # after failed attempt n, a random delay in [0, min(10 min, 1 s * 2**(n-1))]
 job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
 
 # Enqueue in your own transaction: the job only exists if the order commits.
@@ -66,13 +68,16 @@ with psycopg.connect(url) as conn, conn.transaction():
 # is available right now. Safe to call from many threads and processes at once:
 # each job goes to one caller.
 claimed = backend.claim("default")
-# Finish it with ack() or fail(); the M2 worker loop will do this for you.
+# Finish it with ack() or fail(). The M2 worker loop will do this for you, and
+# will apply a per-task backoff once #31 lands.
 if claimed is not None:
     try:
         handle(claimed)  # your code for claimed.task
     except Exception as exc:
-        # Requeued if attempts remain, otherwise DEAD.
-        backend.fail(claimed.id, repr(exc))
+        # Requeued if attempts remain, and not claimable again until retry_at;
+        # otherwise DEAD. Without retry_at, a requeued job is due again at once.
+        retry_at = backoff.retry_at(claimed.attempts)  # now + a random delay
+        backend.fail(claimed.id, repr(exc), retry_at=retry_at)
     else:
         backend.ack(claimed.id)  # SUCCEEDED
 ```
