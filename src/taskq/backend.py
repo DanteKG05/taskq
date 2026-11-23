@@ -8,18 +8,45 @@ pass the same test suite.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
+
+# How long a claim lasts unless the caller asks for another timeout. A job
+# whose handler runs longer than this is reaped and run again by another
+# worker (at-least-once, D002), so it should comfortably exceed normal run
+# times; it is also how long a crashed worker's job waits before it is retried.
+DEFAULT_VISIBILITY_TIMEOUT = timedelta(minutes=5)
+
+# `last_error` of a job whose claim expired, the same in every backend.
+CLAIM_EXPIRED_ERROR = "claim expired: the job was not acked or failed before its visibility timeout"
+
+
+class ClaimLostError(ValueError):
+    """`ack`/`fail` was called with a claim that is no longer current.
+
+    The job exists but is not RUNNING under the caller's claim: it was never
+    claimed, it was already finished, or the claim expired and the job was
+    reaped (and maybe claimed again by another worker) (DECISIONS.md D013).
+    Nothing was changed. A subclass of ValueError, which `ack`/`fail` raised
+    for "not RUNNING" before claims had an identity.
+    """
 
 
 class Backend(Protocol):
     def enqueue(self, job: Job) -> Job: ...
 
-    def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+    def claim(
+        self,
+        queue: str = "default",
+        now: datetime | None = None,
+        *,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> Job | None:
         """Atomically take the oldest due QUEUED job and mark it RUNNING.
 
         Due means `run_at <= now`; ties on `run_at` go to the job created
@@ -28,27 +55,33 @@ class Backend(Protocol):
         job is available; a backend may skip due jobs it cannot take without
         waiting (Postgres skips row-locked ones, D009), so None does not
         always mean the queue is empty.
+
+        The returned job carries a new `claim_id`, which `ack`/`fail` check,
+        and `locked_until = now + visibility_timeout`, after which `reap` may
+        return the job to the queue (D013). `visibility_timeout` must be
+        positive (ValueError otherwise).
         """
         ...
 
-    def ack(self, job_id: uuid.UUID) -> None:
-        """Mark a RUNNING job as SUCCEEDED.
+    def ack(self, job: Job) -> None:
+        """Mark a claimed job SUCCEEDED.
 
-        Raises KeyError if there is no such job and ValueError if it is not
-        RUNNING. The check and the update are atomic: of several concurrent
-        ack/fail calls on one claim of a job, exactly one succeeds. A late
-        call from a worker whose job was requeued and claimed again since is
-        not detected yet (DECISIONS.md D010, #24).
+        `job` is the job `claim` returned; its `id` and `claim_id` are used.
+        Raises KeyError if there is no such job, and ClaimLostError (a
+        ValueError) if the job is not RUNNING under that claim, e.g. because
+        the claim expired and the job was reaped. The check and the update are
+        atomic: of several concurrent ack/fail/reap calls on one claim, exactly
+        one takes effect (DECISIONS.md D010, D013).
         """
         ...
 
-    def fail(self, job_id: uuid.UUID, error: str, *, retry_at: datetime | None = None) -> Job:
-        """Record a failure of a RUNNING job and return the updated job.
+    def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
+        """Record a failure of a claimed job and return the updated job.
 
         Sets `last_error` to `error`, then requeues the job (QUEUED) if
         attempts remain, otherwise marks it DEAD. `attempts` already counts
-        the failed run (claim incremented it). Raises like `ack`, with the
-        same atomicity.
+        the failed run (claim incremented it). Takes the claimed job and
+        raises like `ack`, with the same atomicity.
 
         `retry_at` is when a requeued job becomes due again: it replaces
         `run_at`, so `claim` skips the job until `now >= retry_at`
@@ -59,7 +92,32 @@ class Backend(Protocol):
         """
         ...
 
+    def reap(self, now: datetime | None = None) -> int:
+        """Return RUNNING jobs whose claim expired (`locked_until <= now`) to the queue.
+
+        Each such job counts as a failed attempt: it is requeued (due at once)
+        if attempts remain, otherwise marked DEAD, with `last_error` set to
+        CLAIM_EXPIRED_ERROR, and its claim is cleared so the old worker's
+        ack/fail raise ClaimLostError. Returns how many jobs were reaped.
+        `now` defaults to the current time on the workers' clock and must be
+        timezone-aware (DECISIONS.md D013).
+        """
+        ...
+
     def get(self, job_id: uuid.UUID) -> Job | None: ...
+
+
+def _claim_expiry(now: datetime, visibility_timeout: timedelta) -> datetime:
+    """`now + visibility_timeout`; rejects a timeout that is not positive."""
+    if visibility_timeout <= timedelta(0):
+        raise ValueError("visibility_timeout must be positive")
+    return now + visibility_timeout
+
+
+def _release_claim(job: Job, status: JobStatus) -> None:
+    job.status = status
+    job.claim_id = None
+    job.locked_until = None
 
 
 class InMemoryBackend:
@@ -74,8 +132,15 @@ class InMemoryBackend:
             self._jobs[job.id] = job
         return job
 
-    def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+    def claim(
+        self,
+        queue: str = "default",
+        now: datetime | None = None,
+        *,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> Job | None:
         now = _require_aware_now(now)
+        locked_until = _claim_expiry(now, visibility_timeout)
         with self._lock:
             due = [
                 j
@@ -87,35 +152,63 @@ class InMemoryBackend:
             job = min(due, key=lambda j: (j.run_at, j.created_at))
             job.status = JobStatus.RUNNING
             job.attempts += 1
-            return job
+            job.claim_id = uuid.uuid4()
+            job.locked_until = locked_until
+            # A copy: the claim must stay as it was handed out. If the caller
+            # held the stored object, a later re-claim would rewrite its
+            # claim_id and a stale ack would pass the claim check. (Copies
+            # everywhere else are #26.)
+            return dataclasses.replace(job)
 
-    def ack(self, job_id: uuid.UUID) -> None:
+    def ack(self, job: Job) -> None:
         with self._lock:
-            job = self._require_running(job_id)
-            job.status = JobStatus.SUCCEEDED
+            _release_claim(self._require_claim(job), JobStatus.SUCCEEDED)
 
-    def fail(self, job_id: uuid.UUID, error: str, *, retry_at: datetime | None = None) -> Job:
+    def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
         if retry_at is not None:
             _require_aware(retry_at, "retry_at")
         with self._lock:
-            job = self._require_running(job_id)
-            job.last_error = error
-            if job.attempts >= job.max_attempts:
-                job.status = JobStatus.DEAD
+            stored = self._require_claim(job)
+            stored.last_error = error
+            if stored.attempts >= stored.max_attempts:
+                _release_claim(stored, JobStatus.DEAD)
             else:
-                job.status = JobStatus.QUEUED
+                _release_claim(stored, JobStatus.QUEUED)
                 if retry_at is not None:
-                    job.run_at = retry_at
-            return job
+                    stored.run_at = retry_at
+            return stored
+
+    def reap(self, now: datetime | None = None) -> int:
+        now = _require_aware_now(now)
+        with self._lock:
+            expired = [
+                j
+                for j in self._jobs.values()
+                if j.status is JobStatus.RUNNING
+                and j.locked_until is not None
+                and j.locked_until <= now
+            ]
+            for j in expired:
+                j.last_error = CLAIM_EXPIRED_ERROR
+                dead = j.attempts >= j.max_attempts
+                _release_claim(j, JobStatus.DEAD if dead else JobStatus.QUEUED)
+            return len(expired)
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:
             return self._jobs.get(job_id)
 
-    def _require_running(self, job_id: uuid.UUID) -> Job:
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise KeyError(f"unknown job {job_id}")
-        if job.status is not JobStatus.RUNNING:
-            raise ValueError(f"job {job_id} is not running (status is {job.status})")
-        return job
+    def _require_claim(self, job: Job) -> Job:
+        """The stored job, if it is RUNNING under `job`'s claim; raise otherwise."""
+        stored = self._jobs.get(job.id)
+        if stored is None:
+            raise KeyError(f"unknown job {job.id}")
+        if (
+            stored.status is not JobStatus.RUNNING
+            or job.claim_id is None
+            or stored.claim_id != job.claim_id
+        ):
+            raise ClaimLostError(
+                f"job {job.id} is not running under this claim (status is {stored.status})"
+            )
+        return stored

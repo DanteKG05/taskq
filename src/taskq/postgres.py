@@ -13,21 +13,29 @@ own writes (D001).
 `claim` takes the oldest due job in one statement, locking it with `FOR
 UPDATE SKIP LOCKED` so concurrent workers each get a different job without
 waiting on each other (D009). `ack` and `fail` finish a claimed job with one
-conditional `UPDATE … WHERE status = 'running'`, so of two concurrent calls
-on the same job exactly one wins (D010).
+conditional `UPDATE … WHERE status = 'running' AND claim_id = …`, so of two
+concurrent calls on the same claim exactly one wins (D010), and a worker whose
+claim expired cannot finish a job it no longer holds. `reap` returns jobs
+whose claim expired to the queue (D013).
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from taskq.backend import (
+    CLAIM_EXPIRED_ERROR,
+    DEFAULT_VISIBILITY_TIMEOUT,
+    ClaimLostError,
+    _claim_expiry,
+)
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
 
 if TYPE_CHECKING:
@@ -39,14 +47,16 @@ logger = logging.getLogger(__name__)
 # statement that reads a job back (SELECT, RETURNING) uses this list, and
 # _job_from_row reads it.
 _JOB_COLUMNS = (
-    "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at"
+    "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at,"
+    " claim_id, locked_until"
 )
 
 _INSERT = f"""
     INSERT INTO taskq_jobs ({_JOB_COLUMNS})
     VALUES
         (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
-         %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s)
+         %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s,
+         %(claim_id)s, %(locked_until)s)
 """
 
 _SELECT_BY_ID = f"""
@@ -68,9 +78,12 @@ _SELECT_BY_ID = f"""
 # - Under READ COMMITTED, FOR UPDATE re-checks the WHERE clause against the
 #   newest version of a row it locks, so a job another worker claimed and
 #   committed since our snapshot no longer matches `status = 'queued'`.
+# - claim_id and locked_until come from the caller (D013): a fresh id for this
+#   claim, and when it expires on the workers' clock.
 _CLAIM = f"""
     UPDATE taskq_jobs
-    SET status = 'running', attempts = attempts + 1, updated_at = now()
+    SET status = 'running', attempts = attempts + 1,
+        claim_id = %(claim_id)s, locked_until = %(locked_until)s, updated_at = now()
     WHERE id = (
         SELECT id
         FROM taskq_jobs
@@ -83,18 +96,20 @@ _CLAIM = f"""
 """
 
 
-# ack and fail are compare-and-set updates (DECISIONS.md D010): the
-# `status = 'running'` condition and the write happen in one statement, so a
-# job can only be finished once. Under READ COMMITTED, an UPDATE that finds the
-# row locked by a concurrent ack/fail waits for it, then re-checks the WHERE
-# clause against the committed result; the loser matches no row instead of
-# overwriting the winner. When no row matches, the caller reads the job back
-# only to explain why (unknown id or wrong status).
+# ack and fail are compare-and-set updates (DECISIONS.md D010, D013): the
+# `status = 'running' AND claim_id = …` condition and the write happen in one
+# statement, so a claim can only be finished once, and only by its holder: a
+# reaped job has no claim_id, and a re-claimed one has a different one. Both
+# clear the claim, as the job leaves RUNNING. Under READ COMMITTED, an UPDATE
+# that finds the row locked by a concurrent ack/fail/reap waits for it, then
+# re-checks the WHERE clause against the committed result; the loser matches no
+# row instead of overwriting the winner. When no row matches, the caller reads
+# the job back only to explain why (unknown id, or the claim is no longer current).
 # ack returns None, so _ACK returns only the columns its log line needs.
 _ACK = """
     UPDATE taskq_jobs
-    SET status = 'succeeded', updated_at = now()
-    WHERE id = %(id)s AND status = 'running'
+    SET status = 'succeeded', claim_id = NULL, locked_until = NULL, updated_at = now()
+    WHERE id = %(id)s AND status = 'running' AND claim_id = %(claim_id)s
     RETURNING queue, task, attempts
 """
 
@@ -113,9 +128,29 @@ _FAIL = f"""
             ELSE COALESCE(%(retry_at)s::timestamptz, run_at)
         END,
         last_error = %(error)s,
+        claim_id = NULL,
+        locked_until = NULL,
         updated_at = now()
-    WHERE id = %(id)s AND status = 'running'
+    WHERE id = %(id)s AND status = 'running' AND claim_id = %(claim_id)s
     RETURNING {_JOB_COLUMNS}
+"""
+
+# Reap (D013): every running job whose claim expired by `now` (the workers'
+# clock, like locked_until) counts as a failed attempt, decided by the same
+# CASE as _FAIL. One plain UPDATE, served by taskq_jobs_reap_idx. Under READ
+# COMMITTED, a row that a concurrent ack/fail/reap is updating is waited for
+# and its WHERE re-checked against the committed version, so a job finished in
+# the meantime, or already reaped and claimed again (new locked_until), is
+# left alone. run_at is kept: a reaped job is due again at once.
+_REAP = """
+    UPDATE taskq_jobs
+    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+        last_error = %(error)s,
+        claim_id = NULL,
+        locked_until = NULL,
+        updated_at = now()
+    WHERE status = 'running' AND locked_until <= %(now)s
+    RETURNING id, queue, task, attempts, status
 """
 
 _SELECT_STATUS = """
@@ -161,6 +196,8 @@ class PostgresBackend:
             "last_error": job.last_error,
             "run_at": job.run_at,
             "created_at": job.created_at,
+            "claim_id": job.claim_id,
+            "locked_until": job.locked_until,
         }
         if conn is None:
             with self._connect() as own:
@@ -186,7 +223,13 @@ class PostgresBackend:
             row = cur.execute(_SELECT_BY_ID, (job_id,)).fetchone()
         return None if row is None else _job_from_row(row)
 
-    def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+    def claim(
+        self,
+        queue: str = "default",
+        now: datetime | None = None,
+        *,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> Job | None:
         """See `Backend.claim`. Postgres specifics (DECISIONS.md D009):
 
         - The claim is committed before this returns, and any number of
@@ -195,11 +238,18 @@ class PostgresBackend:
         - Due jobs that another session holds a row lock on are skipped, not
           waited for, so None means "nothing claimable right now", not
           necessarily "queue empty".
-        - `now` defaults to this process's clock, not the database's.
+        - `now` defaults to this process's clock, not the database's, and so
+          does the claim's `locked_until` (D013).
         """
         now = _require_aware_now(now)
+        params = {
+            "queue": queue,
+            "now": now,
+            "claim_id": uuid.uuid4(),
+            "locked_until": _claim_expiry(now, visibility_timeout),
+        }
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
-            row = cur.execute(_CLAIM, {"queue": queue, "now": now}).fetchone()
+            row = cur.execute(_CLAIM, params).fetchone()
         if row is None:
             return None
         job = _job_from_row(row)
@@ -214,19 +264,19 @@ class PostgresBackend:
         )
         return job
 
-    def ack(self, job_id: uuid.UUID) -> None:
+    def ack(self, job: Job) -> None:
         """See `Backend.ack`. Committed before this returns."""
         with self._connect() as conn:
-            row = conn.execute(_ACK, {"id": job_id}).fetchone()
+            row = conn.execute(_ACK, {"id": job.id, "claim_id": job.claim_id}).fetchone()
             if row is None:
-                raise self._not_running_error(conn, job_id)
+                raise self._claim_lost_error(conn, job.id)
         queue, task, attempts = row
         logger.debug(
             "acked job",
-            extra={"job_id": str(job_id), "queue": queue, "task": task, "attempt": attempts},
+            extra={"job_id": str(job.id), "queue": queue, "task": task, "attempt": attempts},
         )
 
-    def fail(self, job_id: uuid.UUID, error: str, *, retry_at: datetime | None = None) -> Job:
+    def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
         """See `Backend.fail`. Committed before this returns.
 
         `retry_at` is compared with `claim`'s `now`, so like `now` it is on
@@ -234,32 +284,55 @@ class PostgresBackend:
         """
         if retry_at is not None:
             _require_aware(retry_at, "retry_at")
-        params = {"id": job_id, "error": error, "retry_at": retry_at}
+        params = {"id": job.id, "claim_id": job.claim_id, "error": error, "retry_at": retry_at}
         with self._connect() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 row = cur.execute(_FAIL, params).fetchone()
             if row is None:
-                raise self._not_running_error(conn, job_id)
-        job = _job_from_row(row)
+                raise self._claim_lost_error(conn, job.id)
+        failed = _job_from_row(row)
         extra = {
-            "job_id": str(job.id),
-            "queue": job.queue,
-            "task": job.task,
-            "attempt": job.attempts,
-            "status": job.status.value,
+            "job_id": str(failed.id),
+            "queue": failed.queue,
+            "task": failed.task,
+            "attempt": failed.attempts,
+            "status": failed.status.value,
         }
-        if job.status is JobStatus.QUEUED:
+        if failed.status is JobStatus.QUEUED:
             # When the retry is due. A DEAD job's run_at is its old schedule,
             # which would read like a retry time, so it is not logged.
-            extra["retry_at"] = job.run_at.isoformat()
+            extra["retry_at"] = failed.run_at.isoformat()
         logger.debug("failed job", extra=extra)
-        return job
+        return failed
+
+    def reap(self, now: datetime | None = None) -> int:
+        """See `Backend.reap`. Committed before this returns.
+
+        `now` is on the workers' clock, like `claim`'s, because `locked_until`
+        is (D013). Each reaped job is logged at WARNING: it means a worker
+        died or overran the visibility timeout.
+        """
+        now = _require_aware_now(now)
+        with self._connect() as conn:
+            rows = conn.execute(_REAP, {"now": now, "error": CLAIM_EXPIRED_ERROR}).fetchall()
+        for job_id, queue, task, attempts, status in rows:
+            logger.warning(
+                "reaped job with an expired claim",
+                extra={
+                    "job_id": str(job_id),
+                    "queue": queue,
+                    "task": task,
+                    "attempt": attempts,
+                    "status": status,
+                },
+            )
+        return len(rows)
 
     @staticmethod
-    def _not_running_error(
+    def _claim_lost_error(
         conn: psycopg.Connection[Any], job_id: uuid.UUID
-    ) -> KeyError | ValueError:
-        """Explain why ack/fail matched no row: KeyError or ValueError, as InMemoryBackend.
+    ) -> KeyError | ClaimLostError:
+        """Explain why ack/fail matched no row: KeyError or ClaimLostError, as InMemoryBackend.
 
         This read happens after the update, so on a busy job the status shown
         may already have moved on (e.g. requeued and claimed again); the update
@@ -268,7 +341,9 @@ class PostgresBackend:
         row = conn.execute(_SELECT_STATUS, (job_id,)).fetchone()
         if row is None:
             return KeyError(f"unknown job {job_id}")
-        return ValueError(f"job {job_id} was not running when finished (status is now {row[0]})")
+        return ClaimLostError(
+            f"job {job_id} is not running under this claim (status is now {row[0]})"
+        )
 
     def _connect(self) -> psycopg.Connection[Any]:
         # autocommit: every operation here is a single statement, so it needs
@@ -296,4 +371,6 @@ def _job_from_row(row: dict[str, Any]) -> Job:
         # UTC so jobs read back look like jobs created in Python (job._now).
         run_at=row["run_at"].astimezone(UTC),
         created_at=row["created_at"].astimezone(UTC),
+        claim_id=row["claim_id"],
+        locked_until=None if row["locked_until"] is None else row["locked_until"].astimezone(UTC),
     )

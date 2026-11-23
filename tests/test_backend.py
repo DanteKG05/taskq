@@ -10,11 +10,20 @@ import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
-from taskq import Backend, Backoff, Job, JobStatus
+from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus
+from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 from taskq.job import _now
+
+
+def _claim(backend: Backend, queue: str = "default", **kwargs: Any) -> Job:
+    """Claim a job, failing the test if there is none."""
+    claimed = backend.claim(queue, **kwargs)
+    assert claimed is not None
+    return claimed
 
 
 def test_get_unknown_job_returns_none(backend: Backend) -> None:
@@ -34,6 +43,8 @@ def test_enqueue_then_get_round_trips_every_field(backend: Backend) -> None:
         last_error="timeout talking to the image service",
         run_at=datetime(2030, 1, 2, 3, 4, 5, 123456, tzinfo=UTC),
         created_at=datetime(2030, 1, 1, tzinfo=UTC),
+        claim_id=uuid.uuid4(),
+        locked_until=datetime(2030, 1, 2, 3, 9, 5, 654321, tzinfo=UTC),
     )
     assert backend.enqueue(job) is job
     assert backend.get(job.id) == job
@@ -50,9 +61,10 @@ def test_enqueue_claim_ack(backend: Backend) -> None:
     assert claimed.status is JobStatus.RUNNING
     assert claimed.attempts == 1
 
-    backend.ack(job.id)
+    backend.ack(claimed)
     stored = backend.get(job.id)
     assert stored is not None and stored.status is JobStatus.SUCCEEDED
+    assert (stored.claim_id, stored.locked_until) == (None, None)
     assert backend.claim() is None
 
 
@@ -113,13 +125,11 @@ def test_queues_are_isolated(backend: Backend) -> None:
 
 
 def test_retry_then_dead(backend: Backend) -> None:
-    job = backend.enqueue(Job(task="flaky", max_attempts=2))
+    backend.enqueue(Job(task="flaky", max_attempts=2))
 
-    backend.claim()
-    assert backend.fail(job.id, "boom").status is JobStatus.QUEUED
+    assert backend.fail(_claim(backend), "boom").status is JobStatus.QUEUED
 
-    backend.claim()
-    dead = backend.fail(job.id, "boom again")
+    dead = backend.fail(_claim(backend), "boom again")
     assert dead.status is JobStatus.DEAD
     assert dead.attempts == 2
     assert dead.last_error == "boom again"
@@ -128,21 +138,24 @@ def test_retry_then_dead(backend: Backend) -> None:
 
 def test_ack_requires_running(backend: Backend) -> None:
     job = backend.enqueue(Job(task="x"))
-    with pytest.raises(ValueError):
-        backend.ack(job.id)
+    with pytest.raises(ClaimLostError):
+        backend.ack(job)
 
 
 def test_fail_requeues_with_the_error_until_attempts_run_out(backend: Backend) -> None:
     job = backend.enqueue(Job(task="flaky", payload={"n": 1}, max_attempts=3))
-    claimed = backend.claim()
-    assert claimed is not None
-    # A copy, because InMemoryBackend hands out its stored Job objects.
-    before = dataclasses.replace(claimed)
+    claimed = _claim(backend)
 
-    failed = backend.fail(job.id, "connection reset")
+    failed = backend.fail(claimed, "connection reset")
     # Only status and last_error changed (attempts was counted by the claim),
-    # and fail() returns the job as stored.
-    expected = dataclasses.replace(before, status=JobStatus.QUEUED, last_error="connection reset")
+    # the claim is released, and fail() returns the job as stored.
+    expected = dataclasses.replace(
+        claimed,
+        status=JobStatus.QUEUED,
+        last_error="connection reset",
+        claim_id=None,
+        locked_until=None,
+    )
     assert failed == expected
     assert backend.get(job.id) == expected
 
@@ -155,18 +168,15 @@ def test_fail_requeues_with_the_error_until_attempts_run_out(backend: Backend) -
 
 def test_fail_with_max_attempts_one_goes_straight_to_dead(backend: Backend) -> None:
     job = backend.enqueue(Job(task="once", max_attempts=1))
-    backend.claim()
-    dead = backend.fail(job.id, "boom")
+    dead = backend.fail(_claim(backend), "boom")
     assert (dead.status, dead.attempts, dead.last_error) == (JobStatus.DEAD, 1, "boom")
     assert backend.get(job.id) == dead
 
 
 def test_ack_after_a_retry_succeeds(backend: Backend) -> None:
     job = backend.enqueue(Job(task="flaky", max_attempts=2))
-    backend.claim()
-    backend.fail(job.id, "boom")
-    backend.claim()
-    backend.ack(job.id)
+    backend.fail(_claim(backend), "boom")
+    backend.ack(_claim(backend))
     stored = backend.get(job.id)
     assert stored is not None
     # last_error is kept from the failed attempt: it is history, not current state.
@@ -190,7 +200,7 @@ def test_failed_job_is_not_claimable_until_its_backoff_elapses(backend: Backend)
     )
     assert delay.microseconds != 0
     retry_at = t0 + delay
-    failed = backend.fail(job.id, "boom", retry_at=retry_at)
+    failed = backend.fail(claimed, "boom", retry_at=retry_at)
     assert (failed.status, failed.run_at) == (JobStatus.QUEUED, retry_at)
     assert backend.get(job.id) == failed
 
@@ -204,9 +214,9 @@ def test_failed_job_is_not_claimable_until_its_backoff_elapses(backend: Backend)
 def test_a_backing_off_job_does_not_hold_up_the_queue(backend: Backend) -> None:
     t0 = datetime(2030, 1, 1, tzinfo=UTC)
     flaky = backend.enqueue(Job(task="flaky", run_at=t0, created_at=t0, max_attempts=3))
-    backend.claim(now=t0)
     retry_at = t0 + timedelta(minutes=5)
-    assert backend.fail(flaky.id, "boom", retry_at=retry_at).status is JobStatus.QUEUED
+    failed = backend.fail(_claim(backend, now=t0), "boom", retry_at=retry_at)
+    assert failed.status is JobStatus.QUEUED
     # Created later, but due now: it is claimed while the retry waits...
     other = backend.enqueue(Job(task="other", run_at=t0, created_at=t0 + timedelta(seconds=1)))
     claimed = backend.claim(now=t0 + timedelta(minutes=1))
@@ -220,26 +230,23 @@ def test_a_backing_off_job_does_not_hold_up_the_queue(backend: Backend) -> None:
 def test_retry_at_is_ignored_when_the_job_goes_dead(backend: Backend) -> None:
     t0 = datetime(2030, 1, 1, tzinfo=UTC)
     job = backend.enqueue(Job(task="once", run_at=t0, max_attempts=1))
-    backend.claim(now=t0)
-    dead = backend.fail(job.id, "boom", retry_at=t0 + timedelta(hours=1))
+    dead = backend.fail(_claim(backend, now=t0), "boom", retry_at=t0 + timedelta(hours=1))
     assert (dead.status, dead.run_at) == (JobStatus.DEAD, t0)
     assert backend.get(job.id) == dead
 
 
 def test_fail_rejects_a_naive_retry_at_and_changes_nothing(backend: Backend) -> None:
     job = backend.enqueue(Job(task="t"))
-    claimed = backend.claim()
-    assert claimed is not None
-    before = dataclasses.replace(claimed)  # a copy: InMemoryBackend stores the job itself
+    claimed = _claim(backend)
     with pytest.raises(ValueError, match="retry_at must be timezone-aware"):
-        backend.fail(job.id, "boom", retry_at=datetime(2030, 1, 1))
-    assert backend.get(job.id) == before
+        backend.fail(claimed, "boom", retry_at=datetime(2030, 1, 1))
+    assert backend.get(job.id) == claimed
 
 
 @pytest.mark.parametrize("op", ["ack", "fail"])
 def test_ack_and_fail_unknown_job_raise_key_error(backend: Backend, op: str) -> None:
     with pytest.raises(KeyError):
-        _finish(backend, op, uuid.uuid4())
+        _finish(backend, op, Job(task="never_enqueued", claim_id=uuid.uuid4()))
 
 
 @pytest.mark.parametrize("op", ["ack", "fail"])
@@ -249,31 +256,32 @@ def test_ack_and_fail_require_running_and_change_nothing(
 ) -> None:
     job = backend.enqueue(Job(task="x", status=status, attempts=1, last_error="earlier"))
     before = dataclasses.replace(job)  # a copy: InMemoryBackend stores `job` itself
-    with pytest.raises(ValueError, match="not running"):
-        _finish(backend, op, job.id)
+    # Even with a claim_id: what matters is the stored job's state.
+    with pytest.raises(ClaimLostError, match="not running under this claim"):
+        _finish(backend, op, dataclasses.replace(job, claim_id=uuid.uuid4()))
     assert backend.get(job.id) == before
 
 
 def test_a_job_can_only_be_finished_once(backend: Backend) -> None:
     job = backend.enqueue(Job(task="x"))
-    backend.claim()
-    backend.ack(job.id)
-    with pytest.raises(ValueError):
-        backend.ack(job.id)
-    with pytest.raises(ValueError):
-        backend.fail(job.id, "late failure")
+    claimed = _claim(backend)
+    backend.ack(claimed)
+    with pytest.raises(ClaimLostError):
+        backend.ack(claimed)
+    with pytest.raises(ClaimLostError):
+        backend.fail(claimed, "late failure")
     stored = backend.get(job.id)
     assert stored is not None
     assert (stored.status, stored.last_error) == (JobStatus.SUCCEEDED, None)
 
 
-def _finish(backend: Backend, op: str, job_id: uuid.UUID) -> None:
+def _finish(backend: Backend, op: str, job: Job) -> None:
     if op == "ack":
-        backend.ack(job_id)
+        backend.ack(job)
     else:
         # With a retry_at, so tests that expect a refused fail() to change
         # nothing also check that it leaves run_at alone.
-        backend.fail(job_id, "boom", retry_at=_FAR_FUTURE)
+        backend.fail(job, "boom", retry_at=_FAR_FUTURE)
 
 
 _FAR_FUTURE = datetime(2100, 1, 1, tzinfo=UTC)
@@ -327,9 +335,9 @@ def test_concurrent_ack_and_fail_on_one_job_have_exactly_one_winner(backend: Bac
     # with fail. Exactly one call per job may succeed; every other call must
     # raise ValueError, and the stored state must be the winner's.
     n, n_threads = 50, 4
-    jobs = [backend.enqueue(Job(task=f"t{i}", max_attempts=1)) for i in range(n)]
-    for _ in jobs:
-        assert backend.claim() is not None
+    for i in range(n):
+        backend.enqueue(Job(task=f"t{i}", max_attempts=1))
+    jobs = [_claim(backend) for _ in range(n)]
 
     wins: dict[uuid.UUID, list[str]] = {job.id: [] for job in jobs}
     failures: list[BaseException] = []
@@ -341,8 +349,8 @@ def test_concurrent_ack_and_fail_on_one_job_have_exactly_one_winner(backend: Bac
             start.wait()
             for job in jobs:
                 try:
-                    _finish(backend, op, job.id)
-                except ValueError:
+                    _finish(backend, op, job)
+                except ClaimLostError:
                     continue
                 with lock:
                     wins[job.id].append(op)
@@ -369,6 +377,218 @@ def test_concurrent_ack_and_fail_on_one_job_have_exactly_one_winner(backend: Bac
         assert stored.attempts == 1
 
 
+# --- claims, visibility timeout and reaping (D013) ------------------------------
+
+T0 = datetime(2030, 1, 1, tzinfo=UTC)
+
+
+def test_claim_records_a_new_claim_id_and_when_it_expires(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    first = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=30))
+    assert first.claim_id is not None
+    assert first.locked_until == T0 + timedelta(seconds=30)
+    assert backend.get(job.id) == first
+
+    backend.fail(first, "boom")
+    # The default timeout, and a different claim_id for the next claim.
+    second = _claim(backend, now=T0)
+    assert second.locked_until == T0 + DEFAULT_VISIBILITY_TIMEOUT
+    assert second.claim_id is not None and second.claim_id != first.claim_id
+
+
+@pytest.mark.parametrize("timeout", [timedelta(0), timedelta(seconds=-1)])
+def test_claim_rejects_a_visibility_timeout_that_is_not_positive(
+    backend: Backend, timeout: timedelta
+) -> None:
+    job = backend.enqueue(Job(task="t"))
+    with pytest.raises(ValueError, match="visibility_timeout must be positive"):
+        backend.claim(visibility_timeout=timeout)
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.QUEUED
+
+
+def test_reap_requeues_a_job_once_its_claim_expires(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(minutes=1))
+    expiry = T0 + timedelta(minutes=1)
+
+    # One microsecond before the expiry the claim still holds...
+    assert backend.reap(now=expiry - timedelta(microseconds=1)) == 0
+    assert backend.get(job.id) == claimed
+    # ...and at the expiry it does not.
+    assert backend.reap(now=expiry) == 1
+
+    # The lost run counts as a failed attempt; the job is due again at once.
+    reaped = backend.get(job.id)
+    assert reaped == dataclasses.replace(
+        claimed,
+        status=JobStatus.QUEUED,
+        last_error=CLAIM_EXPIRED_ERROR,
+        claim_id=None,
+        locked_until=None,
+    )
+    assert backend.reap(now=expiry) == 0
+    reclaimed = _claim(backend, now=expiry)
+    assert (reclaimed.id, reclaimed.attempts) == (job.id, 2)
+
+
+def test_reap_marks_a_job_dead_when_its_attempts_are_used_up(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=1))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=1))
+    assert backend.reap(now=T0 + timedelta(hours=1)) == 1
+    dead = backend.get(job.id)
+    assert dead is not None
+    assert (dead.status, dead.attempts, dead.last_error, dead.run_at) == (
+        JobStatus.DEAD,
+        1,
+        CLAIM_EXPIRED_ERROR,
+        claimed.run_at,
+    )
+    assert backend.claim(now=T0 + timedelta(hours=1)) is None
+
+
+def test_reap_takes_only_expired_claims_from_every_queue(backend: Backend) -> None:
+    short, long = timedelta(seconds=10), timedelta(hours=1)
+    for queue in ("a", "b"):
+        backend.enqueue(Job(task="expires", queue=queue, run_at=T0, created_at=T0))
+        backend.enqueue(Job(task="holds", queue=queue, run_at=T0, created_at=T0 + long))
+        _claim(backend, queue, now=T0, visibility_timeout=short)
+        _claim(backend, queue, now=T0, visibility_timeout=long)
+    others = [
+        backend.enqueue(Job(task="t", status=status, run_at=T0))
+        for status in (JobStatus.QUEUED, JobStatus.SUCCEEDED, JobStatus.DEAD)
+    ]
+    before = [dataclasses.replace(job) for job in others]  # InMemoryBackend stores them
+
+    assert backend.reap(now=T0 + timedelta(minutes=1)) == 2
+    for queue in ("a", "b"):
+        # The reaped job is claimable again; the one still within its timeout is not.
+        reclaimed = _claim(backend, queue, now=T0 + timedelta(minutes=1))
+        assert reclaimed.task == "expires"
+        assert backend.claim(queue, now=T0 + timedelta(minutes=1)) is None
+    assert [backend.get(job.id) for job in others] == before
+
+
+def test_reap_rejects_naive_now(backend: Backend) -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.reap(now=datetime(2030, 1, 1))
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_a_reaped_and_reclaimed_job_cannot_be_finished_by_its_old_claim(
+    backend: Backend, op: str
+) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    stale = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=1))
+    later = T0 + timedelta(minutes=1)
+
+    # Reaped while its worker was still busy: finishing it now changes nothing.
+    assert backend.reap(now=later) == 1
+    reaped = backend.get(job.id)
+    with pytest.raises(ClaimLostError, match="not running under this claim"):
+        _finish(backend, op, stale)
+    assert backend.get(job.id) == reaped
+
+    # Claimed again by another worker: the old claim still changes nothing
+    # (not the status, not last_error, and a stale fail() does not move run_at).
+    current = _claim(backend, now=later)
+    with pytest.raises(ClaimLostError, match="not running under this claim"):
+        _finish(backend, op, stale)
+    assert backend.get(job.id) == current
+    # The current claim finishes it.
+    backend.ack(current)
+    acked = backend.get(job.id)
+    assert acked is not None and acked.status is JobStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_ack_and_fail_need_the_claim_id(backend: Backend, op: str) -> None:
+    job = backend.enqueue(Job(task="t"))
+    claimed = _claim(backend)
+    # The right job id alone is not enough.
+    with pytest.raises(ClaimLostError):
+        _finish(backend, op, dataclasses.replace(claimed, claim_id=None))
+    with pytest.raises(ClaimLostError):
+        _finish(backend, op, dataclasses.replace(claimed, claim_id=uuid.uuid4()))
+    assert backend.get(job.id) == claimed
+
+
+def test_an_expired_claim_can_still_finish_until_the_job_is_reaped(backend: Backend) -> None:
+    # The rule is "the claim is current", not "the timeout has not passed":
+    # a slow worker that finishes before the reaper runs still records its
+    # result, which is better than running the job again.
+    job = backend.enqueue(Job(task="t", run_at=T0))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=1))
+    backend.ack(claimed)
+    assert backend.reap(now=T0 + timedelta(hours=1)) == 0
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.SUCCEEDED
+
+
+def test_concurrent_reaps_and_claims_never_double_claim(backend: Backend) -> None:
+    # Claimers keep taking jobs with a claim that has already expired by the
+    # reapers' clock, so reapers keep requeueing them while claims race on the
+    # same rows. Every claim must be a distinct (job, attempt) pair, and every
+    # claim must be reaped exactly once: none lost, none reaped twice.
+    n_jobs, n_claimers, n_reapers, claims_each = 50, 4, 4, 100
+    jobs = [
+        backend.enqueue(Job(task=f"t{i}", run_at=T0, max_attempts=10_000)) for i in range(n_jobs)
+    ]
+    reap_now = T0 + timedelta(hours=1)
+
+    claims: list[tuple[uuid.UUID, int]] = []
+    reaped: list[int] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    claimers_done = threading.Event()
+    start = threading.Barrier(n_claimers + n_reapers, timeout=30)
+
+    def claimer() -> None:
+        try:
+            start.wait()
+            for _ in range(claims_each):
+                job = backend.claim(now=T0, visibility_timeout=timedelta(seconds=1))
+                if job is not None:
+                    with lock:
+                        claims.append((job.id, job.attempts))
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    def reaper() -> None:
+        try:
+            start.wait()
+            while not claimers_done.is_set():
+                count = backend.reap(now=reap_now)
+                with lock:
+                    reaped.append(count)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    claimer_threads = [threading.Thread(target=claimer) for _ in range(n_claimers)]
+    reaper_threads = [threading.Thread(target=reaper) for _ in range(n_reapers)]
+    for t in claimer_threads + reaper_threads:
+        t.start()
+    for t in claimer_threads:
+        t.join()
+    claimers_done.set()
+    for t in reaper_threads:
+        t.join()
+    reaped.append(backend.reap(now=reap_now))  # whatever is still claimed
+
+    if failures:
+        raise failures[0]
+    assert len(claims) == len(set(claims)), "a job was handed out twice for one attempt"
+    assert sum(reaped) == len(claims)
+    for job in jobs:
+        stored = backend.get(job.id)
+        assert stored is not None and stored.status is JobStatus.QUEUED
+        attempts = sorted(a for job_id, a in claims if job_id == job.id)
+        # Attempts 1..n, each exactly once, and the stored count agrees.
+        assert attempts == list(range(1, stored.attempts + 1))
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -376,8 +596,15 @@ def test_concurrent_ack_and_fail_on_one_job_have_exactly_one_winner(backend: Bac
         {"task": "x", "max_attempts": 0},
         {"task": "x", "run_at": datetime(2030, 1, 1)},
         {"task": "x", "created_at": datetime(2030, 1, 1)},
+        {"task": "x", "locked_until": datetime(2030, 1, 1)},
     ],
-    ids=["empty_task", "zero_max_attempts", "naive_run_at", "naive_created_at"],
+    ids=[
+        "empty_task",
+        "zero_max_attempts",
+        "naive_run_at",
+        "naive_created_at",
+        "naive_locked_until",
+    ],
 )
 def test_job_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):

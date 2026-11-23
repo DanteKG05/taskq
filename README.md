@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Both backends pass the same contract test suite. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -15,18 +15,21 @@ Most apps already run Postgres. Using it as the queue means one fewer system to 
 ```
 QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
    ▲                 │
-   └────retry────────┤ attempts < max_attempts (due again after a backoff delay)
+   └────retry────────┤ fail (due again after a backoff delay) or claim expired and reaped,
+                     │ while attempts < max_attempts
                      └──────────▶ DEAD (dead-letter, inspectable, re-drivable)
 ```
+
+A claim lasts for its visibility timeout (5 minutes by default). If the job is not acked or failed by then, `reap()` counts the lost run as a failed attempt and requeues it, so a crashed worker's job is not stuck forever. A job whose handler runs longer than the timeout can therefore run twice; the first worker's late `ack`/`fail` is refused with `ClaimLostError`.
 
 ## Architecture
 
 | Module | Responsibility |
 |---|---|
 | `taskq.job` | `Job` model and status enum |
-| `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
-| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail |
+| `taskq.backend` | `Backend` protocol, `ClaimLostError`, `InMemoryBackend` reference impl |
+| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes) |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
@@ -47,6 +50,8 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 ## Usage (so far)
 
 ```python
+from datetime import timedelta
+
 import psycopg
 from taskq import Backoff, Job, PostgresBackend
 from taskq.migrate import migrate
@@ -66,10 +71,11 @@ with psycopg.connect(url) as conn, conn.transaction():
 
 # Take the oldest due job in a queue (it is now RUNNING), or None if no due job
 # is available right now. Safe to call from many threads and processes at once:
-# each job goes to one caller.
-claimed = backend.claim("default")
-# Finish it with ack() or fail(). The M2 worker loop will do this for you, and
-# will apply a per-task backoff once #31 lands.
+# each job goes to one caller. The claim expires after visibility_timeout.
+claimed = backend.claim("default", visibility_timeout=timedelta(minutes=10))
+# Finish it with ack() or fail(), passing the job claim() returned. The M2
+# worker loop will do this for you, and will apply a per-task backoff once #31
+# lands. Both raise ClaimLostError if the claim expired and the job was reaped.
 if claimed is not None:
     try:
         handle(claimed)  # your code for claimed.task
@@ -77,9 +83,13 @@ if claimed is not None:
         # Requeued if attempts remain, and not claimable again until retry_at;
         # otherwise DEAD. Without retry_at, a requeued job is due again at once.
         retry_at = backoff.retry_at(claimed.attempts)  # now + a random delay
-        backend.fail(claimed.id, repr(exc), retry_at=retry_at)
+        backend.fail(claimed, repr(exc), retry_at=retry_at)
     else:
-        backend.ack(claimed.id)  # SUCCEEDED
+        backend.ack(claimed)  # SUCCEEDED
+
+# Periodically (the M2 worker pool will do this): requeue, or mark DEAD, every
+# job whose claim expired, e.g. because its worker crashed.
+reaped = backend.reap()
 ```
 
 ## Development
