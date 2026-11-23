@@ -38,9 +38,14 @@ def _require_aware_now(now: datetime | None) -> datetime:
     """
     if now is None:
         return _now()
-    if now.utcoffset() is None:
-        raise ValueError("now must be timezone-aware")
-    return now
+    return _require_aware(now, "now")
+
+
+def _require_aware(value: datetime, name: str) -> datetime:
+    """Return `value`; raise ValueError if it is naive (DECISIONS.md D008)."""
+    if value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    return value
 
 
 @dataclass
@@ -67,5 +72,4 @@ class Job:
         # session's TimeZone, and claim() could not compare it with an aware `now`
         # (DECISIONS.md D008).
         for name in ("run_at", "created_at"):
-            if getattr(self, name).utcoffset() is None:
-                raise ValueError(f"{name} must be timezone-aware")
+            _require_aware(getattr(self, name), name)

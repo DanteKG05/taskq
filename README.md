@@ -15,7 +15,7 @@ Most apps already run Postgres. Using it as the queue means one fewer system to 
 ```
 QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
    ▲                 │
-   └────retry────────┤ attempts < max_attempts (backoff: M3)
+   └────retry────────┤ attempts < max_attempts (due again after a backoff delay)
                      └──────────▶ DEAD (dead-letter, inspectable, re-drivable)
 ```
 
@@ -27,6 +27,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
 | `taskq.backend` | `Backend` protocol + `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim index) |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail |
+| `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.worker` | Worker pool, task registry, graceful shutdown, visibility timeouts *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
@@ -46,8 +47,10 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 ## Usage (so far)
 
 ```python
+from datetime import UTC, datetime
+
 import psycopg
-from taskq import Job, PostgresBackend
+from taskq import Backoff, Job, PostgresBackend
 from taskq.migrate import migrate
 
 url = "postgresql://taskq:taskq@localhost:5432/taskq"
@@ -67,12 +70,15 @@ with psycopg.connect(url) as conn, conn.transaction():
 # each job goes to one caller.
 claimed = backend.claim("default")
 # Finish it with ack() or fail(); the M2 worker loop will do this for you.
+backoff = Backoff()  # after failed attempt n: a random delay in [0, min(10 min, 1 s * 2**(n-1))]
 if claimed is not None:
     try:
         handle(claimed)  # your code for claimed.task
     except Exception as exc:
-        # Requeued if attempts remain, otherwise DEAD.
-        backend.fail(claimed.id, repr(exc))
+        # Requeued if attempts remain, and not claimable again until retry_at;
+        # otherwise DEAD. Without retry_at, a requeued job is due again at once.
+        retry_at = datetime.now(UTC) + backoff.delay(claimed.attempts)
+        backend.fail(claimed.id, repr(exc), retry_at=retry_at)
     else:
         backend.ack(claimed.id)  # SUCCEEDED
 ```

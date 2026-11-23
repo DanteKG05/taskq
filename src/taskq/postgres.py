@@ -28,7 +28,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from taskq.job import Job, JobStatus, _require_aware_now
+from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
 
 if TYPE_CHECKING:
     from taskq.backend import Backend
@@ -100,10 +100,18 @@ _ACK = """
 
 # `attempts` was incremented by the claim, so it already counts this run:
 # the job is dead once it has been tried max_attempts times. Column references
-# on the right of SET read the row before the update.
+# on the right of SET read the row before the update, so both CASEs see the
+# same `attempts`. A requeued job is due again at `retry_at` (retry backoff,
+# DECISIONS.md D012), or at once if it is NULL; a dead job keeps its run_at.
+# The cast gives a NULL `retry_at` a type, so COALESCE does not depend on
+# how the driver sends an untyped None.
 _FAIL = f"""
     UPDATE taskq_jobs
     SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+        run_at = CASE
+            WHEN attempts >= max_attempts THEN run_at
+            ELSE COALESCE(%(retry_at)s::timestamptz, run_at)
+        END,
         last_error = %(error)s,
         updated_at = now()
     WHERE id = %(id)s AND status = 'running'
@@ -218,15 +226,18 @@ class PostgresBackend:
             extra={"job_id": str(job_id), "queue": queue, "task": task, "attempt": attempts},
         )
 
-    def fail(self, job_id: uuid.UUID, error: str) -> Job:
+    def fail(self, job_id: uuid.UUID, error: str, *, retry_at: datetime | None = None) -> Job:
         """See `Backend.fail`. Committed before this returns.
 
-        A requeued job keeps its `run_at`, so it is due again at once (retry
-        backoff is #8).
+        `retry_at` is compared with `claim`'s `now`, so like `now` it is on
+        the workers' clock, not the database's (D009).
         """
+        if retry_at is not None:
+            _require_aware(retry_at, "retry_at")
+        params = {"id": job_id, "error": error, "retry_at": retry_at}
         with self._connect() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
-                row = cur.execute(_FAIL, {"id": job_id, "error": error}).fetchone()
+                row = cur.execute(_FAIL, params).fetchone()
             if row is None:
                 raise self._not_running_error(conn, job_id)
         job = _job_from_row(row)
@@ -238,6 +249,7 @@ class PostgresBackend:
                 "task": job.task,
                 "attempt": job.attempts,
                 "status": job.status.value,
+                "run_at": job.run_at.isoformat(),
             },
         )
         return job

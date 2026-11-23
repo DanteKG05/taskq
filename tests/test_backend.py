@@ -6,13 +6,14 @@ The `backend` fixture (tests/conftest.py) is parametrized over all backends.
 from __future__ import annotations
 
 import dataclasses
+import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from taskq import Backend, Job, JobStatus
+from taskq import Backend, Backoff, Job, JobStatus
 from taskq.job import _now
 
 
@@ -174,6 +175,60 @@ def test_ack_after_a_retry_succeeds(backend: Backend) -> None:
         2,
         "boom",
     )
+
+
+def test_failed_job_is_not_claimable_until_its_backoff_elapses(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = backend.enqueue(Job(task="flaky", run_at=t0, max_attempts=3))
+    claimed = backend.claim(now=t0)
+    assert claimed is not None
+
+    # A seeded delay with a microsecond part, so a backend that rounds the
+    # stored run_at (or drops it) fails the boundary checks below.
+    delay = Backoff(base=timedelta(seconds=1), cap=timedelta(minutes=1)).delay(
+        claimed.attempts, random.Random(8)
+    )
+    assert delay.microseconds != 0
+    retry_at = t0 + delay
+    failed = backend.fail(job.id, "boom", retry_at=retry_at)
+    assert (failed.status, failed.run_at) == (JobStatus.QUEUED, retry_at)
+    assert backend.get(job.id) == failed
+
+    # One microsecond early: still waiting out its backoff.
+    assert backend.claim(now=retry_at - timedelta(microseconds=1)) is None
+    reclaimed = backend.claim(now=retry_at)
+    assert reclaimed is not None and reclaimed.id == job.id
+    assert reclaimed.attempts == 2
+
+
+def test_a_backing_off_job_does_not_hold_up_the_queue(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    flaky = backend.enqueue(Job(task="flaky", run_at=t0, created_at=t0))
+    backend.claim(now=t0)
+    backend.fail(flaky.id, "boom", retry_at=t0 + timedelta(minutes=5))
+    # Created later, but due now: it is claimed while the retry waits.
+    other = backend.enqueue(Job(task="other", run_at=t0, created_at=t0 + timedelta(seconds=1)))
+    claimed = backend.claim(now=t0 + timedelta(minutes=1))
+    assert claimed is not None and claimed.id == other.id
+
+
+def test_retry_at_is_ignored_when_the_job_goes_dead(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = backend.enqueue(Job(task="once", run_at=t0, max_attempts=1))
+    backend.claim(now=t0)
+    dead = backend.fail(job.id, "boom", retry_at=t0 + timedelta(hours=1))
+    assert (dead.status, dead.run_at) == (JobStatus.DEAD, t0)
+    assert backend.get(job.id) == dead
+
+
+def test_fail_rejects_a_naive_retry_at_and_changes_nothing(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t"))
+    claimed = backend.claim()
+    assert claimed is not None
+    before = dataclasses.replace(claimed)  # a copy: InMemoryBackend stores the job itself
+    with pytest.raises(ValueError, match="retry_at must be timezone-aware"):
+        backend.fail(job.id, "boom", retry_at=datetime(2030, 1, 1))
+    assert backend.get(job.id) == before
 
 
 @pytest.mark.parametrize("op", ["ack", "fail"])
