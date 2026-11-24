@@ -27,8 +27,8 @@ from typing import Any
 
 # Longest idempotency key, in characters. Postgres keeps the key in a btree
 # index, whose entries must stay under about 2.7 kB; 255 characters is at most
-# 1020 bytes in UTF-8, so every key the in-memory backend accepts also fits the
-# index (DECISIONS.md D014). The migration enforces the same limit.
+# 1020 bytes in UTF-8, so every key Job accepts fits the index (DECISIONS.md
+# D014). The migration enforces the same limit.
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
 
@@ -94,9 +94,24 @@ class Job:
             _require_aware(getattr(self, name), name)
         if self.locked_until is not None:
             _require_aware(self.locked_until, "locked_until")
-        if self.idempotency_key is not None and not (
-            1 <= len(self.idempotency_key) <= MAX_IDEMPOTENCY_KEY_LENGTH
-        ):
-            raise ValueError(
-                f"idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters long"
-            )
+        if self.idempotency_key is not None:
+            _require_storable_key(self.idempotency_key)
+
+
+def _require_storable_key(key: str) -> None:
+    """Raise ValueError unless every backend can store `key` (DECISIONS.md D014).
+
+    Postgres `text` cannot hold NUL, and psycopg cannot encode a lone
+    surrogate as UTF-8; the in-memory backend would accept both, so the
+    backends would disagree about which keys work.
+    """
+    if not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise ValueError(
+            f"idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters long"
+        )
+    if "\x00" in key:
+        raise ValueError("idempotency_key must not contain NUL characters")
+    try:
+        key.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("idempotency_key must be valid Unicode text") from None

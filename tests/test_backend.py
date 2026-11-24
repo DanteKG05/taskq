@@ -724,6 +724,17 @@ def test_a_finished_job_still_holds_its_key(backend: Backend, outcome: JobStatus
     assert backend.claim() is None
 
 
+def test_re_enqueuing_the_same_keyed_job_returns_it_and_stores_it_once(backend: Backend) -> None:
+    # What a retry wrapper around enqueue does: the same Job object, so the
+    # same id as well as the same key. Not a duplicate-id error.
+    job = Job(task="t", idempotency_key="k")
+    assert backend.enqueue(job) is job
+    again = backend.enqueue(job)
+    assert again == job and again is not job
+    assert _claim(backend).id == job.id
+    assert backend.claim() is None
+
+
 def test_the_same_key_in_different_queues_makes_different_jobs(backend: Backend) -> None:
     a = backend.enqueue(Job(task="t", queue="a", idempotency_key="k"))
     b = backend.enqueue(Job(task="t", queue="b", idempotency_key="k"))
@@ -752,10 +763,14 @@ def test_the_longest_key_in_any_script_round_trips(backend: Backend) -> None:
     assert backend.enqueue(Job(task="t", idempotency_key=key)).id == first.id
 
 
-def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend) -> None:
+@pytest.mark.parametrize("same_job", [False, True], ids=["new_job_each", "same_job_object"])
+def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_job: bool) -> None:
     # On Postgres every enqueue opens its own connection, so these are
-    # n_threads sessions inserting the same key at the same moment.
+    # n_threads sessions inserting the same key at the same moment. With
+    # same_job, every thread enqueues one shared Job per key (a retried call),
+    # so the id collides as well as the key.
     n_threads, rounds = 8, 20
+    shared = [Job(task="t", idempotency_key=f"k{i}") for i in range(rounds)]
     results: list[Job] = []
     failures: list[BaseException] = []
     lock = threading.Lock()
@@ -765,7 +780,8 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend) -> Non
         try:
             for i in range(rounds):
                 start.wait()
-                job = backend.enqueue(Job(task="t", idempotency_key=f"k{i}"))
+                mine = shared[i] if same_job else Job(task="t", idempotency_key=f"k{i}")
+                job = backend.enqueue(mine)
                 with lock:
                     results.append(job)
         except BaseException as exc:
@@ -803,6 +819,8 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend) -> Non
         {"task": "x", "locked_until": datetime(2030, 1, 1)},
         {"task": "x", "idempotency_key": ""},
         {"task": "x", "idempotency_key": "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1)},
+        {"task": "x", "idempotency_key": "a\x00b"},
+        {"task": "x", "idempotency_key": "a\ud800b"},
     ],
     ids=[
         "empty_task",
@@ -812,6 +830,8 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend) -> Non
         "naive_locked_until",
         "empty_idempotency_key",
         "too_long_idempotency_key",
+        "nul_in_idempotency_key",
+        "lone_surrogate_in_idempotency_key",
     ],
 )
 def test_job_validation(kwargs: dict[str, object]) -> None:

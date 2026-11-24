@@ -53,20 +53,26 @@ _JOB_COLUMNS = (
     " claim_id, locked_until, idempotency_key"
 )
 
-# Idempotent insert (DECISIONS.md D014). The conflict target names the partial
-# unique index taskq_jobs_idempotency_key_idx (its WHERE must be repeated for
-# Postgres to pick it), so only a duplicate key is skipped; a duplicate id
-# still raises UniqueViolation. A job without a key cannot conflict on it.
-# If another transaction has inserted the same key and not yet committed, the
-# INSERT waits for it: it is skipped if that transaction commits and goes ahead
-# if it rolls back. RETURNING gives a row only when this INSERT stored the job.
-_INSERT = f"""
-    INSERT INTO taskq_jobs ({_JOB_COLUMNS})
+_VALUES = """
     VALUES
         (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
          %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s,
          %(claim_id)s, %(locked_until)s, %(idempotency_key)s)
-    ON CONFLICT (queue, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+"""
+
+# Idempotent insert (DECISIONS.md D014). No conflict target, so every unique
+# index is an arbiter: a job whose key (taskq_jobs_idempotency_key_idx) or id
+# (the primary key) is already taken is skipped, not an error, and the caller's
+# transaction is not aborted. Naming only the key index would let two racing
+# enqueues of the same Job object pass the key check and then fail on the
+# primary key. If another transaction has inserted the same key or id and not
+# yet committed, the INSERT waits for it: it is skipped if that transaction
+# commits and goes ahead if it rolls back. RETURNING gives a row only when this
+# INSERT stored the job.
+_INSERT_UNLESS_TAKEN = f"""
+    INSERT INTO taskq_jobs ({_JOB_COLUMNS})
+    {_VALUES}
+    ON CONFLICT DO NOTHING
     RETURNING id
 """
 
@@ -79,11 +85,14 @@ _SELECT_BY_KEY = f"""
     WHERE queue = %(queue)s AND idempotency_key = %(idempotency_key)s
 """
 
-# How many times enqueue tries "insert, else read the existing job" before
-# giving up. The read only comes back empty if the conflicting job is deleted
-# between the two statements (taskq itself never deletes jobs), so a second
-# try nearly always settles it.
-_ENQUEUE_TRIES = 3
+# Used only when the idempotent insert was skipped but no job holds the key:
+# the id was taken, or the key's job was deleted between the two statements.
+# Without ON CONFLICT, a duplicate id raises UniqueViolation, as enqueue always
+# has, and a key that is free again is simply stored.
+_INSERT = f"""
+    INSERT INTO taskq_jobs ({_JOB_COLUMNS})
+    {_VALUES}
+"""
 
 _SELECT_BY_ID = f"""
     SELECT {_JOB_COLUMNS}
@@ -223,46 +232,56 @@ class PostgresBackend:
         caller transaction and the insert commits immediately.)
 
         Raises `psycopg.errors.UniqueViolation` if a job with the same id
-        exists. On a caller's `conn`, that error aborts the caller's whole
-        transaction, as any failed statement does in Postgres; wrap the call in
+        exists and the job has no key, or a key no job has. (Re-enqueuing the
+        same keyed `Job` returns the stored job, as for any used key.) On a
+        caller's `conn`, that error aborts the caller's whole transaction, as
+        any failed statement does in Postgres; wrap the call in
         `conn.transaction()` (a savepoint) to recover from it and continue.
         A duplicate idempotency key is not an error and does not abort the
-        caller's transaction. In a REPEATABLE READ or SERIALIZABLE transaction,
-        a key committed by another transaction after this one's snapshot was
-        taken raises `psycopg.errors.SerializationFailure`; retry the whole
-        transaction, as with any serialization failure.
+        caller's transaction.
+
+        Waiting on another transaction's key means two caller transactions
+        that each enqueue several keyed jobs can deadlock if they use the same
+        keys in different orders; Postgres then aborts one of them with
+        `psycopg.errors.DeadlockDetected`. Enqueue keyed jobs in a consistent
+        order (e.g. sorted by key) within a transaction. In a REPEATABLE READ
+        or SERIALIZABLE transaction, a key committed by another transaction
+        after this one's snapshot was taken raises
+        `psycopg.errors.SerializationFailure`. Retry the whole transaction
+        after either error.
         """
-        params = {
-            "id": job.id,
-            "queue": job.queue,
-            "task": job.task,
-            "payload": Jsonb(job.payload),
-            "status": job.status.value,
-            "attempts": job.attempts,
-            "max_attempts": job.max_attempts,
-            "last_error": job.last_error,
-            "run_at": job.run_at,
-            "created_at": job.created_at,
-            "claim_id": job.claim_id,
-            "locked_until": job.locked_until,
-            "idempotency_key": job.idempotency_key,
-        }
         if conn is None:
             with self._connect() as own:
-                stored = _insert_or_find(own, job, params)
+                stored, inserted = _insert_or_find(own, job)
         else:
-            stored = _insert_or_find(conn, job, params)
+            stored, inserted = _insert_or_find(conn, job)
+        in_caller_transaction = conn is not None
         # With a caller's connection this is logged before their commit, so the
         # job may still be rolled back.
-        logger.debug(
-            "enqueued job" if stored is job else "idempotency key already used; kept existing job",
-            extra={
-                "job_id": str(stored.id),
-                "queue": stored.queue,
-                "task": stored.task,
-                "in_caller_transaction": conn is not None,
-            },
-        )
+        if inserted:
+            logger.debug(
+                "enqueued job",
+                extra={
+                    "job_id": str(job.id),
+                    "queue": job.queue,
+                    "task": job.task,
+                    "in_caller_transaction": in_caller_transaction,
+                },
+            )
+        else:
+            # Names both jobs, so a key reused by mistake shows what it swallowed.
+            logger.debug(
+                "idempotency key already used; returning the existing job",
+                extra={
+                    "job_id": str(stored.id),
+                    "queue": stored.queue,
+                    "task": stored.task,
+                    "idempotency_key": job.idempotency_key,
+                    "requested_job_id": str(job.id),
+                    "requested_task": job.task,
+                    "in_caller_transaction": in_caller_transaction,
+                },
+            )
         return stored
 
     def get(self, job_id: uuid.UUID) -> Job | None:
@@ -405,25 +424,37 @@ if TYPE_CHECKING:
     _protocol_check: type[Backend] = PostgresBackend
 
 
-def _insert_or_find(conn: psycopg.Connection[Any], job: Job, params: dict[str, Any]) -> Job:
-    """Insert `job` on `conn` and return it, or return the job that already has its key.
+def _insert_or_find(conn: psycopg.Connection[Any], job: Job) -> tuple[Job, bool]:
+    """Store `job` on `conn`, or find the job that already has its key.
 
-    The insert and the read are two statements (see _SELECT_BY_KEY). If the
-    read finds nothing, the conflicting job was deleted in between, and the key
-    is free again, so the insert is tried again.
+    Returns the job that now represents it and whether `job` itself was
+    inserted. See _INSERT_UNLESS_TAKEN, _SELECT_BY_KEY and _INSERT for the
+    three statements and when each one runs.
     """
-    for _ in range(_ENQUEUE_TRIES):
-        if conn.execute(_INSERT, params).fetchone() is not None:
-            return job
+    params = {
+        "id": job.id,
+        "queue": job.queue,
+        "task": job.task,
+        "payload": Jsonb(job.payload),
+        "status": job.status.value,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "last_error": job.last_error,
+        "run_at": job.run_at,
+        "created_at": job.created_at,
+        "claim_id": job.claim_id,
+        "locked_until": job.locked_until,
+        "idempotency_key": job.idempotency_key,
+    }
+    if conn.execute(_INSERT_UNLESS_TAKEN, params).fetchone() is not None:
+        return job, True
+    if job.idempotency_key is not None:
         with conn.cursor(row_factory=dict_row) as cur:
             row = cur.execute(_SELECT_BY_KEY, params).fetchone()
         if row is not None:
-            return _job_from_row(row)
-    raise RuntimeError(
-        f"enqueue gave up after {_ENQUEUE_TRIES} tries: idempotency key"
-        f" {job.idempotency_key!r} in queue {job.queue!r} kept conflicting with a job"
-        " that was then deleted"
-    )
+            return _job_from_row(row), False
+    conn.execute(_INSERT, params)
+    return job, True
 
 
 def _job_from_row(row: dict[str, Any]) -> Job:

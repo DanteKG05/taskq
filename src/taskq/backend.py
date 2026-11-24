@@ -46,8 +46,9 @@ class Backend(Protocol):
         exists in that queue, nothing is stored and that existing job is
         returned unchanged, whatever its status and whatever the new job's
         other fields say; `result.id != job.id` tells the caller this
-        happened. Keys are scoped to a queue and remembered for as long as the
-        job exists. Concurrent enqueues with one key store exactly one job
+        happened. Enqueuing the same keyed `Job` again (a retry) returns the
+        stored copy. Keys are scoped to a queue and remembered for as long as
+        the job exists. Concurrent enqueues with one key store exactly one job
         (DECISIONS.md D014).
         """
         ...

@@ -87,16 +87,23 @@ def test_enqueue_without_conn_commits(
     assert row == ("t", "queued")
 
 
-def test_enqueue_duplicate_id_raises(postgres_backend: PostgresBackend) -> None:
-    job = postgres_backend.enqueue(Job(task="t"))
+# A key no job has does not hide a duplicate id (D014): only a used key
+# returns the existing job.
+_UNUSED_KEYS = pytest.mark.parametrize("key", [None, "unused-key"], ids=["no_key", "unused_key"])
+
+
+@_UNUSED_KEYS
+def test_enqueue_duplicate_id_raises(postgres_backend: PostgresBackend, key: str | None) -> None:
+    job = postgres_backend.enqueue(Job(task="t", idempotency_key="k"))
     with pytest.raises(errors.UniqueViolation):
-        postgres_backend.enqueue(Job(task="other", id=job.id))
+        postgres_backend.enqueue(Job(task="other", id=job.id, idempotency_key=key))
     stored = postgres_backend.get(job.id)
     assert stored is not None and stored.task == "t"
 
 
+@_UNUSED_KEYS
 def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
-    postgres_backend: PostgresBackend, jobs_conninfo: str
+    postgres_backend: PostgresBackend, jobs_conninfo: str, key: str | None
 ) -> None:
     existing = postgres_backend.enqueue(Job(task="t"))
     fresh = Job(task="fresh")
@@ -104,7 +111,9 @@ def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
         conn.execute("CREATE TEMP TABLE orders (id int)")
         conn.execute("INSERT INTO orders VALUES (1)")  # the caller's transaction is open
         with pytest.raises(errors.UniqueViolation), conn.transaction():  # a savepoint
-            postgres_backend.enqueue(Job(task="dup", id=existing.id), conn=conn)
+            postgres_backend.enqueue(
+                Job(task="dup", id=existing.id, idempotency_key=key), conn=conn
+            )
         # Only the savepoint was rolled back: the order row survives and the
         # transaction can go on and commit.
         postgres_backend.enqueue(fresh, conn=conn)
@@ -114,7 +123,6 @@ def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
     assert postgres_backend.get(fresh.id) == fresh
 
 
-# postgres_backend is unused, but its teardown empties taskq_jobs afterwards.
 def test_a_used_key_in_the_callers_transaction_returns_its_job_and_keeps_it_open(
     postgres_backend: PostgresBackend, jobs_conninfo: str
 ) -> None:
@@ -189,8 +197,8 @@ def test_a_key_committed_after_a_repeatable_read_snapshot_raises_serialization_f
         conn.commit()
 
 
-# Reads nothing, and the first time it also deletes the job that holds the
-# key, as if someone deleted it between enqueue's INSERT and its read-back.
+# Deletes the job that holds the key, then reads nothing: as if the job were
+# deleted between enqueue's skipped INSERT and its read-back.
 _DELETE_THEN_READ_NOTHING = f"""
     WITH gone AS (
         DELETE FROM taskq_jobs
@@ -201,32 +209,43 @@ _DELETE_THEN_READ_NOTHING = f"""
 """
 
 
-def test_enqueue_inserts_after_all_if_the_job_with_its_key_is_deleted_meanwhile(
+def test_enqueue_stores_its_job_if_the_one_with_its_key_is_deleted_meanwhile(
     postgres_backend: PostgresBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     old = postgres_backend.enqueue(Job(task="old", idempotency_key="k"))
     monkeypatch.setattr(postgres, "_SELECT_BY_KEY", _DELETE_THEN_READ_NOTHING)
     new = Job(task="new", idempotency_key="k")
-    # The INSERT conflicts, the read finds nothing (the old job is gone), and
-    # the second INSERT goes through.
+    # The first INSERT is skipped, the read finds nothing (the old job is
+    # gone), and the plain INSERT stores the new job under the freed key.
     assert postgres_backend.enqueue(new) is new
     assert postgres_backend.get(old.id) is None
     assert postgres_backend.get(new.id) == new
 
 
-def test_enqueue_gives_up_if_the_key_keeps_conflicting_with_a_job_it_cannot_read(
-    postgres_backend: PostgresBackend, monkeypatch: pytest.MonkeyPatch
+def test_enqueue_logs_both_jobs_when_a_key_is_already_used(
+    postgres_backend: PostgresBackend, caplog: pytest.LogCaptureFixture
 ) -> None:
-    old = postgres_backend.enqueue(Job(task="old", idempotency_key="k"))
-    never_found = f"SELECT {postgres._JOB_COLUMNS} FROM taskq_jobs WHERE false"
-    monkeypatch.setattr(postgres, "_SELECT_BY_KEY", never_found)
-    new = Job(task="new", idempotency_key="k")
-    with pytest.raises(RuntimeError, match="gave up after 3 tries"):
-        postgres_backend.enqueue(new)
-    assert postgres_backend.get(new.id) is None
-    assert postgres_backend.get(old.id) == old
+    kept = postgres_backend.enqueue(Job(task="kept", idempotency_key="k"))
+    dropped = Job(task="dropped", idempotency_key="k")
+    with caplog.at_level(logging.DEBUG, logger="taskq.postgres"):
+        postgres_backend.enqueue(dropped)
+    [record] = [r for r in caplog.records if r.message.startswith("idempotency key")]
+    assert record.__dict__["job_id"] == str(kept.id)
+    assert record.__dict__["task"] == "kept"
+    assert record.__dict__["idempotency_key"] == "k"
+    assert record.__dict__["requested_job_id"] == str(dropped.id)
+    assert record.__dict__["requested_task"] == "dropped"
 
 
+@pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
+def test_read_back_by_key_uses_the_idempotency_key_index(jobs_conninfo: str) -> None:
+    # A duplicate enqueue should cost an index lookup, not a scan of the
+    # table's whole history.
+    nodes = _explain(jobs_conninfo, postgres._SELECT_BY_KEY, {"queue": "q", "idempotency_key": "k"})
+    assert any(n.get("Index Name") == "taskq_jobs_idempotency_key_idx" for n in nodes), nodes
+
+
+# postgres_backend is unused, but its teardown empties taskq_jobs afterwards.
 @pytest.mark.usefixtures("postgres_backend")
 def test_get_returns_utc_whatever_the_session_timezone(jobs_conninfo: str) -> None:
     tokyo = PostgresBackend(_with_options(jobs_conninfo, "-c TimeZone=Asia/Tokyo"))

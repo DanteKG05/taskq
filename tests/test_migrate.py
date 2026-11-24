@@ -256,7 +256,7 @@ def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo
         ("attempts", -1),
         ("task", ""),
         ("idempotency_key", ""),
-        ("idempotency_key", "k" * 256),
+        ("idempotency_key", "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1)),
     ],
 )
 def test_schema_rejects_invalid_values(conninfo: str, column: str, value: object) -> None:

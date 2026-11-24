@@ -4,7 +4,14 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Both backends pass the same contract test suite. The backend side of M3 (backoff, visibility timeout and reaper) is done; using it from the worker waits on M2. From M4, idempotency keys are in: enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** Next: the task registry and worker loop. Done so far:
+
+- **M0:** job lifecycle, in-memory reference backend, contract test suite.
+- **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
+- **M3, backend side:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Using these from the worker waits on M2.
+- **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
+
+Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -42,7 +49,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
 - [ ] M2: Worker pool + task registry + graceful shutdown
 - [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
-- [ ] M4: Dead-letter inspection and re-drive; idempotency keys
+- [ ] M4: Dead-letter inspection and re-drive; idempotency keys (keys done in #37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI
 - [ ] M6: Per-queue rate limiting and priorities
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
