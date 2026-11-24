@@ -11,6 +11,10 @@ A job moves through these states:
 While a job is RUNNING it carries the claim that took it: `claim_id`
 identifies that claim (ack and fail must present it) and `locked_until` is
 when it expires and the reaper may return the job to the queue (D013).
+
+A job may carry an `idempotency_key`: enqueuing another job with the same key
+in the same queue returns the job already stored instead of adding a second
+one, for as long as that job exists (D014).
 """
 
 from __future__ import annotations
@@ -20,6 +24,12 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+# Longest idempotency key, in characters. Postgres keeps the key in a btree
+# index, whose entries must stay under about 2.7 kB; 255 characters is at most
+# 1020 bytes in UTF-8, so every key Job accepts fits the index (DECISIONS.md
+# D014). The migration enforces the same limit.
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
 
 class JobStatus(enum.StrEnum):
@@ -69,6 +79,8 @@ class Job:
     # Set by claim, cleared when the job leaves RUNNING (DECISIONS.md D013).
     claim_id: uuid.UUID | None = None
     locked_until: datetime | None = None
+    # At most one job per (queue, idempotency_key) exists (DECISIONS.md D014).
+    idempotency_key: str | None = None
 
     def __post_init__(self) -> None:
         if not self.task:
@@ -82,3 +94,24 @@ class Job:
             _require_aware(getattr(self, name), name)
         if self.locked_until is not None:
             _require_aware(self.locked_until, "locked_until")
+        if self.idempotency_key is not None:
+            _require_storable_key(self.idempotency_key)
+
+
+def _require_storable_key(key: str) -> None:
+    """Raise ValueError unless every backend can store `key` (DECISIONS.md D014).
+
+    Postgres `text` cannot hold NUL, and psycopg cannot encode a lone
+    surrogate as UTF-8; the in-memory backend would accept both, so the
+    backends would disagree about which keys work.
+    """
+    if not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise ValueError(
+            f"idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters long"
+        )
+    if "\x00" in key:
+        raise ValueError("idempotency_key must not contain NUL characters")
+    try:
+        key.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("idempotency_key must be valid Unicode text") from None

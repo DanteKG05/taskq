@@ -38,7 +38,20 @@ class ClaimLostError(ValueError):
 
 
 class Backend(Protocol):
-    def enqueue(self, job: Job) -> Job: ...
+    def enqueue(self, job: Job) -> Job:
+        """Store `job` and return the job that now represents it.
+
+        Without an `idempotency_key`, or with a key no job in `job.queue` has,
+        `job` is stored and returned as is. If a job with the same key already
+        exists in that queue, nothing is stored and that existing job is
+        returned unchanged, whatever its status and whatever the new job's
+        other fields say; `result.id != job.id` tells the caller this
+        happened. Enqueuing the same keyed `Job` again (a retry) returns the
+        stored copy. Keys are scoped to a queue and remembered for as long as
+        the job exists. Concurrent enqueues with one key store exactly one job
+        (DECISIONS.md D014).
+        """
+        ...
 
     def claim(
         self,
@@ -142,6 +155,12 @@ class InMemoryBackend:
 
     def enqueue(self, job: Job) -> Job:
         with self._lock:
+            if job.idempotency_key is not None:
+                # A linear scan, which keeps the reference backend obviously
+                # correct; it holds test-sized job counts, so O(n) is fine.
+                for stored in self._jobs.values():
+                    if (stored.queue, stored.idempotency_key) == (job.queue, job.idempotency_key):
+                        return dataclasses.replace(stored)
             self._jobs[job.id] = dataclasses.replace(job)
         return job
 

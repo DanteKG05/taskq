@@ -2,6 +2,9 @@
 
 Transactional enqueue: a job enqueued on the caller's connection commits or
 rolls back together with the caller's other writes (DECISIONS.md D001, D007).
+Idempotency keys: a duplicate key does not abort the caller's transaction, an
+enqueue waits for an uncommitted job with the same key and then defers to it
+or inserts, and the insert-then-read survives the job being deleted (D014).
 Claim: rows locked by other sessions are skipped, not waited on, and the claim
 query is served by the partial claim index without a sort (D006, D009).
 Ack/fail: a call that waits on a concurrent update re-checks the job's status
@@ -27,7 +30,7 @@ from psycopg import errors
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.pq import TransactionStatus
 
-from taskq import ClaimLostError, Job, JobStatus, PostgresBackend
+from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, postgres
 from taskq.backend import CLAIM_EXPIRED_ERROR
 from taskq.postgres import _CLAIM, _REAP
 
@@ -84,16 +87,23 @@ def test_enqueue_without_conn_commits(
     assert row == ("t", "queued")
 
 
-def test_enqueue_duplicate_id_raises(postgres_backend: PostgresBackend) -> None:
-    job = postgres_backend.enqueue(Job(task="t"))
+# A key no job has does not hide a duplicate id (D014): only a used key
+# returns the existing job.
+_UNUSED_KEYS = pytest.mark.parametrize("key", [None, "unused-key"], ids=["no_key", "unused_key"])
+
+
+@_UNUSED_KEYS
+def test_enqueue_duplicate_id_raises(postgres_backend: PostgresBackend, key: str | None) -> None:
+    job = postgres_backend.enqueue(Job(task="t", idempotency_key="k"))
     with pytest.raises(errors.UniqueViolation):
-        postgres_backend.enqueue(Job(task="other", id=job.id))
+        postgres_backend.enqueue(Job(task="other", id=job.id, idempotency_key=key))
     stored = postgres_backend.get(job.id)
     assert stored is not None and stored.task == "t"
 
 
+@_UNUSED_KEYS
 def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
-    postgres_backend: PostgresBackend, jobs_conninfo: str
+    postgres_backend: PostgresBackend, jobs_conninfo: str, key: str | None
 ) -> None:
     existing = postgres_backend.enqueue(Job(task="t"))
     fresh = Job(task="fresh")
@@ -101,7 +111,9 @@ def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
         conn.execute("CREATE TEMP TABLE orders (id int)")
         conn.execute("INSERT INTO orders VALUES (1)")  # the caller's transaction is open
         with pytest.raises(errors.UniqueViolation), conn.transaction():  # a savepoint
-            postgres_backend.enqueue(Job(task="dup", id=existing.id), conn=conn)
+            postgres_backend.enqueue(
+                Job(task="dup", id=existing.id, idempotency_key=key), conn=conn
+            )
         # Only the savepoint was rolled back: the order row survives and the
         # transaction can go on and commit.
         postgres_backend.enqueue(fresh, conn=conn)
@@ -109,6 +121,128 @@ def test_duplicate_in_caller_transaction_can_be_recovered_with_a_savepoint(
         orders = conn.execute("SELECT count(*) FROM orders").fetchone()
     assert orders == (1,)
     assert postgres_backend.get(fresh.id) == fresh
+
+
+def test_a_used_key_in_the_callers_transaction_returns_its_job_and_keeps_it_open(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    first = Job(task="t", idempotency_key="k")
+    fresh = Job(task="fresh")
+    with psycopg.connect(jobs_conninfo) as conn:
+        assert postgres_backend.enqueue(first, conn=conn) is first
+        # The same key again in the same, still uncommitted, transaction: the
+        # caller's own row counts, and the conflict is not an error, so the
+        # transaction is not aborted and needs no savepoint.
+        assert postgres_backend.enqueue(Job(task="t", idempotency_key="k"), conn=conn) == first
+        postgres_backend.enqueue(fresh, conn=conn)
+        conn.commit()
+    assert postgres_backend.get(first.id) == first
+    assert postgres_backend.get(fresh.id) == fresh
+
+
+@pytest.mark.parametrize("first_commits", [True, False])
+def test_enqueue_waits_for_an_uncommitted_job_with_the_same_key(
+    postgres_backend: PostgresBackend, jobs_conninfo: str, first_commits: bool
+) -> None:
+    # Another transaction has inserted key "k" and not committed yet. A second
+    # enqueue cannot know whether that job will exist, so it must wait: it
+    # returns the first job if that commits, and stores its own if it rolls back.
+    first, second = Job(task="first", idempotency_key="k"), Job(task="second", idempotency_key="k")
+    name = f"taskq-idem-{first_commits}"
+    # lock_timeout: a regression that waits forever fails instead of hanging.
+    waiter = PostgresBackend(
+        make_conninfo(_with_options(jobs_conninfo, "-c lock_timeout=10s"), application_name=name)
+    )
+    outcome: list[Job | BaseException] = []
+
+    def enqueue_second() -> None:
+        try:
+            outcome.append(waiter.enqueue(second))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    with psycopg.connect(jobs_conninfo) as holder:
+        postgres_backend.enqueue(first, conn=holder)
+        thread = threading.Thread(target=enqueue_second)
+        thread.start()
+        _wait_until_blocked_on_a_lock(jobs_conninfo, name)
+        if first_commits:
+            holder.commit()
+        else:
+            holder.rollback()
+    thread.join(timeout=30)
+
+    expected = first if first_commits else second
+    assert outcome == [expected]
+    assert postgres_backend.get(expected.id) == expected
+    other = second if first_commits else first
+    assert postgres_backend.get(other.id) is None
+
+
+def test_a_key_committed_after_a_repeatable_read_snapshot_raises_serialization_failure(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    # The existing job is not visible to the caller's snapshot, so it cannot be
+    # returned; Postgres raises instead of letting the INSERT silently do
+    # nothing, and the caller retries the transaction.
+    with psycopg.connect(jobs_conninfo) as conn:
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        conn.execute("SELECT 1")  # takes the snapshot
+        existing = postgres_backend.enqueue(Job(task="t", idempotency_key="k"))
+        with pytest.raises(errors.SerializationFailure):
+            postgres_backend.enqueue(Job(task="t", idempotency_key="k"), conn=conn)
+        conn.rollback()
+        # A retried transaction sees the job and gets it back.
+        assert postgres_backend.enqueue(Job(task="t", idempotency_key="k"), conn=conn) == existing
+        conn.commit()
+
+
+# Deletes the job that holds the key, then reads nothing: as if the job were
+# deleted between enqueue's skipped INSERT and its read-back.
+_DELETE_THEN_READ_NOTHING = f"""
+    WITH gone AS (
+        DELETE FROM taskq_jobs
+        WHERE queue = %(queue)s AND idempotency_key = %(idempotency_key)s
+        RETURNING id
+    )
+    SELECT {postgres._JOB_COLUMNS} FROM taskq_jobs WHERE false
+"""
+
+
+def test_enqueue_stores_its_job_if_the_one_with_its_key_is_deleted_meanwhile(
+    postgres_backend: PostgresBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = postgres_backend.enqueue(Job(task="old", idempotency_key="k"))
+    monkeypatch.setattr(postgres, "_SELECT_BY_KEY", _DELETE_THEN_READ_NOTHING)
+    new = Job(task="new", idempotency_key="k")
+    # The first INSERT is skipped, the read finds nothing (the old job is
+    # gone), and the plain INSERT stores the new job under the freed key.
+    assert postgres_backend.enqueue(new) is new
+    assert postgres_backend.get(old.id) is None
+    assert postgres_backend.get(new.id) == new
+
+
+def test_enqueue_logs_both_jobs_when_a_key_is_already_used(
+    postgres_backend: PostgresBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    kept = postgres_backend.enqueue(Job(task="kept", idempotency_key="k"))
+    dropped = Job(task="dropped", idempotency_key="k")
+    with caplog.at_level(logging.DEBUG, logger="taskq.postgres"):
+        postgres_backend.enqueue(dropped)
+    [record] = [r for r in caplog.records if r.message.startswith("idempotency key")]
+    assert record.__dict__["job_id"] == str(kept.id)
+    assert record.__dict__["task"] == "kept"
+    assert record.__dict__["idempotency_key"] == "k"
+    assert record.__dict__["requested_job_id"] == str(dropped.id)
+    assert record.__dict__["requested_task"] == "dropped"
+
+
+@pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
+def test_read_back_by_key_uses_the_idempotency_key_index(jobs_conninfo: str) -> None:
+    # A duplicate enqueue should cost an index lookup, not a scan of the
+    # table's whole history.
+    nodes = _explain(jobs_conninfo, postgres._SELECT_BY_KEY, {"queue": "q", "idempotency_key": "k"})
+    assert any(n.get("Index Name") == "taskq_jobs_idempotency_key_idx" for n in nodes), nodes
 
 
 # postgres_backend is unused, but its teardown empties taskq_jobs afterwards.
