@@ -1,6 +1,6 @@
 # Daily agent pipeline
 
-This repo is developed by a scheduled AI agent pipeline that runs twice a day (overnight and late morning). Dante (repo owner) sets direction, reads the PR discussions, and has final say. This file is the pipeline's operating manual; agents must follow it exactly. Only Dante changes this file.
+This repo is developed by a scheduled AI agent pipeline that runs once a day, overnight. Dante (repo owner) sets direction, reads the PR discussions, and has final say. This file is the pipeline's operating manual; agents must follow it exactly. Only Dante changes this file.
 
 ## Roles
 
