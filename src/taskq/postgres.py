@@ -8,7 +8,9 @@ Each operation opens its own short-lived connection from `conninfo`, so one
 `PostgresBackend` can be shared by many threads (see DECISIONS.md D007).
 `enqueue` can instead run on a connection the caller passes in, so the job is
 inserted in the caller's transaction and commits or rolls back with their
-own writes (D001).
+own writes (D001). A job with an `idempotency_key` already used in its queue
+is not inserted again: `INSERT … ON CONFLICT DO NOTHING` skips it and
+`enqueue` returns the stored job instead (D014).
 
 `claim` takes the oldest due job in one statement, locking it with `FOR
 UPDATE SKIP LOCKED` so concurrent workers each get a different job without
@@ -48,16 +50,40 @@ logger = logging.getLogger(__name__)
 # _job_from_row reads it.
 _JOB_COLUMNS = (
     "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at,"
-    " claim_id, locked_until"
+    " claim_id, locked_until, idempotency_key"
 )
 
+# Idempotent insert (DECISIONS.md D014). The conflict target names the partial
+# unique index taskq_jobs_idempotency_key_idx (its WHERE must be repeated for
+# Postgres to pick it), so only a duplicate key is skipped; a duplicate id
+# still raises UniqueViolation. A job without a key cannot conflict on it.
+# If another transaction has inserted the same key and not yet committed, the
+# INSERT waits for it: it is skipped if that transaction commits and goes ahead
+# if it rolls back. RETURNING gives a row only when this INSERT stored the job.
 _INSERT = f"""
     INSERT INTO taskq_jobs ({_JOB_COLUMNS})
     VALUES
         (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
          %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s,
-         %(claim_id)s, %(locked_until)s)
+         %(claim_id)s, %(locked_until)s, %(idempotency_key)s)
+    ON CONFLICT (queue, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+    RETURNING id
 """
+
+# The job an idempotent insert was skipped for. A separate statement because,
+# under READ COMMITTED, one that started before the conflicting row committed
+# could not see it; this one takes a new snapshot that can.
+_SELECT_BY_KEY = f"""
+    SELECT {_JOB_COLUMNS}
+    FROM taskq_jobs
+    WHERE queue = %(queue)s AND idempotency_key = %(idempotency_key)s
+"""
+
+# How many times enqueue tries "insert, else read the existing job" before
+# giving up. The read only comes back empty if the conflicting job is deleted
+# between the two statements (taskq itself never deletes jobs), so a second
+# try nearly always settles it.
+_ENQUEUE_TRIES = 3
 
 _SELECT_BY_ID = f"""
     SELECT {_JOB_COLUMNS}
@@ -182,7 +208,12 @@ class PostgresBackend:
         self._conninfo = conninfo
 
     def enqueue(self, job: Job, *, conn: psycopg.Connection[Any] | None = None) -> Job:
-        """Insert `job` and return it.
+        """Insert `job` and return it, or return the job that already has its key.
+
+        See `Backend.enqueue` for idempotency keys. If a job with the same key
+        exists in the queue, nothing is inserted and that job is returned as
+        this connection sees it. If another transaction has inserted the key
+        but not committed yet, this call waits for it to finish.
 
         Without `conn`, the insert is committed before this returns. With
         `conn`, it runs on that connection and is neither committed nor rolled
@@ -195,6 +226,11 @@ class PostgresBackend:
         exists. On a caller's `conn`, that error aborts the caller's whole
         transaction, as any failed statement does in Postgres; wrap the call in
         `conn.transaction()` (a savepoint) to recover from it and continue.
+        A duplicate idempotency key is not an error and does not abort the
+        caller's transaction. In a REPEATABLE READ or SERIALIZABLE transaction,
+        a key committed by another transaction after this one's snapshot was
+        taken raises `psycopg.errors.SerializationFailure`; retry the whole
+        transaction, as with any serialization failure.
         """
         params = {
             "id": job.id,
@@ -209,24 +245,25 @@ class PostgresBackend:
             "created_at": job.created_at,
             "claim_id": job.claim_id,
             "locked_until": job.locked_until,
+            "idempotency_key": job.idempotency_key,
         }
         if conn is None:
             with self._connect() as own:
-                own.execute(_INSERT, params)
+                stored = _insert_or_find(own, job, params)
         else:
-            conn.execute(_INSERT, params)
+            stored = _insert_or_find(conn, job, params)
         # With a caller's connection this is logged before their commit, so the
         # job may still be rolled back.
         logger.debug(
-            "enqueued job",
+            "enqueued job" if stored is job else "idempotency key already used; kept existing job",
             extra={
-                "job_id": str(job.id),
-                "queue": job.queue,
-                "task": job.task,
+                "job_id": str(stored.id),
+                "queue": stored.queue,
+                "task": stored.task,
                 "in_caller_transaction": conn is not None,
             },
         )
-        return job
+        return stored
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         """Return the committed state of the job, or None if there is no such job."""
@@ -368,6 +405,27 @@ if TYPE_CHECKING:
     _protocol_check: type[Backend] = PostgresBackend
 
 
+def _insert_or_find(conn: psycopg.Connection[Any], job: Job, params: dict[str, Any]) -> Job:
+    """Insert `job` on `conn` and return it, or return the job that already has its key.
+
+    The insert and the read are two statements (see _SELECT_BY_KEY). If the
+    read finds nothing, the conflicting job was deleted in between, and the key
+    is free again, so the insert is tried again.
+    """
+    for _ in range(_ENQUEUE_TRIES):
+        if conn.execute(_INSERT, params).fetchone() is not None:
+            return job
+        with conn.cursor(row_factory=dict_row) as cur:
+            row = cur.execute(_SELECT_BY_KEY, params).fetchone()
+        if row is not None:
+            return _job_from_row(row)
+    raise RuntimeError(
+        f"enqueue gave up after {_ENQUEUE_TRIES} tries: idempotency key"
+        f" {job.idempotency_key!r} in queue {job.queue!r} kept conflicting with a job"
+        " that was then deleted"
+    )
+
+
 def _job_from_row(row: dict[str, Any]) -> Job:
     return Job(
         id=row["id"],
@@ -384,4 +442,5 @@ def _job_from_row(row: dict[str, Any]) -> Job:
         created_at=row["created_at"].astimezone(UTC),
         claim_id=row["claim_id"],
         locked_until=None if row["locked_until"] is None else row["locked_until"].astimezone(UTC),
+        idempotency_key=row["idempotency_key"],
     )

@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Both backends pass the same contract test suite. The backend side of M3 (backoff, visibility timeout and reaper) is done; using it from the worker waits on M2. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
+🚧 **Milestone 2: workers.** M0 (job lifecycle, in-memory reference backend, contract test suite) and M1 (Postgres backend) are done: `PostgresBackend` runs the full job lifecycle on Postgres, enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state. A retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Both backends pass the same contract test suite. The backend side of M3 (backoff, visibility timeout and reaper) is done; using it from the worker waits on M2. From M4, idempotency keys are in: enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate. Next: the task registry and worker loop. See the [roadmap](#roadmap) and open issues.
 
 ## Why Postgres?
 
@@ -28,8 +28,8 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 |---|---|
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `InMemoryBackend` reference impl |
-| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes) |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims |
+| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key index) |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.worker` | Worker pool (calls `reap()` periodically), task registry, graceful shutdown *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
@@ -68,6 +68,14 @@ job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
 with psycopg.connect(url) as conn, conn.transaction():
     conn.execute("INSERT INTO orders (id) VALUES (%s)", (42,))
     backend.enqueue(Job(task="send_receipt", payload={"order_id": 42}), conn=conn)
+
+# Idempotent enqueue: at most one job per (queue, idempotency_key), for as long
+# as that job exists. A retried request gets the first job back instead of a
+# duplicate; the returned job's id tells you which happened.
+receipt = Job(task="send_receipt", payload={"order_id": 42}, idempotency_key="receipt:42")
+stored = backend.enqueue(receipt)
+if stored.id != receipt.id:
+    print("already enqueued:", stored.id, stored.status)
 
 # Take the oldest due job in a queue (it is now RUNNING), or None if no due job
 # is available right now. Safe to call from many threads and processes at once:

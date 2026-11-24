@@ -21,9 +21,10 @@ from pg_env import fresh_schema
 from psycopg import IsolationLevel, errors, sql
 
 from taskq import Job, JobStatus, PostgresBackend
+from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH
 from taskq.migrate import Migration, load_migrations, main, migrate
 
-PACKAGED = ["0001_jobs", "0002_claim_expiry"]
+PACKAGED = ["0001_jobs", "0002_claim_expiry", "0003_idempotency_key"]
 
 
 # --- loading migration files (no database needed) ---------------------------
@@ -32,7 +33,7 @@ PACKAGED = ["0001_jobs", "0002_claim_expiry"]
 def test_packaged_migrations_load_in_order() -> None:
     migrations = load_migrations()
     assert [m.name for m in migrations] == PACKAGED
-    assert [m.version for m in migrations] == [1, 2]
+    assert [m.version for m in migrations] == [1, 2, 3]
     assert b"CREATE TABLE taskq_jobs" in migrations[0].sql
 
 
@@ -200,6 +201,28 @@ def test_reap_index_is_partial_on_running_jobs(conninfo: str) -> None:
     assert "WHERE (status = 'running'::text)" in indexdef
 
 
+def test_idempotency_key_index_is_unique_and_partial(conninfo: str) -> None:
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn)
+        row = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'taskq_jobs_idempotency_key_idx'"
+        ).fetchone()
+    assert row is not None
+    indexdef = str(row[0])
+    assert indexdef.startswith("CREATE UNIQUE INDEX")
+    assert "(queue, idempotency_key)" in indexdef
+    assert "WHERE (idempotency_key IS NOT NULL)" in indexdef
+
+
+def test_schema_accepts_the_longest_idempotency_key_in_any_script(conninfo: str) -> None:
+    # 255 four-byte characters: the CHECK counts characters, not bytes, and the
+    # widest key Job accepts still fits in a btree index entry.
+    key = "\N{KEY}" * MAX_IDEMPOTENCY_KEY_LENGTH
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn)
+        conn.execute("INSERT INTO taskq_jobs (task, idempotency_key) VALUES ('t', %s)", (key,))
+
+
 def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo: str) -> None:
     # A job left RUNNING by a claim made before 0002 has no claim_id, so no
     # ack/fail can finish it; the migration gives it an expiry so reap can.
@@ -212,7 +235,7 @@ def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo
             (running, queued),
         )
         conn.commit()
-        assert migrate(conn) == ["0002_claim_expiry"]
+        assert migrate(conn) == PACKAGED[1:]
         conn.commit()
     backend = PostgresBackend(conninfo)
     backfilled = backend.get(running)
@@ -227,7 +250,14 @@ def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo
 
 @pytest.mark.parametrize(
     ("column", "value"),
-    [("status", "paused"), ("max_attempts", 0), ("attempts", -1), ("task", "")],
+    [
+        ("status", "paused"),
+        ("max_attempts", 0),
+        ("attempts", -1),
+        ("task", ""),
+        ("idempotency_key", ""),
+        ("idempotency_key", "k" * 256),
+    ],
 )
 def test_schema_rejects_invalid_values(conninfo: str, column: str, value: object) -> None:
     row: dict[str, object] = {"queue": "q", "task": "t", "max_attempts": 1, column: value}
@@ -335,7 +365,7 @@ def test_cli_migrates_database_url(
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", conninfo)
     assert main() == 0
-    assert capsys.readouterr().out == "applied 0001_jobs\napplied 0002_claim_expiry\n"
+    assert capsys.readouterr().out == "".join(f"applied {name}\n" for name in PACKAGED)
     assert main() == 0
     assert capsys.readouterr().out == "database is up to date\n"
 

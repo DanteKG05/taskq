@@ -16,7 +16,7 @@ import pytest
 
 from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
-from taskq.job import _now
+from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, _now
 
 
 def _claim(backend: Backend, queue: str = "default", **kwargs: Any) -> Job:
@@ -45,6 +45,7 @@ def test_enqueue_then_get_round_trips_every_field(backend: Backend) -> None:
         created_at=datetime(2030, 1, 1, tzinfo=UTC),
         claim_id=uuid.uuid4(),
         locked_until=datetime(2030, 1, 2, 3, 9, 5, 654321, tzinfo=UTC),
+        idempotency_key="resize:a.png",
     )
     assert backend.enqueue(job) is job
     assert backend.get(job.id) == job
@@ -679,6 +680,119 @@ def test_concurrent_finish_and_reap_on_expired_claims_have_exactly_one_winner(
             assert (stored.status, stored.last_error) == (JobStatus.DEAD, CLAIM_EXPIRED_ERROR)
 
 
+# --- idempotency keys (DECISIONS.md D014) ------------------------------------
+
+
+def test_enqueue_with_a_used_key_returns_the_existing_job_unchanged(backend: Backend) -> None:
+    first = backend.enqueue(Job(task="charge", payload={"cents": 100}, idempotency_key="order-1"))
+    # Everything but the key and queue differs, and none of it is used.
+    second = Job(task="refund", payload={"cents": 5}, max_attempts=9, idempotency_key="order-1")
+    result = backend.enqueue(second)
+    assert result == first
+    assert result.id != second.id
+    assert backend.get(second.id) is None
+    assert backend.get(first.id) == first
+    # Only the first job is in the queue.
+    assert _claim(backend).id == first.id
+    assert backend.claim() is None
+
+
+def test_a_used_key_returns_the_job_as_it_is_now(backend: Backend) -> None:
+    # Not as it was enqueued: here it has been claimed since.
+    backend.enqueue(Job(task="t", idempotency_key="k"))
+    claimed = _claim(backend)
+    result = backend.enqueue(Job(task="t", idempotency_key="k"))
+    assert result == backend.get(claimed.id)
+    assert (result.status, result.attempts, result.claim_id) == (
+        JobStatus.RUNNING,
+        1,
+        claimed.claim_id,
+    )
+
+
+@pytest.mark.parametrize("outcome", [JobStatus.SUCCEEDED, JobStatus.DEAD])
+def test_a_finished_job_still_holds_its_key(backend: Backend, outcome: JobStatus) -> None:
+    backend.enqueue(Job(task="t", max_attempts=1, idempotency_key="k"))
+    claimed = _claim(backend)
+    if outcome is JobStatus.SUCCEEDED:
+        backend.ack(claimed)
+    else:
+        backend.fail(claimed, "boom")
+    result = backend.enqueue(Job(task="t", idempotency_key="k"))
+    assert (result.id, result.status) == (claimed.id, outcome)
+    # Nothing new to run.
+    assert backend.claim() is None
+
+
+def test_the_same_key_in_different_queues_makes_different_jobs(backend: Backend) -> None:
+    a = backend.enqueue(Job(task="t", queue="a", idempotency_key="k"))
+    b = backend.enqueue(Job(task="t", queue="b", idempotency_key="k"))
+    assert a.id != b.id
+    assert _claim(backend, "a").id == a.id
+    assert _claim(backend, "b").id == b.id
+
+
+def test_jobs_without_a_key_never_collide(backend: Backend) -> None:
+    jobs = [backend.enqueue(Job(task="t")) for _ in range(3)]
+    assert len({j.id for j in jobs}) == 3
+    assert {_claim(backend).id for _ in jobs} == {j.id for j in jobs}
+
+
+def test_a_job_with_a_key_does_not_match_one_without(backend: Backend) -> None:
+    plain = backend.enqueue(Job(task="t"))
+    keyed = backend.enqueue(Job(task="t", idempotency_key="k"))
+    assert keyed.id != plain.id
+
+
+def test_the_longest_key_in_any_script_round_trips(backend: Backend) -> None:
+    # 255 four-byte characters, the widest key Job accepts.
+    key = "\N{KEY}" * MAX_IDEMPOTENCY_KEY_LENGTH
+    first = backend.enqueue(Job(task="t", idempotency_key=key))
+    assert backend.get(first.id) == first
+    assert backend.enqueue(Job(task="t", idempotency_key=key)).id == first.id
+
+
+def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend) -> None:
+    # On Postgres every enqueue opens its own connection, so these are
+    # n_threads sessions inserting the same key at the same moment.
+    n_threads, rounds = 8, 20
+    results: list[Job] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    start = threading.Barrier(n_threads, timeout=30)
+
+    def producer() -> None:
+        try:
+            for i in range(rounds):
+                start.wait()
+                job = backend.enqueue(Job(task="t", idempotency_key=f"k{i}"))
+                with lock:
+                    results.append(job)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    threads = [threading.Thread(target=producer) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if failures:
+        raise failures[0]
+    # Every producer of key k{i} got the same job back...
+    by_key: dict[str | None, set[uuid.UUID]] = {}
+    for job in results:
+        by_key.setdefault(job.idempotency_key, set()).add(job.id)
+    assert len(results) == n_threads * rounds
+    assert {k: len(ids) for k, ids in by_key.items()} == {f"k{i}": 1 for i in range(rounds)}
+    # ...and that is the only job stored for it.
+    claimed = []
+    while (job := backend.claim()) is not None:
+        claimed.append(job.id)
+    assert sorted(claimed) == sorted(ids.pop() for ids in by_key.values())
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -687,6 +801,8 @@ def test_concurrent_finish_and_reap_on_expired_claims_have_exactly_one_winner(
         {"task": "x", "run_at": datetime(2030, 1, 1)},
         {"task": "x", "created_at": datetime(2030, 1, 1)},
         {"task": "x", "locked_until": datetime(2030, 1, 1)},
+        {"task": "x", "idempotency_key": ""},
+        {"task": "x", "idempotency_key": "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1)},
     ],
     ids=[
         "empty_task",
@@ -694,6 +810,8 @@ def test_concurrent_finish_and_reap_on_expired_claims_have_exactly_one_winner(
         "naive_run_at",
         "naive_created_at",
         "naive_locked_until",
+        "empty_idempotency_key",
+        "too_long_idempotency_key",
     ],
 )
 def test_job_validation(kwargs: dict[str, object]) -> None:
