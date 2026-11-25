@@ -37,6 +37,16 @@ class ClaimLostError(ValueError):
     """
 
 
+class NotDeadError(ValueError):
+    """`redrive` was called on a job that is not DEAD.
+
+    The job exists, but it is queued, running or succeeded, so there is
+    nothing to re-drive. Nothing was changed. A subclass of ValueError, so a
+    caller can tell it from the ValueError a naive `now` raises
+    (DECISIONS.md D015).
+    """
+
+
 class Backend(Protocol):
     def enqueue(self, job: Job) -> Job:
         """Store `job` and return the job that now represents it.
@@ -117,7 +127,41 @@ class Backend(Protocol):
         """
         ...
 
+    def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
+        """Return DEAD jobs, the most recently died first, at most `limit` of them.
+
+        With `queue`, only that queue's jobs; without, every queue's. Order is
+        by when the job last changed, which for a DEAD job is when it ran out
+        of attempts (`fail` or `reap`) or was stored as DEAD, newest first;
+        jobs that died in one `reap` call are ordered by id, so the order is
+        the same in every backend. Jobs that are not DEAD are never returned.
+        `limit` must be at least 1 (ValueError otherwise). The list is a
+        snapshot: jobs may be re-driven the moment after it is read
+        (DECISIONS.md D015).
+        """
+        ...
+
+    def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
+        """Move a DEAD job back to QUEUED with a fresh set of attempts; return it.
+
+        `attempts` becomes 0 and `run_at` becomes `now`, so the job is due at
+        once; `last_error` is kept as history until the next failure
+        replaces it, and the job keeps its id, payload, queue and
+        idempotency key. `now` defaults to the current time and must be
+        timezone-aware (ValueError otherwise, checked before anything
+        changes). Raises KeyError if there is no such job and NotDeadError (a
+        ValueError) if it is not DEAD, changing nothing. The check and the
+        update are atomic: of several concurrent calls on one job, exactly one
+        succeeds (DECISIONS.md D010, D015).
+        """
+        ...
+
     def get(self, job_id: uuid.UUID) -> Job | None: ...
+
+
+def _require_limit(limit: int) -> None:
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
 
 
 def _claim_expiry(now: datetime, visibility_timeout: timedelta) -> datetime:
@@ -152,6 +196,12 @@ class InMemoryBackend:
     def __init__(self) -> None:
         self._jobs: dict[uuid.UUID, Job] = {}
         self._lock = threading.Lock()
+        # When each job last changed, as a counter (the in-memory `updated_at`
+        # of PostgresBackend): list_dead orders by it. Jobs changed by one call
+        # share a value, as they share `now()` in one UPDATE statement. Every
+        # method that stores or changes a job must call `_touch`.
+        self._changed: dict[uuid.UUID, int] = {}
+        self._changes = 0
 
     def enqueue(self, job: Job) -> Job:
         with self._lock:
@@ -162,6 +212,7 @@ class InMemoryBackend:
                     if (stored.queue, stored.idempotency_key) == (job.queue, job.idempotency_key):
                         return dataclasses.replace(stored)
             self._jobs[job.id] = dataclasses.replace(job)
+            self._touch(job)
         return job
 
     def claim(
@@ -186,11 +237,14 @@ class InMemoryBackend:
             job.attempts += 1
             job.claim_id = uuid.uuid4()
             job.locked_until = locked_until
+            self._touch(job)
             return dataclasses.replace(job)
 
     def ack(self, job: Job) -> None:
         with self._lock:
-            _release_claim(self._require_claim(job), JobStatus.SUCCEEDED)
+            stored = self._require_claim(job)
+            _release_claim(stored, JobStatus.SUCCEEDED)
+            self._touch(stored)
 
     def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
         if retry_at is not None:
@@ -200,6 +254,7 @@ class InMemoryBackend:
             _end_failed_attempt(stored, error)
             if stored.status is JobStatus.QUEUED and retry_at is not None:
                 stored.run_at = retry_at
+            self._touch(stored)
             return dataclasses.replace(stored)
 
     def reap(self, now: datetime | None = None) -> int:
@@ -214,12 +269,44 @@ class InMemoryBackend:
             ]
             for j in expired:
                 _end_failed_attempt(j, CLAIM_EXPIRED_ERROR)
+            self._touch(*expired)
             return len(expired)
+
+    def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
+        _require_limit(limit)
+        with self._lock:
+            dead = [
+                j
+                for j in self._jobs.values()
+                if j.status is JobStatus.DEAD and (queue is None or j.queue == queue)
+            ]
+            dead.sort(key=lambda j: (-self._changed[j.id], j.id))
+            return [dataclasses.replace(j) for j in dead[:limit]]
+
+    def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
+        now = _require_aware_now(now)
+        with self._lock:
+            stored = self._jobs.get(job_id)
+            if stored is None:
+                raise KeyError(f"unknown job {job_id}")
+            if stored.status is not JobStatus.DEAD:
+                raise NotDeadError(f"job {job_id} is not dead (status is {stored.status})")
+            stored.status = JobStatus.QUEUED
+            stored.attempts = 0
+            stored.run_at = now
+            self._touch(stored)
+            return dataclasses.replace(stored)
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:
             job = self._jobs.get(job_id)
             return None if job is None else dataclasses.replace(job)
+
+    def _touch(self, *jobs: Job) -> None:
+        """Record that `jobs` changed, all at the same instant. Hold the lock."""
+        self._changes += 1
+        for job in jobs:
+            self._changed[job.id] = self._changes
 
     def _require_claim(self, job: Job) -> Job:
         """The stored job, if it is RUNNING under `job`'s claim; raise otherwise."""

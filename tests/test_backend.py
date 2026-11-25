@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus
+from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus, NotDeadError
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, _now
 
@@ -837,3 +837,317 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
 def test_job_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         Job(**kwargs)  # type: ignore[arg-type]
+
+
+# --- dead-letter listing and re-drive (D015) -----------------------------------------
+
+
+def _kill(backend: Backend, **job_kwargs: Any) -> Job:
+    """Enqueue a job with one attempt, claim it and fail it: it ends DEAD."""
+    queue = job_kwargs.get("queue", "default")
+    job = backend.enqueue(Job(max_attempts=1, **{"task": "t", **job_kwargs}))
+    claimed = _claim(backend, queue)
+    assert claimed.id == job.id
+    dead = backend.fail(claimed, f"boom {job.id}")
+    assert dead.status is JobStatus.DEAD
+    return dead
+
+
+def test_list_dead_is_empty_without_dead_jobs(backend: Backend) -> None:
+    assert backend.list_dead() == []
+
+
+def test_list_dead_returns_only_dead_jobs_as_stored(backend: Backend) -> None:
+    dead = _kill(backend, task="dead_one")
+    backend.enqueue(Job(task="queued"))  # QUEUED, not claimed yet
+    backend.enqueue(Job(task="running"))
+    running = _claim(backend)
+    backend.enqueue(Job(task="done"))
+    backend.ack(_claim(backend))
+    assert running.status is JobStatus.RUNNING
+
+    assert backend.list_dead() == [dead]
+
+
+def test_list_dead_is_newest_first(backend: Backend) -> None:
+    first, second, third = (_kill(backend, task=f"t{i}") for i in range(3))
+    assert [j.id for j in backend.list_dead()] == [third.id, second.id, first.id]
+
+
+def test_list_dead_orders_by_when_a_job_died_not_when_it_was_created(backend: Backend) -> None:
+    # `old` is created first but dies last, so it is the newest dead job.
+    old = backend.enqueue(Job(task="old", max_attempts=1))
+    claimed = _claim(backend)
+    assert claimed.id == old.id
+    newer = _kill(backend, task="newer")
+    backend.fail(claimed, "late")
+    assert [j.id for j in backend.list_dead()] == [old.id, newer.id]
+
+
+def test_list_dead_orders_a_reap_batch_by_id(backend: Backend) -> None:
+    # Jobs reaped by one call died at the same moment; their order must still
+    # be the same in every backend, so it falls back to the id.
+    t0 = _now()
+    ids = [backend.enqueue(Job(task=f"t{i}", max_attempts=1, run_at=t0)).id for i in range(5)]
+    for _ in ids:
+        _claim(backend, now=t0, visibility_timeout=timedelta(seconds=1))
+    assert backend.reap(now=t0 + timedelta(seconds=1)) == len(ids)
+    assert [j.id for j in backend.list_dead()] == sorted(ids)
+
+
+def test_list_dead_filters_by_queue(backend: Backend) -> None:
+    a = _kill(backend, queue="a")
+    b = _kill(backend, queue="b")
+    default = _kill(backend)
+    assert [j.id for j in backend.list_dead("a")] == [a.id]
+    assert [j.id for j in backend.list_dead("b")] == [b.id]
+    assert [j.id for j in backend.list_dead()] == [default.id, b.id, a.id]
+    assert backend.list_dead("other") == []
+
+
+def test_list_dead_limit_keeps_the_newest(backend: Backend) -> None:
+    dead = [_kill(backend, task=f"t{i}") for i in range(5)]
+    assert [j.id for j in backend.list_dead(limit=2)] == [dead[4].id, dead[3].id]
+    assert len(backend.list_dead(limit=100)) == 5
+    # The default limit is 100.
+    assert len(backend.list_dead()) == 5
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_list_dead_rejects_a_limit_below_one(backend: Backend, limit: int) -> None:
+    with pytest.raises(ValueError, match="limit"):
+        backend.list_dead(limit=limit)
+
+
+def test_a_job_stored_as_dead_is_listed(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", status=JobStatus.DEAD, attempts=3, last_error="x"))
+    assert backend.list_dead() == [job]
+
+
+def test_a_dead_job_leaves_the_list_when_it_is_redriven(backend: Backend) -> None:
+    keep = _kill(backend, task="keep")
+    gone = _kill(backend, task="gone")
+    backend.redrive(gone.id)
+    assert [j.id for j in backend.list_dead()] == [keep.id]
+
+
+def test_redrive_requeues_with_fresh_attempts_and_keeps_the_error(backend: Backend) -> None:
+    job = backend.enqueue(
+        Job(
+            task="t",
+            payload={"n": 1},
+            queue="q",
+            max_attempts=2,
+            idempotency_key="k",
+        )
+    )
+    backend.fail(_claim(backend, "q"), "first")
+    backend.fail(_claim(backend, "q"), "second")
+    dead = backend.get(job.id)
+    assert dead is not None and dead.status is JobStatus.DEAD and dead.attempts == 2
+
+    t0 = datetime(2031, 1, 1, tzinfo=UTC)
+    redriven = backend.redrive(job.id, now=t0)
+
+    assert redriven == dataclasses.replace(dead, status=JobStatus.QUEUED, attempts=0, run_at=t0)
+    assert redriven.last_error == "second"
+    assert (redriven.claim_id, redriven.locked_until) == (None, None)
+    assert backend.get(job.id) == redriven
+
+
+def test_a_redriven_job_is_due_at_now_and_gets_a_full_set_of_attempts(backend: Backend) -> None:
+    job = _kill(backend)
+    t0 = datetime(2031, 1, 1, tzinfo=UTC)
+    backend.redrive(job.id, now=t0)
+
+    assert backend.claim(now=t0 - timedelta(microseconds=1)) is None
+    claimed = _claim(backend, now=t0)
+    assert (claimed.id, claimed.attempts) == (job.id, 1)
+
+
+def test_a_redriven_job_can_use_all_its_attempts_and_die_again(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", max_attempts=2))
+    for _ in range(2):
+        backend.fail(_claim(backend), "boom")
+    backend.redrive(job.id)
+    assert backend.fail(_claim(backend), "again").status is JobStatus.QUEUED
+    last = backend.fail(_claim(backend), "again, again")
+    assert (last.status, last.attempts) == (JobStatus.DEAD, 2)
+    assert [j.id for j in backend.list_dead()] == [job.id]
+
+
+def test_redrive_defaults_to_the_current_time(backend: Backend) -> None:
+    job = _kill(backend)
+    before = _now()
+    redriven = backend.redrive(job.id)
+    assert before <= redriven.run_at <= _now()
+    assert _claim(backend).id == job.id
+
+
+def test_a_redriven_job_keeps_its_idempotency_key(backend: Backend) -> None:
+    job = _kill(backend, idempotency_key="once")
+    backend.redrive(job.id)
+    again = backend.enqueue(Job(task="other", idempotency_key="once"))
+    assert again.id == job.id
+
+
+def test_the_old_claim_of_a_redriven_job_cannot_finish_it(backend: Backend) -> None:
+    # Re-driving resets `attempts`, so a claim cannot be told from an older one
+    # by its attempt number: the claim id must do it (D013).
+    backend.enqueue(Job(task="t", max_attempts=1))
+    old = _claim(backend)
+    backend.fail(old, "boom")
+    backend.redrive(old.id)
+    new = _claim(backend)
+    assert (new.attempts, old.attempts) == (1, 1)
+    for finish in (backend.ack, lambda j: backend.fail(j, "late")):
+        with pytest.raises(ClaimLostError):
+            finish(old)
+    stored = backend.get(old.id)
+    assert stored is not None and stored.status is JobStatus.RUNNING
+    backend.ack(new)
+
+
+def test_redrive_unknown_job_raises_key_error(backend: Backend) -> None:
+    with pytest.raises(KeyError):
+        backend.redrive(uuid.uuid4())
+
+
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.SUCCEEDED])
+def test_redrive_requires_a_dead_job_and_changes_nothing(
+    backend: Backend, status: JobStatus
+) -> None:
+    claim_id = uuid.uuid4() if status is JobStatus.RUNNING else None
+    locked_until = _FAR_FUTURE if status is JobStatus.RUNNING else None
+    job = backend.enqueue(
+        Job(
+            task="t",
+            status=status,
+            attempts=2,
+            last_error="old",
+            claim_id=claim_id,
+            locked_until=locked_until,
+        )
+    )
+    with pytest.raises(NotDeadError):
+        backend.redrive(job.id, now=_FAR_FUTURE)
+    assert backend.get(job.id) == job
+
+
+def test_not_dead_error_is_a_value_error() -> None:
+    # The Backend contract says ValueError; callers that catch it keep working.
+    assert issubclass(NotDeadError, ValueError)
+    assert not issubclass(NotDeadError, ClaimLostError)
+
+
+def test_redrive_rejects_a_naive_now_and_changes_nothing(backend: Backend) -> None:
+    job = _kill(backend)
+    with pytest.raises(ValueError, match="timezone-aware") as excinfo:
+        backend.redrive(job.id, now=datetime(2031, 1, 1))
+    assert not isinstance(excinfo.value, NotDeadError)
+    assert backend.get(job.id) == job
+    # Checked before the job is looked up, so it applies to unknown ids too.
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.redrive(uuid.uuid4(), now=datetime(2031, 1, 1))
+
+
+def test_a_job_can_only_be_redriven_once_until_it_dies_again(backend: Backend) -> None:
+    job = _kill(backend)
+    backend.redrive(job.id)
+    with pytest.raises(NotDeadError):
+        backend.redrive(job.id)
+
+
+def test_concurrent_redrives_of_one_job_have_exactly_one_winner(backend: Backend) -> None:
+    # Several threads re-drive each dead job at once. Exactly one call per job
+    # may succeed and every other must raise NotDeadError; the job ends QUEUED
+    # with a fresh set of attempts, not overwritten by a loser.
+    n, n_threads = 40, 4
+    jobs = [_kill(backend, task=f"t{i}") for i in range(n)]
+
+    wins: dict[uuid.UUID, int] = {job.id: 0 for job in jobs}
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    start = threading.Barrier(n_threads, timeout=30)
+
+    def worker() -> None:
+        try:
+            start.wait()
+            for job in jobs:
+                try:
+                    backend.redrive(job.id)
+                except NotDeadError:
+                    continue
+                with lock:
+                    wins[job.id] += 1
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if failures:
+        raise failures[0]
+    for job in jobs:
+        assert wins[job.id] == 1, (job.id, wins[job.id])
+        stored = backend.get(job.id)
+        assert stored is not None
+        assert (stored.status, stored.attempts) == (JobStatus.QUEUED, 0)
+    assert backend.list_dead() == []
+
+
+def test_concurrent_redrive_and_claim_never_lose_or_double_a_job(backend: Backend) -> None:
+    # Redrivers feed dead jobs back while claimers take them. Every job is
+    # re-driven once and claimed once: none is lost, none is claimed twice.
+    n, n_claimers = 60, 3
+    jobs = [_kill(backend, task=f"t{i}") for i in range(n)]
+    claimed: list[uuid.UUID] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    done_redriving = threading.Event()
+    start = threading.Barrier(n_claimers + 1, timeout=30)
+
+    def redriver() -> None:
+        try:
+            start.wait()
+            for job in jobs:
+                backend.redrive(job.id)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+        finally:
+            done_redriving.set()
+
+    def claimer() -> None:
+        try:
+            start.wait()
+            while True:
+                # Read the flag first: a claim that starts after the last
+                # re-drive finished and finds nothing means nothing is left
+                # (jobs another claimer holds locked are that claimer's).
+                finished = done_redriving.is_set()
+                job = backend.claim()
+                if job is not None:
+                    with lock:
+                        claimed.append(job.id)
+                elif finished:
+                    return
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    threads = [threading.Thread(target=redriver)] + [
+        threading.Thread(target=claimer) for _ in range(n_claimers)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if failures:
+        raise failures[0]
+    assert sorted(claimed) == sorted(job.id for job in jobs)

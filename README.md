@@ -10,6 +10,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
 - **M3, backend side:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Using these from the worker waits on M2.
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
+- **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -34,9 +35,9 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | Module | Responsibility |
 |---|---|
 | `taskq.job` | `Job` model and status enum |
-| `taskq.backend` | `Backend` protocol, `ClaimLostError`, `InMemoryBackend` reference impl |
-| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key index) |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims |
+| `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
+| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes) |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.worker` | Worker pool (calls `reap()` periodically), task registry, graceful shutdown *(planned)* |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
@@ -49,7 +50,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
 - [ ] M2: Worker pool + task registry + graceful shutdown
 - [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
-- [ ] M4: Dead-letter inspection and re-drive; idempotency keys (keys done in #37)
+- [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI
 - [ ] M6: Per-queue rate limiting and priorities
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
@@ -60,7 +61,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 from datetime import timedelta
 
 import psycopg
-from taskq import Backoff, Job, PostgresBackend
+from taskq import Backoff, Job, NotDeadError, PostgresBackend
 from taskq.migrate import migrate
 
 url = "postgresql://taskq:taskq@localhost:5432/taskq"
@@ -105,6 +106,19 @@ if claimed is not None:
 # Periodically (the M2 worker pool will do this): requeue, or mark DEAD, every
 # job whose claim expired, e.g. because its worker crashed.
 reaped = backend.reap()
+
+# Dead letters: jobs that ran out of attempts stay DEAD with their last error.
+# List them (newest first; one queue or all, at most `limit`), fix the cause,
+# then re-drive: the job goes back to QUEUED, due at once, with attempts reset
+# to 0 so it gets a full set of retries. `last_error` is kept as history.
+dead_jobs = backend.list_dead("default", limit=20)
+for dead in dead_jobs:
+    print(dead.id, dead.task, dead.last_error)
+for dead in dead_jobs:  # after fixing the cause; the list is a snapshot
+    try:
+        backend.redrive(dead.id)
+    except NotDeadError:
+        pass  # someone else re-drove it since the list was read
 ```
 
 ## Development
