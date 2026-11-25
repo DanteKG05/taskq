@@ -36,7 +36,9 @@ from taskq.backend import (
     CLAIM_EXPIRED_ERROR,
     DEFAULT_VISIBILITY_TIMEOUT,
     ClaimLostError,
+    NotDeadError,
     _claim_expiry,
+    _require_limit,
 )
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
 
@@ -197,6 +199,30 @@ _REAP = """
         FOR UPDATE SKIP LOCKED
     )
     RETURNING id, queue, task, attempts, status
+"""
+
+# list_dead (D015): the newest dead jobs first. Without a queue filter the
+# WHERE and ORDER BY match taskq_jobs_dead_idx, so Postgres reads the first
+# `limit` entries off the index without sorting. `id` makes the order total:
+# jobs that died in one reap share an updated_at. With a queue, the same index
+# is read in the same order and other queues' jobs are skipped; dead jobs are
+# few compared with the table, which is what makes that cheap enough.
+_LIST_DEAD = f"""
+    SELECT {_JOB_COLUMNS}
+    FROM taskq_jobs
+    WHERE status = 'dead' AND (%(queue)s::text IS NULL OR queue = %(queue)s::text)
+    ORDER BY updated_at DESC, id
+    LIMIT %(limit)s
+"""
+
+# redrive (D015): a compare-and-set like ack and fail (D010). A dead job holds
+# no claim, so claim_id and locked_until are already NULL. last_error stays.
+# `now` is the workers' clock, like run_at everywhere else (D009).
+_REDRIVE = f"""
+    UPDATE taskq_jobs
+    SET status = 'queued', attempts = 0, run_at = %(now)s, updated_at = now()
+    WHERE id = %(id)s AND status = 'dead'
+    RETURNING {_JOB_COLUMNS}
 """
 
 _SELECT_STATUS = """
@@ -394,6 +420,35 @@ class PostgresBackend:
                 },
             )
         return len(rows)
+
+    def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
+        """See `Backend.list_dead`. Reads committed state; `updated_at` is the database's clock."""
+        _require_limit(limit)
+        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
+            rows = cur.execute(_LIST_DEAD, {"queue": queue, "limit": limit}).fetchall()
+        return [_job_from_row(row) for row in rows]
+
+    def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
+        """See `Backend.redrive`. Committed before this returns.
+
+        `now` is the workers' clock, like `claim`'s, because it becomes the
+        job's `run_at` (D009).
+        """
+        now = _require_aware_now(now)
+        with self._connect() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                row = cur.execute(_REDRIVE, {"id": job_id, "now": now}).fetchone()
+            if row is None:
+                row = conn.execute(_SELECT_STATUS, (job_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown job {job_id}")
+                raise NotDeadError(f"job {job_id} is not dead (status is now {row[0]})")
+        job = _job_from_row(row)
+        logger.info(
+            "re-drove dead job",
+            extra={"job_id": str(job.id), "queue": job.queue, "task": job.task, "attempt": 0},
+        )
+        return job
 
     @staticmethod
     def _claim_lost_error(

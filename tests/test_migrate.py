@@ -24,7 +24,7 @@ from taskq import Job, JobStatus, PostgresBackend
 from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH
 from taskq.migrate import Migration, load_migrations, main, migrate
 
-PACKAGED = ["0001_jobs", "0002_claim_expiry", "0003_idempotency_key"]
+PACKAGED = ["0001_jobs", "0002_claim_expiry", "0003_idempotency_key", "0004_dead_index"]
 
 
 # --- loading migration files (no database needed) ---------------------------
@@ -33,7 +33,7 @@ PACKAGED = ["0001_jobs", "0002_claim_expiry", "0003_idempotency_key"]
 def test_packaged_migrations_load_in_order() -> None:
     migrations = load_migrations()
     assert [m.name for m in migrations] == PACKAGED
-    assert [m.version for m in migrations] == [1, 2, 3]
+    assert [m.version for m in migrations] == [1, 2, 3, 4]
     assert b"CREATE TABLE taskq_jobs" in migrations[0].sql
 
 
@@ -199,6 +199,18 @@ def test_reap_index_is_partial_on_running_jobs(conninfo: str) -> None:
     indexdef = str(row[0])
     assert "(locked_until)" in indexdef
     assert "WHERE (status = 'running'::text)" in indexdef
+
+
+def test_dead_index_is_partial_on_dead_jobs_newest_first(conninfo: str) -> None:
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn)
+        row = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'taskq_jobs_dead_idx'"
+        ).fetchone()
+    assert row is not None
+    indexdef = str(row[0])
+    assert "(updated_at DESC, id)" in indexdef
+    assert "WHERE (status = 'dead'::text)" in indexdef
 
 
 def test_idempotency_key_index_is_unique_and_partial(conninfo: str) -> None:

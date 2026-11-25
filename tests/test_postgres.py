@@ -12,6 +12,8 @@ afterwards and does not overwrite it (D010).
 Reap: skips rows other sessions are finishing instead of waiting, does not
 deadlock with a concurrent reap, uses the partial reap index, and logs each
 reaped job (D013).
+Dead letters: the dead-job listing is served by the partial dead index without a
+sort, and a re-drive is logged (D015).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from psycopg.pq import TransactionStatus
 
 from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, postgres
 from taskq.backend import CLAIM_EXPIRED_ERROR
-from taskq.postgres import _CLAIM, _REAP
+from taskq.postgres import _CLAIM, _LIST_DEAD, _REAP
 
 
 class Boom(Exception):
@@ -565,3 +567,56 @@ def test_reap_logs_each_reaped_job(
         "attempt": 1,
         "status": "queued",
     }
+
+
+# --- dead letters (D015) ---------------------------------------------------------
+
+
+@pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
+@pytest.mark.parametrize("queue", [None, "default"], ids=["all_queues", "one_queue"])
+def test_list_dead_query_uses_the_dead_index_without_sorting(
+    jobs_conninfo: str, queue: str | None
+) -> None:
+    # Dead jobs pile up for as long as nobody re-drives them, so the newest
+    # `limit` must come straight off the partial index, not from sorting them all.
+    nodes = _explain(jobs_conninfo, _LIST_DEAD, {"queue": queue, "limit": 100})
+    node_types = [n["Node Type"] for n in nodes]
+    assert "Sort" not in node_types and "Incremental Sort" not in node_types, node_types
+    assert any(n.get("Index Name") == "taskq_jobs_dead_idx" for n in nodes), nodes
+
+
+def test_redrive_sets_updated_at(postgres_backend: PostgresBackend, jobs_conninfo: str) -> None:
+    job = postgres_backend.enqueue(Job(task="t", status=JobStatus.DEAD))
+    long_ago = datetime(2000, 1, 1, tzinfo=UTC)
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        conn.execute("UPDATE taskq_jobs SET updated_at = %s WHERE id = %s", (long_ago, job.id))
+        postgres_backend.redrive(job.id)
+        row = conn.execute("SELECT updated_at FROM taskq_jobs WHERE id = %s", (job.id,)).fetchone()
+    assert row is not None and row[0] > long_ago
+
+
+def test_list_dead_orders_by_updated_at_not_by_run_at_or_creation(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    a = postgres_backend.enqueue(Job(task="a", status=JobStatus.DEAD))
+    b = postgres_backend.enqueue(Job(task="b", status=JobStatus.DEAD))
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        for job, updated_at in (
+            (a, datetime(2030, 1, 2, tzinfo=UTC)),
+            (b, datetime(2030, 1, 1, tzinfo=UTC)),
+        ):
+            conn.execute(
+                "UPDATE taskq_jobs SET updated_at = %s WHERE id = %s", (updated_at, job.id)
+            )
+    assert [j.id for j in postgres_backend.list_dead()] == [a.id, b.id]
+
+
+def test_redrive_is_logged_with_the_job_fields(
+    postgres_backend: PostgresBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    job = postgres_backend.enqueue(Job(task="t", queue="q", status=JobStatus.DEAD, attempts=3))
+    with caplog.at_level(logging.INFO, logger="taskq.postgres"):
+        postgres_backend.redrive(job.id)
+    [record] = [r for r in caplog.records if r.message.startswith("re-drove")]
+    assert (record.job_id, record.queue, record.task) == (str(job.id), "q", "t")  # type: ignore[attr-defined]
+    assert record.attempt == 0  # type: ignore[attr-defined]
