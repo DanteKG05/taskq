@@ -341,11 +341,19 @@ def _plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
 
 def _explain(conninfo: str, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-    """The nodes of `query`'s plan. enable_seqscan=off stops the planner from
-    preferring a seq scan just because the test table is tiny; it still
-    chooses among the indexes."""
+    """The nodes of `query`'s plan, with the planner steered towards indexes.
+
+    The test table is tiny and its statistics depend on what earlier tests
+    left behind, so on cost alone the planner may prefer a seq scan, or a
+    bitmap scan plus a Sort. Turning those off, and sorting too (it stays
+    possible, but only when no plan avoids it), makes the plan the question
+    "can an index serve this WHERE and ORDER BY?", which is what the tests
+    ask, not "which plan does the planner like today?".
+    """
     with psycopg.connect(conninfo) as conn:
         conn.execute("SET LOCAL enable_seqscan = off")
+        conn.execute("SET LOCAL enable_bitmapscan = off")
+        conn.execute("SET LOCAL enable_sort = off")
         row = conn.execute("EXPLAIN (FORMAT JSON) " + query, params).fetchone()
         conn.rollback()
     assert row is not None

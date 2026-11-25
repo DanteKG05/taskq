@@ -198,7 +198,8 @@ class InMemoryBackend:
         self._lock = threading.Lock()
         # When each job last changed, as a counter (the in-memory `updated_at`
         # of PostgresBackend): list_dead orders by it. Jobs changed by one call
-        # share a value, as they share `now()` in one UPDATE statement.
+        # share a value, as they share `now()` in one UPDATE statement. Every
+        # method that stores or changes a job must call `_touch`.
         self._changed: dict[uuid.UUID, int] = {}
         self._changes = 0
 

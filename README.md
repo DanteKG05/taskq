@@ -114,11 +114,11 @@ reaped = backend.reap()
 dead_jobs = backend.list_dead("default", limit=20)
 for dead in dead_jobs:
     print(dead.id, dead.task, dead.last_error)
-if dead_jobs:
+for dead in dead_jobs:  # after fixing the cause; the list is a snapshot
     try:
-        backend.redrive(dead_jobs[0].id)
+        backend.redrive(dead.id)
     except NotDeadError:
-        pass  # someone else re-drove it first
+        pass  # someone else re-drove it since the list was read
 ```
 
 ## Development
