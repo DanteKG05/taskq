@@ -115,3 +115,28 @@ def _require_storable_key(key: str) -> None:
         key.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError("idempotency_key must be valid Unicode text") from None
+
+
+def job_to_dict(job: Job) -> dict[str, Any]:
+    """Return `job` as a dict that `json.dumps` accepts.
+
+    UUIDs and timestamps become strings (the UUID's canonical form, and ISO 8601
+    with the UTC offset); the status becomes its value. Every field is always
+    present, `None` where a job has no value (DECISIONS.md D016). The command
+    line prints this; the admin HTTP API can return the same shape.
+    """
+    return {
+        "id": str(job.id),
+        "task": job.task,
+        "queue": job.queue,
+        "status": job.status.value,
+        "payload": job.payload,
+        "max_attempts": job.max_attempts,
+        "attempts": job.attempts,
+        "last_error": job.last_error,
+        "run_at": job.run_at.isoformat(),
+        "created_at": job.created_at.isoformat(),
+        "claim_id": None if job.claim_id is None else str(job.claim_id),
+        "locked_until": None if job.locked_until is None else job.locked_until.isoformat(),
+        "idempotency_key": job.idempotency_key,
+    }

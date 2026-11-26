@@ -11,6 +11,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M3, backend side:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Using these from the worker waits on M2.
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
+- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON.
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -37,6 +38,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes) |
+| `taskq.cli` | `python -m taskq`: `enqueue` and `get` commands, printing jobs as JSON (`taskq.job.job_to_dict`) |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.worker` | Worker pool (calls `reap()` periodically), task registry, graceful shutdown *(planned)* |
@@ -51,7 +53,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [ ] M2: Worker pool + task registry + graceful shutdown
 - [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; dead-letter commands in #42)
 - [ ] M6: Per-queue rate limiting and priorities
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
@@ -120,6 +122,20 @@ for dead in dead_jobs:  # after fixing the cause; the list is a snapshot
     except NotDeadError:
         pass  # someone else re-drove it since the list was read
 ```
+
+## Command line
+
+With `DATABASE_URL` set and the tables migrated (`python -m taskq.migrate`), enqueue a job and look it up without writing Python. Both commands print the job as JSON (every field, UUIDs and timestamps as strings) on stdout:
+
+```bash
+export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+
+python -m taskq enqueue send_email --payload '{"to": "a@example.com"}' \
+    --queue mail --max-attempts 5 --idempotency-key welcome:42
+python -m taskq get 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 | jq .status
+```
+
+`--payload` must be a JSON object (default `{}`). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error or a missing `DATABASE_URL` exits 2.
 
 ## Development
 
