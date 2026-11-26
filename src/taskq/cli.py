@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import uuid
@@ -30,9 +31,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line with `argv` (default `sys.argv[1:]`); return the exit code."""
     args = _parser().parse_args(argv)
     try:
-        if args.command == "enqueue":
-            return _enqueue(args)
-        return _get(args)
+        return int(args.func(args))
     except _UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -48,6 +47,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: database error: {_first_line(str(exc))}", file=sys.stderr)
         return 1
     except UnicodeEncodeError:
+        # TODO(#38): remove once Job rejects these up front.
         # A lone surrogate in an argument: Python decodes undecodable command-line
         # bytes that way, and psycopg cannot send it.
         print("error: arguments must be valid Unicode text", file=sys.stderr)
@@ -76,8 +76,11 @@ def _parser() -> argparse.ArgumentParser:
         help="if this queue already has a job with this key, print that job instead of adding one",
     )
 
+    enqueue.set_defaults(func=_enqueue)
+
     get = commands.add_parser("get", help="print a job as JSON")
     get.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
+    get.set_defaults(func=_get)
     return parser
 
 
@@ -116,7 +119,7 @@ def _get(args: argparse.Namespace) -> int:
 def _parse_payload(text: str) -> dict[str, Any]:
     try:
         # Postgres jsonb has no NaN or Infinity, which json.loads accepts by default.
-        payload = json.loads(text, parse_constant=_reject_constant)
+        payload = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_finite_float)
     except (ValueError, RecursionError) as exc:
         raise _UsageError(f"--payload is not valid JSON: {exc}") from None
     if not isinstance(payload, dict):
@@ -126,6 +129,15 @@ def _parse_payload(text: str) -> dict[str, Any]:
 
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not allowed in JSON")
+
+
+def _parse_finite_float(text: str) -> float:
+    # A literal like 1e999 overflows to infinity without going through
+    # parse_constant, and Postgres jsonb cannot store it either.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is out of range for a JSON number")
+    return value
 
 
 def _backend() -> PostgresBackend:

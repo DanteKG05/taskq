@@ -53,7 +53,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [ ] M2: Worker pool + task registry + graceful shutdown
 - [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; dead-letter commands in #42)
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; dead-letter commands planned in #42)
 - [ ] M6: Per-queue rate limiting and priorities
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 

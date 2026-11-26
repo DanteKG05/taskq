@@ -82,6 +82,8 @@ def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str
         ("null", "must be a JSON object, not NoneType"),
         ('{"x": NaN}', "NaN is not allowed"),
         ('{"x": Infinity}', "Infinity is not allowed"),
+        ('{"x": 1e999}', "out of range"),
+        ('{"x": -1e999}', "out of range"),
         ("[" * 100_000, "not valid JSON"),
     ],
 )
@@ -135,8 +137,9 @@ def test_a_missing_database_url_exits_2(
 def test_a_lone_surrogate_argument_exits_2(
     argv: list[str], cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # TODO(#38): remove with the CLI's handler once Job rejects these up front.
     # Python decodes undecodable command-line bytes this way, and psycopg cannot
-    # send the result (#38 will make Job reject it up front).
+    # send the result.
     code, out, err = run(capsys, *argv)
     assert (code, out) == (2, "")
     assert err == "error: arguments must be valid Unicode text\n"
@@ -208,7 +211,7 @@ def test_enqueue_then_get_round_trips(
 
 
 def test_a_reused_key_prints_the_existing_job_and_says_so_on_stderr(
-    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+    cli_db: PostgresBackend, jobs_conninfo: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code, out, err = run(capsys, "enqueue", "first", "--idempotency-key", "k")
     assert (code, err) == (0, "")
@@ -223,8 +226,7 @@ def test_a_reused_key_prints_the_existing_job_and_says_so_on_stderr(
         f"idempotency key 'k' is already used in queue 'default'; "
         f"returning the existing job {first['id']}\n"
     )
-    assert len(cli_db.list_dead()) == 0
-    with psycopg.connect(cli_db._conninfo) as conn:
+    with psycopg.connect(jobs_conninfo) as conn:
         assert conn.execute("SELECT count(*) FROM taskq_jobs").fetchone() == (1,)
 
 
@@ -250,13 +252,14 @@ def test_get_reports_a_missing_job_with_exit_1(
     "payload", ['{"a": "\\u0000"}', '{"a": "\\ud800"}'], ids=["NUL", "lone-surrogate"]
 )
 def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
-    payload: str, cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+    payload: str, cli_db: PostgresBackend, jobs_conninfo: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # TODO(#20): remove with the CLI's handler once Job validates payloads up front.
     code, out, err = run(capsys, "enqueue", "t", "--payload", payload)
     assert (code, out) == (1, "")
     assert err.startswith("error: database error: ")
     assert err.count("\n") == 1
-    with psycopg.connect(cli_db._conninfo) as conn:
+    with psycopg.connect(jobs_conninfo) as conn:
         assert conn.execute("SELECT count(*) FROM taskq_jobs").fetchone() == (0,)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
@@ -13,21 +14,8 @@ from taskq.job import job_to_dict
 def test_every_field_is_present_and_the_dict_is_json_serializable() -> None:
     job = Job(task="t", payload={"n": [1, {"deep": None}], "s": "é"}, idempotency_key="k")
     data = job_to_dict(job)
-    assert set(data) == {
-        "id",
-        "task",
-        "queue",
-        "status",
-        "payload",
-        "max_attempts",
-        "attempts",
-        "last_error",
-        "run_at",
-        "created_at",
-        "claim_id",
-        "locked_until",
-        "idempotency_key",
-    }
+    # Every Job field, so a field added to Job but not to job_to_dict fails here.
+    assert set(data) == {f.name for f in dataclasses.fields(Job)}
     assert json.loads(json.dumps(data)) == data
 
 
