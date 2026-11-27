@@ -210,14 +210,14 @@ def test_worker_only_claims_from_its_queue(backend: Backend) -> None:
 def test_a_lost_claim_is_logged_not_raised(
     backend: Backend, handler_raises: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Stand-in for a job finished by someone else while its handler ran (from
-    # M3, the reaper requeuing a slow job): the worker's own ack/fail then
-    # finds the job no longer RUNNING.
+    # Stand-in for a job finished by someone else while its handler ran (the
+    # reaper requeuing a slow job, D013): the worker's own ack/fail then raises
+    # ClaimLostError.
     registry = TaskRegistry()
 
     @registry.task("t")
     def finished_elsewhere(job: Job) -> None:
-        backend.ack(job.id)
+        backend.ack(job)
         if handler_raises:
             raise RuntimeError("too late")
 
@@ -233,24 +233,22 @@ def test_a_lost_claim_is_logged_not_raised(
     assert "not running" in record.__dict__["claim_lost_reason"]
 
 
-def test_a_job_that_vanished_while_its_handler_ran_is_a_lost_claim(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class ForgetfulBackend(InMemoryBackend):
-        def ack(self, job_id: uuid.UUID) -> None:
-            raise KeyError(f"unknown job {job_id}")
+@pytest.mark.parametrize("error", [KeyError("no such job"), ValueError("not a lost claim")])
+def test_only_claim_lost_error_counts_as_a_lost_claim(error: Exception) -> None:
+    # A KeyError (no such job) or a bare ValueError (say, a UnicodeEncodeError
+    # from the database driver) is a real backend error, not a lost claim: it
+    # must not be logged as claim_lost and dropped.
+    class BrokenBackend(InMemoryBackend):
+        def ack(self, job: Job) -> None:
+            raise error
 
-    backend = ForgetfulBackend()
+    backend = BrokenBackend()
     registry = TaskRegistry()
     registry.register("t", lambda job: None)
     backend.enqueue(Job(task="t"))
-    caplog.set_level(logging.INFO, logger="taskq.worker")
 
-    assert Worker(backend, registry).run_once() is True
-
-    [record] = _attempt_records(caplog)
-    assert record.__dict__["outcome"] == "claim_lost"
-    assert "unknown job" in record.__dict__["claim_lost_reason"]
+    with pytest.raises(type(error)):
+        Worker(backend, registry).run_once()
 
 
 @pytest.mark.parametrize("op", ["claim", "ack", "fail"])
@@ -262,10 +260,10 @@ def test_other_backend_errors_escape_the_loop(op: str) -> None:
                 raise ConnectionError("database unreachable")
             return super().claim(queue, now)
 
-        def ack(self, job_id: uuid.UUID) -> None:
+        def ack(self, job: Job) -> None:
             raise ConnectionError("database unreachable")
 
-        def fail(self, job_id: uuid.UUID, error: str) -> Job:
+        def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
             raise ConnectionError("database unreachable")
 
     backend = UnreachableBackend()
@@ -285,10 +283,17 @@ def test_other_backend_errors_escape_the_loop(op: str) -> None:
         # Postgres text cannot hold NUL: storing it raw would make fail() raise.
         ("bad byte \x00 here", "ValueError: bad byte  here"),
         ("first line\nsecond line\n  third", "ValueError: first line"),
+        (
+            "\n\n  second line is the first non-empty one\nthird",
+            "ValueError: second line is the first non-empty one",
+        ),
         ("", "ValueError"),
+        # A lone surrogate (e.g. an undecodable filename) cannot be encoded as
+        # UTF-8; psycopg would raise UnicodeEncodeError, a ValueError.
+        ("cannot parse /tmp/bad\udcff.txt", "ValueError: cannot parse /tmp/bad\\udcff.txt"),
         ("x" * 2000, ("ValueError: " + "x" * 2000)[: MAX_ERROR_LENGTH - 1] + "…"),
     ],
-    ids=["nul", "multi-line", "empty", "long"],
+    ids=["nul", "multi-line", "leading-newline", "empty", "surrogate", "long"],
 )
 def test_the_stored_error_is_one_safe_capped_line(
     backend: Backend, message: str, stored: str

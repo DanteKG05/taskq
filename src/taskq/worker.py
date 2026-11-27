@@ -25,7 +25,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
 
-from taskq.backend import Backend
+from taskq.backend import Backend, ClaimLostError
 from taskq.job import JobStatus
 from taskq.registry import TaskRegistry
 
@@ -53,11 +53,14 @@ def _utc_now() -> datetime:
 def _one_line(text: str) -> str:
     """Make `text` safe and small to store: no NUL, first line only, capped length.
 
-    Postgres `text` cannot hold NUL, so an unsanitized message would make
-    `fail` itself raise and take the worker down with the job still RUNNING.
+    Postgres `text` cannot hold NUL or a lone surrogate (a `str` that cannot be
+    encoded as UTF-8, e.g. from an undecodable filename), so an unsanitized
+    message would make `fail` itself raise and take the worker down with the
+    job still RUNNING. Lone surrogates are replaced by `\\udcXX`-style escapes.
     """
-    lines = text.replace("\x00", "").strip().splitlines()
-    line = lines[0] if lines else ""
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    lines = [line.strip() for line in text.replace("\x00", "").splitlines()]
+    line = next((line for line in lines if line), "")
     if len(line) > MAX_ERROR_LENGTH:
         line = line[: MAX_ERROR_LENGTH - 1] + "…"
     return line
@@ -71,6 +74,9 @@ def _error_summary(exc: Exception) -> str:
         # A broken __str__ must not turn into an error the loop cannot record.
         message = "<str() of the exception failed>"
     name = type(exc).__name__
+    # Take the message's first non-empty line before prefixing the type, so a
+    # message that starts with a newline is not reduced to just "Name:".
+    message = _one_line(message)
     return _one_line(f"{name}: {message}" if message else name)
 
 
@@ -131,10 +137,11 @@ class Worker:
         """Claim one due job and run it to completion. Returns False if none was claimed.
 
         Exceptions from the handler are recorded with `fail`. If `ack` or
-        `fail` reports that the job is no longer RUNNING (KeyError or
-        ValueError, D010), the claim was lost while the handler ran; the
-        result is logged and dropped, since the job's state now belongs to
-        whoever changed it. `BaseException`s that are not `Exception`s
+        `fail` raises `ClaimLostError` (D013), the claim was lost while the
+        handler ran (the job was reaped, or claimed again since); the result
+        is logged and dropped, since the job's state now belongs to whoever
+        changed it. Any other error from `ack`/`fail`, including `KeyError`
+        for a job that no longer exists, propagates. `BaseException`s that are not `Exception`s
         (KeyboardInterrupt, SystemExit) propagate and leave the job RUNNING.
         """
         job = self.backend.claim(self.queue, now=self._clock())
@@ -169,12 +176,12 @@ class Worker:
         lost_reason: str | None = None
         try:
             if error is None:
-                self.backend.ack(job.id)
+                self.backend.ack(job)
                 outcome = "succeeded"
             else:
-                failed = self.backend.fail(job.id, error)
+                failed = self.backend.fail(job, error)
                 outcome = "dead" if failed.status is JobStatus.DEAD else "retrying"
-        except (KeyError, ValueError) as e:
+        except ClaimLostError as e:
             outcome = "claim_lost"
             lost_reason = str(e)
 
