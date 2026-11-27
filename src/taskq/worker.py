@@ -1,0 +1,207 @@
+"""The single-worker run loop: claim a job, run its handler, ack or fail it.
+
+A `Worker` takes jobs from one queue of a `Backend` and runs each with the
+handler its `TaskRegistry` has for the job's task name:
+
+- the handler returns: the job is acked (SUCCEEDED);
+- the handler raises an `Exception`, returns an awaitable (async handlers are
+  not supported), or no handler is registered: the job is failed with a
+  one-line error summary, so the backend requeues it while attempts remain
+  and marks it DEAD after that.
+
+Handler exceptions never escape the loop. Errors from the backend itself
+(e.g. the database is unreachable) do, so a misconfigured worker stops
+instead of spinning; the one exception is a job whose claim was lost while it
+ran (see `Worker.run_once`). Design notes are in DECISIONS.md D011.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import threading
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Literal
+
+from taskq.backend import Backend, ClaimLostError
+from taskq.job import JobStatus
+from taskq.registry import TaskRegistry
+
+logger = logging.getLogger(__name__)
+
+Outcome = Literal["succeeded", "retrying", "dead", "claim_lost"]
+
+# Log level of the one record written per job attempt, by outcome.
+_OUTCOME_LEVELS: dict[Outcome, int] = {
+    "succeeded": logging.INFO,
+    "retrying": logging.WARNING,
+    "dead": logging.ERROR,
+    "claim_lost": logging.WARNING,
+}
+
+
+#: Longest `last_error` the worker writes; longer summaries are truncated.
+MAX_ERROR_LENGTH = 500
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _one_line(text: str) -> str:
+    """Make `text` safe and small to store: no NUL, first line only, capped length.
+
+    Postgres `text` cannot hold NUL or a lone surrogate (a `str` that cannot be
+    encoded as UTF-8, e.g. from an undecodable filename), so an unsanitized
+    message would make `fail` itself raise and take the worker down with the
+    job still RUNNING. Lone surrogates are replaced by `\\udcXX`-style escapes.
+    """
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    lines = [line.strip() for line in text.replace("\x00", "").splitlines()]
+    line = next((line for line in lines if line), "")
+    if len(line) > MAX_ERROR_LENGTH:
+        line = line[: MAX_ERROR_LENGTH - 1] + "…"
+    return line
+
+
+def _error_summary(exc: Exception) -> str:
+    """`"<ExceptionType>: <first line of message>"`, made safe by `_one_line`."""
+    try:
+        message = str(exc)
+    except Exception:
+        # A broken __str__ must not turn into an error the loop cannot record.
+        message = "<str() of the exception failed>"
+    name = type(exc).__name__
+    # Take the message's first non-empty line before prefixing the type, so a
+    # message that starts with a newline is not reduced to just "Name:".
+    message = _one_line(message)
+    return _one_line(f"{name}: {message}" if message else name)
+
+
+class Worker:
+    """Runs jobs from one queue until `stop()` is called.
+
+    `idle_wait` is how long to wait, in seconds, after a claim finds no job
+    before trying again. Keep it short: `claim` returning None means no due job
+    is available *right now*, not that the queue is empty (on Postgres, due
+    jobs row-locked by another session are skipped, D009). After a job is
+    processed the next claim happens at once, so a backlog drains without
+    waiting.
+
+    `clock` supplies the `now` passed to `claim` (which jobs are due), and
+    `wait` performs the idle wait. Both are injectable so tests are
+    deterministic; by default `wait` waits on the worker's stop event, so
+    `stop()` ends an idle wait immediately.
+    """
+
+    def __init__(
+        self,
+        backend: Backend,
+        registry: TaskRegistry,
+        *,
+        queue: str = "default",
+        idle_wait: float = 0.5,
+        clock: Callable[[], datetime] = _utc_now,
+        wait: Callable[[float], object] | None = None,
+    ) -> None:
+        if idle_wait <= 0:
+            # Zero would turn an empty queue into a busy loop of claims.
+            raise ValueError("idle_wait must be > 0")
+        self.backend = backend
+        self.registry = registry
+        self.queue = queue
+        self.idle_wait = idle_wait
+        self._clock = clock
+        self._stopping = threading.Event()
+        self._wait = wait if wait is not None else self._stopping.wait
+
+    def stop(self) -> None:
+        """Ask `run()` to return after the job in progress, if any, is finished.
+
+        Safe to call from another thread, and before `run()` starts (it then
+        returns without claiming anything). A stopped worker stays stopped.
+        """
+        self._stopping.set()
+
+    def run(self) -> None:
+        """Claim and run jobs until `stop()` is called."""
+        logger.info("worker started", extra={"queue": self.queue})
+        while not self._stopping.is_set():
+            if not self.run_once():
+                self._wait(self.idle_wait)
+        logger.info("worker stopped", extra={"queue": self.queue})
+
+    def run_once(self) -> bool:
+        """Claim one due job and run it to completion. Returns False if none was claimed.
+
+        Exceptions from the handler are recorded with `fail`. If `ack` or
+        `fail` raises `ClaimLostError` (D013), the claim was lost while the
+        handler ran (the job was reaped, or claimed again since); the result
+        is logged and dropped, since the job's state now belongs to whoever
+        changed it. Any other error from `ack`/`fail`, including `KeyError`
+        for a job that no longer exists, propagates. `BaseException`s that are not `Exception`s
+        (KeyboardInterrupt, SystemExit) propagate and leave the job RUNNING.
+        """
+        job = self.backend.claim(self.queue, now=self._clock())
+        if job is None:
+            return False
+
+        handler = self.registry.get(job.task)
+        exc: Exception | None = None
+        error: str | None = None
+        started = time.monotonic()
+        if handler is None:
+            error = _one_line(f"no handler registered for task {job.task!r}")
+        else:
+            try:
+                result = handler(job)
+            except Exception as e:
+                exc = e
+                # The job keeps a one-line summary; the traceback goes to the log.
+                error = _error_summary(e)
+            else:
+                if inspect.isawaitable(result):
+                    # An async handler that slipped past register()'s check
+                    # (e.g. a callable object): its body has not run, so
+                    # acking would record work that never happened.
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    error = "handler returned an awaitable; async handlers are not supported"
+        # Handler time only; the ack/fail round trip below is not included.
+        duration_ms = round((time.monotonic() - started) * 1000, 3)
+
+        outcome: Outcome
+        lost_reason: str | None = None
+        try:
+            if error is None:
+                self.backend.ack(job)
+                outcome = "succeeded"
+            else:
+                failed = self.backend.fail(job, error)
+                outcome = "dead" if failed.status is JobStatus.DEAD else "retrying"
+        except ClaimLostError as e:
+            outcome = "claim_lost"
+            lost_reason = str(e)
+
+        extra: dict[str, object] = {
+            "job_id": str(job.id),
+            "queue": job.queue,
+            "task": job.task,
+            "attempt": job.attempts,
+            "outcome": outcome,
+            "duration_ms": duration_ms,
+        }
+        if error is not None:
+            extra["error"] = error
+        if lost_reason is not None:
+            extra["claim_lost_reason"] = lost_reason
+        logger.log(
+            _OUTCOME_LEVELS[outcome],
+            "job attempt finished: %s",
+            outcome,
+            exc_info=exc,
+            extra=extra,
+        )
+        return True

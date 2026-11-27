@@ -1,0 +1,423 @@
+"""Worker loop tests.
+
+Most tests take the parametrized `backend` fixture, so the loop runs against
+every backend. Idle waits are injected (`wait=`), so nothing here sleeps.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from taskq import Backend, InMemoryBackend, Job, JobStatus, TaskRegistry, Worker
+from taskq.worker import MAX_ERROR_LENGTH
+
+
+def _stored(backend: Backend, job_id: uuid.UUID) -> Job:
+    job = backend.get(job_id)
+    assert job is not None
+    return job
+
+
+def _worker_that_stops_when_idle(
+    backend: Backend, registry: TaskRegistry, idle_wait: float = 0.5
+) -> tuple[Worker, list[float]]:
+    """A worker whose idle wait records its duration and stops the worker instead of waiting."""
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        worker.stop()
+
+    worker = Worker(backend, registry, idle_wait=idle_wait, wait=wait)
+    return worker, waits
+
+
+def _attempt_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("job attempt finished")]
+
+
+def test_run_once_acks_a_job_whose_handler_returns(backend: Backend) -> None:
+    registry = TaskRegistry()
+    seen: list[Job] = []
+    registry.register("send_email", seen.append)
+    job = backend.enqueue(Job(task="send_email", payload={"to": "a@example.com"}))
+
+    assert Worker(backend, registry).run_once() is True
+
+    [handled] = seen
+    assert handled.id == job.id
+    assert handled.payload == {"to": "a@example.com"}
+    assert handled.attempts == 1
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+
+
+def test_run_once_returns_false_when_no_job_is_due(backend: Backend) -> None:
+    assert Worker(backend, TaskRegistry()).run_once() is False
+
+
+def test_handler_exception_fails_the_job_with_the_exception_text(backend: Backend) -> None:
+    registry = TaskRegistry()
+
+    @registry.task("flaky")
+    def flaky(job: Job) -> None:
+        raise RuntimeError("image service timed out")
+
+    job = backend.enqueue(Job(task="flaky", max_attempts=3))
+    assert Worker(backend, registry).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.QUEUED
+    assert stored.attempts == 1
+    assert stored.last_error == "RuntimeError: image service timed out"
+
+
+def test_job_that_keeps_failing_goes_dead_after_its_last_attempt(backend: Backend) -> None:
+    registry = TaskRegistry()
+    registry.register("broken", lambda job: 1 / 0)
+    job = backend.enqueue(Job(task="broken", max_attempts=2))
+    worker = Worker(backend, registry)
+
+    assert worker.run_once() is True
+    assert worker.run_once() is True
+    assert worker.run_once() is False
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.DEAD
+    assert stored.attempts == 2
+    assert stored.last_error == "ZeroDivisionError: division by zero"
+
+
+def test_unknown_task_fails_the_job(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="not_registered", max_attempts=1))
+    assert Worker(backend, TaskRegistry()).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.DEAD
+    assert stored.last_error == "no handler registered for task 'not_registered'"
+
+
+def test_run_drains_due_jobs_without_waiting_then_waits_when_idle(backend: Backend) -> None:
+    registry = TaskRegistry()
+    ran: list[str] = []
+
+    @registry.task("ok")
+    def ok(job: Job) -> None:
+        ran.append(job.payload["n"])
+
+    @registry.task("boom")
+    def boom(job: Job) -> None:
+        ran.append(job.payload["n"])
+        raise ValueError("bad input")
+
+    t0 = datetime.now(UTC) - timedelta(minutes=1)
+    jobs = [
+        backend.enqueue(Job(task="ok", payload={"n": "1"}, run_at=t0)),
+        backend.enqueue(Job(task="boom", payload={"n": "2"}, run_at=t0, max_attempts=1)),
+        backend.enqueue(Job(task="ok", payload={"n": "3"}, run_at=t0 + timedelta(seconds=1))),
+    ]
+    worker, waits = _worker_that_stops_when_idle(backend, registry, idle_wait=0.25)
+
+    worker.run()
+
+    # The failing handler did not stop the loop, and the only idle wait came
+    # after the queue ran dry.
+    assert ran == ["1", "2", "3"]
+    assert waits == [0.25]
+    assert [_stored(backend, j.id).status for j in jobs] == [
+        JobStatus.SUCCEEDED,
+        JobStatus.DEAD,
+        JobStatus.SUCCEEDED,
+    ]
+
+
+def test_stop_during_a_job_lets_it_finish_and_claims_nothing_new(backend: Backend) -> None:
+    registry = TaskRegistry()
+    t0 = datetime.now(UTC) - timedelta(minutes=1)
+    first = backend.enqueue(Job(task="t", run_at=t0))
+    second = backend.enqueue(Job(task="t", run_at=t0 + timedelta(seconds=1)))
+    worker, waits = _worker_that_stops_when_idle(backend, registry)
+    registry.register("t", lambda job: worker.stop())
+
+    worker.run()
+
+    assert _stored(backend, first.id).status is JobStatus.SUCCEEDED
+    assert _stored(backend, second.id).status is JobStatus.QUEUED
+    assert waits == []
+
+
+def test_stop_before_run_claims_nothing(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t"))
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    worker = Worker(backend, registry)
+
+    worker.stop()
+    worker.run()
+
+    assert _stored(backend, job.id).status is JobStatus.QUEUED
+
+
+def test_stop_ends_the_default_idle_wait() -> None:
+    claimed_once = threading.Event()
+
+    class SignallingBackend(InMemoryBackend):
+        def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+            claimed_once.set()
+            return super().claim(queue, now)
+
+    # An hour-long idle wait: if stop() did not interrupt it, join() would time out.
+    worker = Worker(SignallingBackend(), TaskRegistry(), idle_wait=3600)
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert claimed_once.wait(timeout=10)
+
+    worker.stop()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+
+
+def test_the_clock_decides_which_jobs_are_due(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = backend.enqueue(Job(task="t", run_at=t0 + timedelta(seconds=10)))
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    now = t0
+
+    worker = Worker(backend, registry, clock=lambda: now)
+    assert worker.run_once() is False
+
+    now = t0 + timedelta(seconds=10)
+    assert worker.run_once() is True
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+
+
+def test_worker_only_claims_from_its_queue(backend: Backend) -> None:
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    other = backend.enqueue(Job(task="t", queue="emails"))
+
+    assert Worker(backend, registry, queue="images").run_once() is False
+    assert Worker(backend, registry, queue="emails").run_once() is True
+    assert _stored(backend, other.id).status is JobStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize("handler_raises", [False, True])
+def test_a_lost_claim_is_logged_not_raised(
+    backend: Backend, handler_raises: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Stand-in for a job finished by someone else while its handler ran (the
+    # reaper requeuing a slow job, D013): the worker's own ack/fail then raises
+    # ClaimLostError.
+    registry = TaskRegistry()
+
+    @registry.task("t")
+    def finished_elsewhere(job: Job) -> None:
+        backend.ack(job)
+        if handler_raises:
+            raise RuntimeError("too late")
+
+    job = backend.enqueue(Job(task="t"))
+    caplog.set_level(logging.INFO, logger="taskq.worker")
+
+    assert Worker(backend, registry).run_once() is True
+
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+    [record] = _attempt_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.__dict__["outcome"] == "claim_lost"
+    assert "not running" in record.__dict__["claim_lost_reason"]
+
+
+@pytest.mark.parametrize("error", [KeyError("no such job"), ValueError("not a lost claim")])
+def test_only_claim_lost_error_counts_as_a_lost_claim(error: Exception) -> None:
+    # A KeyError (no such job) or a bare ValueError (say, a UnicodeEncodeError
+    # from the database driver) is a real backend error, not a lost claim: it
+    # must not be logged as claim_lost and dropped.
+    class BrokenBackend(InMemoryBackend):
+        def ack(self, job: Job) -> None:
+            raise error
+
+    backend = BrokenBackend()
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    backend.enqueue(Job(task="t"))
+
+    with pytest.raises(type(error)):
+        Worker(backend, registry).run_once()
+
+
+@pytest.mark.parametrize("op", ["claim", "ack", "fail"])
+def test_other_backend_errors_escape_the_loop(op: str) -> None:
+    # A worker that cannot reach its database should stop, not log forever (D011).
+    class UnreachableBackend(InMemoryBackend):
+        def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+            if op == "claim":
+                raise ConnectionError("database unreachable")
+            return super().claim(queue, now)
+
+        def ack(self, job: Job) -> None:
+            raise ConnectionError("database unreachable")
+
+        def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
+            raise ConnectionError("database unreachable")
+
+    backend = UnreachableBackend()
+    registry = TaskRegistry()
+    registry.register("ack", lambda job: None)
+    registry.register("fail", lambda job: 1 / 0)
+    backend.enqueue(Job(task="fail" if op == "fail" else "ack"))
+    worker, _ = _worker_that_stops_when_idle(backend, registry)
+
+    with pytest.raises(ConnectionError):
+        worker.run()
+
+
+@pytest.mark.parametrize(
+    ("message", "stored"),
+    [
+        # Postgres text cannot hold NUL: storing it raw would make fail() raise.
+        ("bad byte \x00 here", "ValueError: bad byte  here"),
+        ("first line\nsecond line\n  third", "ValueError: first line"),
+        (
+            "\n\n  second line is the first non-empty one\nthird",
+            "ValueError: second line is the first non-empty one",
+        ),
+        ("", "ValueError"),
+        # A lone surrogate (e.g. an undecodable filename) cannot be encoded as
+        # UTF-8; psycopg would raise UnicodeEncodeError, a ValueError.
+        ("cannot parse /tmp/bad\udcff.txt", "ValueError: cannot parse /tmp/bad\\udcff.txt"),
+        ("x" * 2000, ("ValueError: " + "x" * 2000)[: MAX_ERROR_LENGTH - 1] + "…"),
+    ],
+    ids=["nul", "multi-line", "leading-newline", "empty", "surrogate", "long"],
+)
+def test_the_stored_error_is_one_safe_capped_line(
+    backend: Backend, message: str, stored: str
+) -> None:
+    registry = TaskRegistry()
+
+    @registry.task("t")
+    def raises(job: Job) -> None:
+        raise ValueError(message)
+
+    job = backend.enqueue(Job(task="t"))
+    assert Worker(backend, registry).run_once() is True
+
+    stored_job = _stored(backend, job.id)
+    assert stored_job.status is JobStatus.QUEUED
+    assert stored_job.last_error == stored
+    assert len(stored) <= MAX_ERROR_LENGTH
+
+
+def test_an_exception_whose_str_raises_is_still_recorded(backend: Backend) -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no str for you")
+
+    registry = TaskRegistry()
+
+    @registry.task("t")
+    def raises(job: Job) -> None:
+        raise Unprintable
+
+    job = backend.enqueue(Job(task="t"))
+    assert Worker(backend, registry).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.QUEUED
+    assert stored.last_error == "Unprintable: <str() of the exception failed>"
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_a_handler_that_returns_an_awaitable_fails_the_job(backend: Backend) -> None:
+    # register() rejects `async def` functions, but a callable object can still
+    # hand back a coroutine. Its body never ran, so the job must not be acked.
+    ran: list[str] = []
+
+    class AsyncCallable:
+        async def __call__(self, job: Job) -> None:
+            ran.append("body")
+
+    registry = TaskRegistry()
+    registry.register("t", AsyncCallable())
+    job = backend.enqueue(Job(task="t"))
+
+    assert Worker(backend, registry).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert ran == []
+    assert stored.status is JobStatus.QUEUED
+    assert stored.last_error == "handler returned an awaitable; async handlers are not supported"
+
+
+def test_keyboard_interrupt_in_a_handler_propagates(backend: Backend) -> None:
+    registry = TaskRegistry()
+
+    @registry.task("t")
+    def interrupted(job: Job) -> None:
+        raise KeyboardInterrupt
+
+    job = backend.enqueue(Job(task="t"))
+    with pytest.raises(KeyboardInterrupt):
+        Worker(backend, registry).run_once()
+    # Left for the visibility timeout (M3) to recover, not recorded as a failure.
+    assert _stored(backend, job.id).status is JobStatus.RUNNING
+
+
+@pytest.mark.parametrize(
+    ("task", "max_attempts", "outcome", "level"),
+    [
+        ("ok", 3, "succeeded", logging.INFO),
+        ("boom", 3, "retrying", logging.WARNING),
+        ("boom", 1, "dead", logging.ERROR),
+        ("missing", 3, "retrying", logging.WARNING),
+    ],
+)
+def test_each_attempt_logs_one_structured_record(
+    backend: Backend,
+    caplog: pytest.LogCaptureFixture,
+    task: str,
+    max_attempts: int,
+    outcome: str,
+    level: int,
+) -> None:
+    registry = TaskRegistry()
+    registry.register("ok", lambda job: None)
+
+    @registry.task("boom")
+    def boom(job: Job) -> None:
+        raise ValueError("bad input")
+
+    job = backend.enqueue(Job(task=task, queue="q1", max_attempts=max_attempts))
+    caplog.set_level(logging.DEBUG, logger="taskq.worker")
+
+    Worker(backend, registry, queue="q1").run_once()
+
+    [record] = _attempt_records(caplog)
+    fields = record.__dict__
+    assert record.levelno == level
+    assert fields["job_id"] == str(job.id)
+    assert fields["queue"] == "q1"
+    assert fields["task"] == task
+    assert fields["attempt"] == 1
+    assert fields["outcome"] == outcome
+    assert isinstance(fields["duration_ms"], float)
+    if task == "ok":
+        assert "error" not in fields
+        assert record.exc_info is None
+    elif task == "boom":
+        assert fields["error"] == "ValueError: bad input"
+        assert record.exc_info is not None and isinstance(record.exc_info[1], ValueError)
+    else:
+        assert fields["error"] == "no handler registered for task 'missing'"
+        assert record.exc_info is None
+
+
+@pytest.mark.parametrize("idle_wait", [0, -1])
+def test_idle_wait_must_be_positive(idle_wait: float) -> None:
+    with pytest.raises(ValueError, match="idle_wait"):
+        Worker(InMemoryBackend(), TaskRegistry(), idle_wait=idle_wait)
