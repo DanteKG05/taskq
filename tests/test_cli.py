@@ -7,16 +7,20 @@ Postgres test schema, which `DATABASE_URL` points at for the duration of a test.
 from __future__ import annotations
 
 import json
+import os
 import runpy
+import signal
 import sys
+import threading
 import uuid
 from typing import Any
 
 import psycopg
 import pytest
+import worker_app
 from pg_env import fresh_schema
 
-from taskq import Job, PostgresBackend
+from taskq import InMemoryBackend, Job, JobStatus, PostgresBackend, WorkerPool, cli
 from taskq.cli import main
 from taskq.job import job_to_dict
 
@@ -283,3 +287,174 @@ def test_python_dash_m_taskq_runs_main(
         runpy.run_module("taskq", run_name="__main__")
     assert excinfo.value.code == 0
     assert json.loads(capsys.readouterr().out)["id"] == str(job.id)
+
+
+# --- worker ---
+
+TIMEOUT = 10.0
+
+
+@pytest.fixture
+def memory_backend(monkeypatch: pytest.MonkeyPatch) -> InMemoryBackend:
+    """An in-memory backend standing in for the CLI's Postgres one."""
+    backend = InMemoryBackend()
+    monkeypatch.setattr(cli, "_backend", lambda: backend)
+    return backend
+
+
+@pytest.fixture
+def stop_called(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Set once a signal has reached `WorkerPool.stop`, so a handler can wait for it."""
+    called = threading.Event()
+    original = WorkerPool.stop
+
+    def stop(self: WorkerPool) -> None:
+        original(self)
+        called.set()
+
+    monkeypatch.setattr(WorkerPool, "stop", stop)
+    return called
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--registry", "worker_app"], "MODULE:ATTR"),
+        (["--registry", ":registry"], "MODULE:ATTR"),
+        (["--registry", "no_such_module_xyz:registry"], "cannot import 'no_such_module_xyz'"),
+        (["--registry", "worker_app:missing"], "no attribute 'missing'"),
+        (["--registry", "worker_app:not_a_registry"], "not a TaskRegistry"),
+        (["--registry", "worker_app:hook"], "not a TaskRegistry"),
+    ],
+)
+def test_worker_rejects_a_registry_it_cannot_load(
+    capsys: pytest.CaptureFixture[str], no_database_url: None, argv: list[str], message: str
+) -> None:
+    code, out, err = run(capsys, "worker", *argv)
+
+    assert code == 2
+    assert out == ""
+    assert message in err
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--workers", "0"],
+        ["--reap-interval", "0"],
+        ["--visibility-timeout", "0"],
+        ["--shutdown-timeout", "-1"],
+    ],
+)
+def test_worker_rejects_invalid_settings(
+    capsys: pytest.CaptureFixture[str], memory_backend: InMemoryBackend, option: list[str]
+) -> None:
+    code, _, err = run(capsys, "worker", "--registry", "worker_app:registry", *option)
+
+    assert code == 2
+    assert err.startswith("error: ")
+
+
+def test_worker_needs_a_registry_and_a_database_url(
+    capsys: pytest.CaptureFixture[str], no_database_url: None
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["worker"])
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+
+    code, _, err = run(capsys, "worker", "--registry", "worker_app:registry")
+    assert code == 2
+    assert "DATABASE_URL is not set" in err
+
+
+def test_worker_stops_on_sigterm_and_lets_the_running_job_finish(
+    capsys: pytest.CaptureFixture[str],
+    memory_backend: InMemoryBackend,
+    stop_called: threading.Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    finished: list[uuid.UUID] = []
+    handlers_restored: list[bool] = []
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    def hook(job: Job) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert stop_called.wait(TIMEOUT), "SIGTERM did not stop the pool"
+        # The first signal gives the previous handlers back, so a second one aborts.
+        handlers_restored.append(
+            all(signal.getsignal(sig) is handler for sig, handler in before.items())
+        )
+        finished.append(job.id)
+
+    monkeypatch.setattr(worker_app, "hook", hook)
+    jobs = [memory_backend.enqueue(Job(task="work")) for _ in range(3)]
+
+    code, _, err = run(capsys, "worker", "--registry", "worker_app:registry", "--workers", "1")
+
+    assert code == 0, err
+    stored = [memory_backend.get(job.id) for job in jobs]
+    assert [j.status for j in stored if j is not None] == [
+        JobStatus.SUCCEEDED,
+        JobStatus.QUEUED,
+        JobStatus.QUEUED,
+    ]
+    assert finished == [jobs[0].id]
+    assert handlers_restored == [True]
+    assert {sig: signal.getsignal(sig) for sig in before} == before
+
+
+def test_worker_exits_1_when_jobs_outlive_the_shutdown_timeout(
+    capsys: pytest.CaptureFixture[str],
+    memory_backend: InMemoryBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+
+    def hook(job: Job) -> None:
+        os.kill(os.getpid(), signal.SIGINT)
+        release.wait(TIMEOUT)
+
+    monkeypatch.setattr(worker_app, "hook", hook)
+    job = memory_backend.enqueue(Job(task="work"))
+
+    try:
+        code, _, err = run(
+            capsys,
+            "worker",
+            "--registry",
+            "worker_app:registry",
+            "--workers",
+            "1",
+            "--shutdown-timeout",
+            "0.05",
+        )
+        assert code == 1
+        assert "still running" in err
+        stored = memory_backend.get(job.id)
+        assert stored is not None
+        assert stored.status is JobStatus.RUNNING
+    finally:
+        release.set()
+        for thread in threading.enumerate():
+            if thread.name.startswith("taskq-"):
+                thread.join(TIMEOUT)
+
+
+def test_worker_runs_jobs_on_postgres(
+    capsys: pytest.CaptureFixture[str],
+    cli_db: PostgresBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def hook(job: Job) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(worker_app, "hook", hook)
+    job = cli_db.enqueue(Job(task="work", payload={"n": 1}))
+
+    code, _, err = run(capsys, "worker", "--registry", "worker_app:registry", "--workers", "1")
+
+    assert code == 0, err
+    stored = cli_db.get(job.id)
+    assert stored is not None
+    assert stored.status is JobStatus.SUCCEEDED

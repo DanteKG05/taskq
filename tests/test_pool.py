@@ -1,0 +1,350 @@
+"""`WorkerPool`: concurrent workers, graceful shutdown and the reaper.
+
+Handlers synchronize with the test through events and barriers, and the
+reaper's clock and waits are injected, so nothing here relies on sleeping.
+Every wait a test makes has a timeout, so a regression fails instead of hanging.
+"""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from taskq import Backend, InMemoryBackend, Job, JobStatus, TaskRegistry, WorkerPool
+from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
+
+TIMEOUT = 10.0
+
+
+def _stored(backend: Backend, job_id: uuid.UUID) -> Job:
+    job = backend.get(job_id)
+    assert job is not None
+    return job
+
+
+class _Running:
+    """`pool.run()` on a background thread, with its result or error."""
+
+    def __init__(self, pool: WorkerPool) -> None:
+        self.pool = pool
+        self.result: bool | None = None
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.result = self.pool.run()
+        except BaseException as exc:
+            self.error = exc
+
+    def finish(self) -> bool:
+        """Wait for `run()` to return and give its result, or raise its error."""
+        self._thread.join(TIMEOUT)
+        assert not self._thread.is_alive(), "WorkerPool.run() did not return"
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
+
+    def stop(self) -> bool:
+        self.pool.stop()
+        return self.finish()
+
+
+def _join_pool_threads() -> None:
+    """Wait for threads a pool abandoned, so they cannot touch the database later."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("taskq-"):
+            thread.join(TIMEOUT)
+            assert not thread.is_alive()
+
+
+# --- concurrency ---
+
+
+def test_workers_run_jobs_concurrently(backend: Backend) -> None:
+    n = 3
+    # Each handler waits for the other n - 1, so the barrier only opens if all n
+    # workers are inside a handler at the same time.
+    meeting = threading.Barrier(n, timeout=TIMEOUT)
+    met = threading.Semaphore(0)
+    registry = TaskRegistry()
+
+    @registry.task("meet")
+    def meet(job: Job) -> None:
+        meeting.wait()
+        met.release()
+
+    jobs = [backend.enqueue(Job(task="meet")) for _ in range(n)]
+    running = _Running(WorkerPool(backend, registry, workers=n))
+    for _ in range(n):
+        assert met.acquire(timeout=TIMEOUT), "the workers never ran jobs at the same time"
+
+    assert running.stop() is True
+    assert all(_stored(backend, job.id).status is JobStatus.SUCCEEDED for job in jobs)
+
+
+def test_a_backlog_is_shared_between_workers_and_each_job_runs_once(backend: Backend) -> None:
+    registry = TaskRegistry()
+    lock = threading.Lock()
+    seen: list[uuid.UUID] = []
+    all_seen = threading.Event()
+    total = 40
+
+    @registry.task("count")
+    def count(job: Job) -> None:
+        with lock:
+            seen.append(job.id)
+            if len(seen) == total:
+                all_seen.set()
+
+    jobs = [backend.enqueue(Job(task="count")) for _ in range(total)]
+    running = _Running(WorkerPool(backend, registry, workers=4))
+    assert all_seen.wait(TIMEOUT)
+
+    assert running.stop() is True
+    assert sorted(seen) == sorted(job.id for job in jobs)
+    assert all(_stored(backend, job.id).status is JobStatus.SUCCEEDED for job in jobs)
+
+
+# --- graceful shutdown ---
+
+
+def test_stop_lets_jobs_in_flight_finish_and_claims_nothing_new(backend: Backend) -> None:
+    registry = TaskRegistry()
+    started = threading.Semaphore(0)
+    release = threading.Event()
+    finished: list[uuid.UUID] = []
+
+    @registry.task("slow")
+    def slow(job: Job) -> None:
+        started.release()
+        assert release.wait(TIMEOUT)
+        finished.append(job.id)
+
+    jobs = [backend.enqueue(Job(task="slow")) for _ in range(5)]
+    pool = WorkerPool(backend, registry, workers=2)
+    running = _Running(pool)
+    for _ in range(2):
+        assert started.acquire(timeout=TIMEOUT)
+
+    # Both workers are inside a handler: signal shutdown, then let them go.
+    pool.stop()
+    release.set()
+    assert running.finish() is True
+
+    by_status = {job.id: _stored(backend, job.id) for job in jobs}
+    done = [j for j in by_status.values() if j.status is JobStatus.SUCCEEDED]
+    untouched = [j for j in by_status.values() if j.status is JobStatus.QUEUED]
+    assert sorted(j.id for j in done) == sorted(finished)
+    assert len(done) == 2
+    assert len(untouched) == 3
+    assert all(j.attempts == 0 for j in untouched)
+
+
+def test_stop_before_run_claims_nothing(backend: Backend) -> None:
+    registry = TaskRegistry()
+    registry.register("t", lambda job: pytest.fail("a job was claimed after stop()"))
+    job = backend.enqueue(Job(task="t"))
+    pool = WorkerPool(backend, registry, workers=2)
+
+    pool.stop()
+
+    assert pool.run() is True
+    assert _stored(backend, job.id).attempts == 0
+
+
+def test_run_gives_up_on_jobs_still_running_after_the_shutdown_timeout(backend: Backend) -> None:
+    registry = TaskRegistry()
+    started = threading.Event()
+    release = threading.Event()
+
+    @registry.task("stuck")
+    def stuck(job: Job) -> None:
+        started.set()
+        release.wait(TIMEOUT)
+
+    job = backend.enqueue(Job(task="stuck"))
+    running = _Running(WorkerPool(backend, registry, workers=1, shutdown_timeout=0.05))
+    assert started.wait(TIMEOUT)
+
+    try:
+        # The handler cannot return before `release`, so the timeout always expires.
+        assert running.stop() is False
+        assert _stored(backend, job.id).status is JobStatus.RUNNING
+    finally:
+        release.set()
+        _join_pool_threads()
+
+
+def test_a_pool_runs_only_once(backend: Backend) -> None:
+    pool = WorkerPool(backend, TaskRegistry(), workers=1)
+    pool.stop()
+    assert pool.run() is True
+
+    with pytest.raises(RuntimeError, match="only run once"):
+        pool.run()
+
+
+# --- errors from the backend ---
+
+
+class _FailingReap(InMemoryBackend):
+    def reap(self, now: datetime | None = None) -> int:
+        raise RuntimeError("database is down")
+
+
+class _FailingClaim(InMemoryBackend):
+    def claim(self, *args: object, **kwargs: object) -> Job | None:  # type: ignore[override]
+        raise RuntimeError("database is down")
+
+
+@pytest.mark.parametrize("backend_class", [_FailingReap, _FailingClaim])
+def test_a_backend_error_in_a_thread_stops_the_pool_and_is_raised_by_run(
+    backend_class: type[InMemoryBackend],
+) -> None:
+    running = _Running(WorkerPool(backend_class(), TaskRegistry(), workers=2))
+
+    with pytest.raises(RuntimeError, match="database is down"):
+        running.finish()
+    _join_pool_threads()
+
+
+def test_a_backend_error_still_lets_jobs_in_flight_finish() -> None:
+    class ClaimFailsOnSecondCall(InMemoryBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.claims = 0
+            self._claims_lock = threading.Lock()
+
+        def claim(self, *args: object, **kwargs: object) -> Job | None:  # type: ignore[override]
+            with self._claims_lock:
+                self.claims += 1
+                if self.claims == 2:
+                    raise RuntimeError("database is down")
+            return super().claim(*args, **kwargs)  # type: ignore[arg-type]
+
+    backend = ClaimFailsOnSecondCall()
+    registry = TaskRegistry()
+    started = threading.Event()
+    release = threading.Event()
+
+    @registry.task("slow")
+    def slow(job: Job) -> None:
+        started.set()
+        assert release.wait(TIMEOUT)
+
+    job = backend.enqueue(Job(task="slow"))
+    pool = WorkerPool(backend, registry, workers=2)
+    running = _Running(pool)
+    assert started.wait(TIMEOUT)
+
+    # The worker whose claim failed has stopped the pool; the other is still in
+    # its handler, and its job must be finished, not abandoned.
+    release.set()
+    with pytest.raises(RuntimeError, match="database is down"):
+        running.finish()
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+
+
+# --- the reaper ---
+
+
+def test_the_reaper_runs_every_reap_interval_on_the_injected_clock() -> None:
+    reap_times: list[datetime] = []
+
+    class RecordingBackend(InMemoryBackend):
+        def reap(self, now: datetime | None = None) -> int:
+            assert now is not None
+            reap_times.append(now)
+            return super().reap(now)
+
+    backend = RecordingBackend()
+    # A job another pool claimed, which expires 60 s after `start`. The pool
+    # serves a different queue, so only the reaper touches it.
+    backend.enqueue(Job(task="t", queue="elsewhere", max_attempts=3))
+    start = datetime.now(UTC)
+    now = start
+    waits: list[float] = []
+    claimed = backend.claim("elsewhere", now=start, visibility_timeout=timedelta(seconds=60))
+    assert claimed is not None
+
+    def reap_wait(seconds: float) -> None:
+        nonlocal now
+        waits.append(seconds)
+        now += timedelta(seconds=seconds)  # time passes instead of the wait
+        if len(waits) == 3:
+            pool.stop()
+
+    pool = WorkerPool(
+        backend,
+        TaskRegistry(),
+        queue="idle",
+        workers=1,
+        reap_interval=30,
+        clock=lambda: now,
+        reap_wait=reap_wait,
+    )
+
+    assert pool.run() is True
+
+    # A reap at once on start, then one per interval; the claim (locked until
+    # start + 60 s) is only reaped by the third, at the instant it expires.
+    assert waits == [30, 30, 30]
+    assert reap_times == [start, start + timedelta(seconds=30), start + timedelta(seconds=60)]
+    reaped = _stored(backend, claimed.id)
+    assert reaped.status is JobStatus.QUEUED
+    assert reaped.last_error == CLAIM_EXPIRED_ERROR
+
+
+def test_by_default_the_reaper_runs_well_within_the_visibility_timeout() -> None:
+    pool = WorkerPool(InMemoryBackend(), TaskRegistry())
+    assert pool.reap_interval <= DEFAULT_VISIBILITY_TIMEOUT.total_seconds() / 5
+
+    short = WorkerPool(InMemoryBackend(), TaskRegistry(), visibility_timeout=timedelta(seconds=20))
+    assert short.reap_interval <= 20 / 5
+
+
+def test_workers_claim_with_the_pools_visibility_timeout() -> None:
+    backend = InMemoryBackend()
+    registry = TaskRegistry()
+    seen: list[Job] = []
+    registry.register("t", lambda job: seen.append(_stored(backend, job.id)))
+    backend.enqueue(Job(task="t"))
+    claimed_now = datetime.now(UTC)
+    pool = WorkerPool(
+        backend,
+        registry,
+        workers=1,
+        visibility_timeout=timedelta(seconds=42),
+        clock=lambda: claimed_now,
+    )
+
+    # One worker, one job: drive the worker directly instead of running threads.
+    assert pool._workers[0].run_once() is True
+
+    [during_run] = seen
+    assert during_run.locked_until == claimed_now + timedelta(seconds=42)
+
+
+# --- construction ---
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"workers": 0},
+        {"reap_interval": 0},
+        {"reap_interval": -1.0},
+        {"shutdown_timeout": -1.0},
+        {"idle_wait": 0},
+        {"visibility_timeout": timedelta(0)},
+    ],
+)
+def test_invalid_settings_are_rejected(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        WorkerPool(InMemoryBackend(), TaskRegistry(), **kwargs)  # type: ignore[arg-type]

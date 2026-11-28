@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from taskq import Backend, InMemoryBackend, Job, JobStatus, TaskRegistry, Worker
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT
 from taskq.worker import MAX_ERROR_LENGTH
 
 
@@ -166,9 +167,15 @@ def test_stop_ends_the_default_idle_wait() -> None:
     claimed_once = threading.Event()
 
     class SignallingBackend(InMemoryBackend):
-        def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+        def claim(
+            self,
+            queue: str = "default",
+            now: datetime | None = None,
+            *,
+            visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        ) -> Job | None:
             claimed_once.set()
-            return super().claim(queue, now)
+            return super().claim(queue, now, visibility_timeout=visibility_timeout)
 
     # An hour-long idle wait: if stop() did not interrupt it, join() would time out.
     worker = Worker(SignallingBackend(), TaskRegistry(), idle_wait=3600)
@@ -193,6 +200,20 @@ def test_the_clock_decides_which_jobs_are_due(backend: Backend) -> None:
 
     now = t0 + timedelta(seconds=10)
     assert worker.run_once() is True
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+
+
+def test_claims_last_for_the_workers_visibility_timeout(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = backend.enqueue(Job(task="t", run_at=t0))
+    registry = TaskRegistry()
+    locked_until: list[datetime | None] = []
+    registry.register("t", lambda job: locked_until.append(_stored(backend, job.id).locked_until))
+
+    worker = Worker(backend, registry, visibility_timeout=timedelta(minutes=2), clock=lambda: t0)
+    assert worker.run_once() is True
+
+    assert locked_until == [t0 + timedelta(minutes=2)]
     assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
 
 
@@ -255,10 +276,16 @@ def test_only_claim_lost_error_counts_as_a_lost_claim(error: Exception) -> None:
 def test_other_backend_errors_escape_the_loop(op: str) -> None:
     # A worker that cannot reach its database should stop, not log forever (D011).
     class UnreachableBackend(InMemoryBackend):
-        def claim(self, queue: str = "default", now: datetime | None = None) -> Job | None:
+        def claim(
+            self,
+            queue: str = "default",
+            now: datetime | None = None,
+            *,
+            visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        ) -> Job | None:
             if op == "claim":
                 raise ConnectionError("database unreachable")
-            return super().claim(queue, now)
+            return super().claim(queue, now, visibility_timeout=visibility_timeout)
 
         def ack(self, job: Job) -> None:
             raise ConnectionError("database unreachable")
@@ -415,6 +442,12 @@ def test_each_attempt_logs_one_structured_record(
     else:
         assert fields["error"] == "no handler registered for task 'missing'"
         assert record.exc_info is None
+
+
+@pytest.mark.parametrize("visibility_timeout", [timedelta(0), timedelta(seconds=-1)])
+def test_visibility_timeout_must_be_positive(visibility_timeout: timedelta) -> None:
+    with pytest.raises(ValueError, match="visibility_timeout"):
+        Worker(InMemoryBackend(), TaskRegistry(), visibility_timeout=visibility_timeout)
 
 
 @pytest.mark.parametrize("idle_wait", [0, -1])
