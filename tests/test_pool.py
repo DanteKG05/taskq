@@ -214,6 +214,25 @@ def test_a_backend_error_in_a_thread_stops_the_pool_and_is_raised_by_run(
     _join_pool_threads()
 
 
+def test_a_handler_raising_system_exit_stops_the_pool_and_is_raised_by_run() -> None:
+    backend = InMemoryBackend()
+    registry = TaskRegistry()
+
+    @registry.task("quit")
+    def quit_(job: Job) -> None:
+        raise SystemExit(3)
+
+    job = backend.enqueue(Job(task="quit"))
+    running = _Running(WorkerPool(backend, registry, workers=2))
+
+    with pytest.raises(SystemExit) as exc_info:
+        running.finish()
+    assert exc_info.value.code == 3
+    # Like KeyboardInterrupt in D011, it leaves the job RUNNING for the reaper.
+    assert _stored(backend, job.id).status is JobStatus.RUNNING
+    _join_pool_threads()
+
+
 def test_a_backend_error_still_lets_jobs_in_flight_finish() -> None:
     class ClaimFailsOnSecondCall(InMemoryBackend):
         def __init__(self) -> None:
@@ -313,9 +332,14 @@ def test_workers_claim_with_the_pools_visibility_timeout() -> None:
     backend = InMemoryBackend()
     registry = TaskRegistry()
     seen: list[Job] = []
-    registry.register("t", lambda job: seen.append(_stored(backend, job.id)))
     backend.enqueue(Job(task="t"))
     claimed_now = datetime.now(UTC)
+
+    def handler(job: Job) -> None:
+        seen.append(_stored(backend, job.id))
+        pool.stop()
+
+    registry.register("t", handler)
     pool = WorkerPool(
         backend,
         registry,
@@ -324,11 +348,26 @@ def test_workers_claim_with_the_pools_visibility_timeout() -> None:
         clock=lambda: claimed_now,
     )
 
-    # One worker, one job: drive the worker directly instead of running threads.
-    assert pool._workers[0].run_once() is True
+    assert pool.run() is True
 
     [during_run] = seen
     assert during_run.locked_until == claimed_now + timedelta(seconds=42)
+
+
+def test_the_reaper_log_does_not_claim_a_queue(caplog: pytest.LogCaptureFixture) -> None:
+    # reap() covers every queue (D013), so its record must not read as one queue's.
+    backend = InMemoryBackend()
+    backend.enqueue(Job(task="t", queue="elsewhere"))
+    start = datetime.now(UTC)
+    backend.claim("elsewhere", now=start, visibility_timeout=timedelta(seconds=1))
+    pool = WorkerPool(backend, TaskRegistry(), queue="idle", clock=lambda: start + timedelta(1))
+
+    with caplog.at_level("INFO", logger="taskq.pool"):
+        assert pool.reap_once() == 1
+
+    [record] = [r for r in caplog.records if r.getMessage() == "reaped expired claims"]
+    assert record.reaped == 1  # type: ignore[attr-defined]
+    assert not hasattr(record, "queue")
 
 
 # --- construction ---
@@ -340,7 +379,12 @@ def test_workers_claim_with_the_pools_visibility_timeout() -> None:
         {"workers": 0},
         {"reap_interval": 0},
         {"reap_interval": -1.0},
+        {"reap_interval": float("nan")},
+        {"reap_interval": float("inf")},
         {"shutdown_timeout": -1.0},
+        {"shutdown_timeout": float("nan")},
+        {"shutdown_timeout": float("inf")},
+        {"visibility_timeout": timedelta(seconds=-5)},
         {"idle_wait": 0},
         {"visibility_timeout": timedelta(0)},
     ],

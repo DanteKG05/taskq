@@ -175,7 +175,7 @@ Run a worker process from the shell. `--registry` names a `TaskRegistry` as `mod
 python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
 ```
 
-On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0; a second signal aborts. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
+On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
 
 ## Development
 

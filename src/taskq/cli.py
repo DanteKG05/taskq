@@ -27,6 +27,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import types
 import uuid
 from collections.abc import Iterator, Sequence
@@ -37,7 +38,7 @@ import psycopg
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT
 from taskq.job import Job, job_to_dict
-from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, WorkerPool
+from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
 from taskq.registry import TaskRegistry
 
@@ -109,11 +110,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     worker.add_argument("--queue", default="default", help="queue name (default: %(default)s)")
     worker.add_argument(
-        "--workers", type=int, default=4, help="concurrent workers (default: %(default)s)"
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help="concurrent workers (default: %(default)s)",
     )
     worker.add_argument(
         "--visibility-timeout",
-        type=float,
+        type=_positive_seconds,
         default=DEFAULT_VISIBILITY_TIMEOUT.total_seconds(),
         metavar="SECONDS",
         help="how long a claim lasts before the job may be reaped; must exceed the longest "
@@ -121,13 +125,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     worker.add_argument(
         "--reap-interval",
-        type=float,
+        type=_positive_seconds,
         metavar="SECONDS",
         help="time between reaps of expired claims (default: a tenth of the visibility timeout)",
     )
     worker.add_argument(
         "--shutdown-timeout",
-        type=float,
+        type=_non_negative_seconds,
         default=DEFAULT_SHUTDOWN_TIMEOUT,
         metavar="SECONDS",
         help="after a signal, how long to wait for running jobs (default: %(default)s)",
@@ -180,8 +184,9 @@ def _worker(args: argparse.Namespace) -> int:
             reap_interval=args.reap_interval,
             shutdown_timeout=args.shutdown_timeout,
         )
-    except ValueError as exc:
-        raise _UsageError(str(exc)) from None
+    except (ValueError, OverflowError) as exc:
+        # OverflowError: timedelta cannot hold an absurdly large --visibility-timeout.
+        raise _UsageError(str(exc) or "a setting is out of range") from None
     # Without a handler on the root logger the pool's records would go nowhere.
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -204,7 +209,8 @@ def _stop_on_signals(pool: WorkerPool) -> Iterator[None]:
 
     The previous handlers (by default: Ctrl-C raises KeyboardInterrupt, SIGTERM
     kills the process) are restored as soon as the first signal arrives, so an
-    operator can still abort a shutdown that is waiting on a stuck job.
+    operator can still abort a shutdown that is waiting on a stuck job. Must be
+    called from the main thread, the only one that can install signal handlers.
     """
     signals = (signal.SIGINT, signal.SIGTERM)
     previous = {sig: signal.getsignal(sig) for sig in signals}
@@ -215,7 +221,10 @@ def _stop_on_signals(pool: WorkerPool) -> Iterator[None]:
 
     def on_signal(signum: int, frame: types.FrameType | None) -> None:
         restore()
-        pool.stop()
+        # Not `pool.stop()` itself: this handler interrupts the main thread, which may be
+        # inside Event.wait holding the lock that `Event.set` needs. A separate thread
+        # takes that lock the ordinary way, once the main thread has released it.
+        threading.Thread(target=pool.stop, name="taskq-signal-stop", daemon=True).start()
 
     for sig in signals:
         signal.signal(sig, on_signal)
@@ -223,6 +232,25 @@ def _stop_on_signals(pool: WorkerPool) -> Iterator[None]:
         yield
     finally:
         restore()
+
+
+def _non_negative_seconds(text: str) -> float:
+    """argparse `type=` for a finite number of seconds >= 0 (rejects NaN and infinity)."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds") from None
+    if not (0 <= value < math.inf):
+        raise argparse.ArgumentTypeError(f"{text!r} must be a finite number of seconds >= 0")
+    return value
+
+
+def _positive_seconds(text: str) -> float:
+    """argparse `type=` for a finite number of seconds > 0."""
+    value = _non_negative_seconds(text)
+    if value == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} must be greater than 0")
+    return value
 
 
 def _load_registry(spec: str) -> TaskRegistry:

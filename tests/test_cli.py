@@ -342,17 +342,31 @@ def test_worker_rejects_a_registry_it_cannot_load(
     [
         ["--workers", "0"],
         ["--reap-interval", "0"],
+        ["--reap-interval", "nan"],
+        ["--reap-interval", "inf"],
+        ["--reap-interval", "soon"],
         ["--visibility-timeout", "0"],
+        ["--visibility-timeout", "-5"],
+        ["--visibility-timeout", "nan"],
+        ["--visibility-timeout", "inf"],
+        ["--visibility-timeout", "1e30"],
         ["--shutdown-timeout", "-1"],
+        ["--shutdown-timeout", "nan"],
+        ["--shutdown-timeout", "inf"],
     ],
 )
 def test_worker_rejects_invalid_settings(
     capsys: pytest.CaptureFixture[str], memory_backend: InMemoryBackend, option: list[str]
 ) -> None:
-    code, _, err = run(capsys, "worker", "--registry", "worker_app:registry", *option)
+    # Every one is a usage error (exit 2) with a one-line message, never a traceback.
+    try:
+        code, _, err = run(capsys, "worker", "--registry", "worker_app:registry", *option)
+    except SystemExit as exc:  # argparse rejects the value itself
+        code, err = int(exc.code or 0), capsys.readouterr().err
 
     assert code == 2
-    assert err.startswith("error: ")
+    assert "Traceback" not in err
+    assert "error" in err
 
 
 def test_worker_needs_a_registry_and_a_database_url(
@@ -458,3 +472,41 @@ def test_worker_runs_jobs_on_postgres(
     stored = cli_db.get(job.id)
     assert stored is not None
     assert stored.status is JobStatus.SUCCEEDED
+
+
+def test_a_second_signal_aborts_a_shutdown_that_is_waiting_on_a_stuck_job(
+    memory_backend: InMemoryBackend,
+    stop_called: threading.Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+
+    def hook(job: Job) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert stop_called.wait(TIMEOUT)
+        os.kill(os.getpid(), signal.SIGINT)  # the previous handler is back: Ctrl-C
+        release.wait(TIMEOUT)
+
+    monkeypatch.setattr(worker_app, "hook", hook)
+    memory_backend.enqueue(Job(task="work"))
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            main(["worker", "--registry", "worker_app:registry", "--workers", "1"])
+    finally:
+        release.set()
+        for thread in threading.enumerate():
+            if thread.name.startswith("taskq-"):
+                thread.join(TIMEOUT)
+
+
+def test_worker_exits_1_when_the_tables_are_missing(
+    capsys: pytest.CaptureFixture[str], database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with fresh_schema(database_url) as conninfo:  # a schema nobody has migrated
+        monkeypatch.setenv("DATABASE_URL", conninfo)
+
+        code, _, err = run(capsys, "worker", "--registry", "worker_app:registry")
+
+    assert code == 1
+    assert "taskq tables are missing" in err

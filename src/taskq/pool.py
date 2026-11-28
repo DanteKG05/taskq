@@ -14,6 +14,7 @@ that is abandoned: its job stays RUNNING until its claim expires and `reap()`
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -28,6 +29,9 @@ logger = logging.getLogger(__name__)
 #: Seconds `run()` waits for running jobs to finish after `stop()`.
 DEFAULT_SHUTDOWN_TIMEOUT = 30.0
 
+#: Worker threads in a pool unless told otherwise.
+DEFAULT_WORKERS = 4
+
 #: By default the reaper runs this many times per visibility timeout (every 30 s for the
 #: default 5-minute timeout), so an expired claim waits a small fraction of the timeout.
 REAPS_PER_VISIBILITY_TIMEOUT = 10
@@ -41,8 +45,10 @@ class WorkerPool:
     """`workers` threads running jobs from one queue, plus a reaper thread.
 
     `reap_interval` is the time in seconds between `reap()` calls; the default is
-    a tenth of `visibility_timeout`. `visibility_timeout` is passed to every
-    claim, so it must exceed the longest normal handler run time (D013).
+    a tenth of `visibility_timeout`. The reaper is not scoped to the pool's
+    queue: `reap()` requeues expired claims in every queue (D013). `visibility_timeout`
+    is passed to every claim, so it must exceed the longest normal handler run time
+    (D013).
     `shutdown_timeout` bounds how long `run()` waits for running jobs after
     `stop()`.
 
@@ -61,7 +67,7 @@ class WorkerPool:
         registry: TaskRegistry,
         *,
         queue: str = "default",
-        workers: int = 4,
+        workers: int = DEFAULT_WORKERS,
         idle_wait: float = 0.5,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
         reap_interval: float | None = None,
@@ -72,13 +78,17 @@ class WorkerPool:
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be >= 1")
+        # Checked first: the default reap_interval is derived from it.
+        if visibility_timeout <= timedelta(0):
+            raise ValueError("visibility_timeout must be > 0")
         if reap_interval is None:
             reap_interval = visibility_timeout.total_seconds() / REAPS_PER_VISIBILITY_TIMEOUT
-        if reap_interval <= 0:
-            # Zero would turn the reaper into a busy loop of UPDATEs.
-            raise ValueError("reap_interval must be > 0")
-        if shutdown_timeout < 0:
-            raise ValueError("shutdown_timeout must be >= 0")
+        # `not (x > 0)` rather than `x <= 0`, so NaN is rejected too. Zero would turn the
+        # reaper into a busy loop of UPDATEs, and infinity overflows the wait.
+        if not (0 < reap_interval < math.inf):
+            raise ValueError("reap_interval must be a positive, finite number of seconds")
+        if not (0 <= shutdown_timeout < math.inf):
+            raise ValueError("shutdown_timeout must be a non-negative, finite number of seconds")
         self.backend = backend
         self.queue = queue
         self.reap_interval = reap_interval
@@ -106,8 +116,10 @@ class WorkerPool:
     def stop(self) -> None:
         """Ask the pool to shut down: no worker claims another job, `run()` then returns.
 
-        Safe to call from another thread or a signal handler, and before `run()`
-        (the pool then returns without claiming anything). A stopped pool stays
+        Safe to call from another thread, and before `run()` (the pool then
+        returns without claiming anything). Not meant to be called directly from a
+        signal handler: `Event.set` takes a lock the interrupted thread may hold,
+        so the CLI calls it from a short-lived thread instead. A stopped pool stays
         stopped. A worker that has already claimed a job runs it to the end.
         """
         self._stopping.set()
@@ -157,13 +169,14 @@ class WorkerPool:
             thread.join(max(0.0, deadline - time.monotonic()))
         unfinished = [t.name for t in threads if t.is_alive()]
 
-        if self._error is not None:
-            raise self._error
         if unfinished:
             logger.warning(
                 "worker pool gave up waiting for running jobs",
                 extra={"queue": self.queue, "threads": unfinished},
             )
+        if self._error is not None:
+            raise self._error
+        if unfinished:
             return False
         logger.info("worker pool stopped", extra={"queue": self.queue})
         return True
@@ -172,7 +185,7 @@ class WorkerPool:
         """Requeue (or kill) every job whose claim expired; returns how many."""
         reaped = self.backend.reap(now=self._clock())
         if reaped:
-            logger.info("reaped expired claims", extra={"queue": self.queue, "reaped": reaped})
+            logger.info("reaped expired claims", extra={"reaped": reaped})
         return reaped
 
     def _reap_loop(self) -> None:
