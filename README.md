@@ -4,11 +4,12 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2: workers.** The task registry and a single-worker run loop are in; next: a pool of concurrent workers with graceful shutdown. Done so far:
+🚧 **Milestone 2 (workers) is done:** `python -m taskq worker` runs a pool of concurrent workers that requeues the jobs of crashed workers and shuts down gracefully. Done so far:
 
 - **M0:** job lifecycle, in-memory reference backend, contract test suite.
 - **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
-- **M3, backend side:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. Using these from the worker waits on M2.
+- **M2:** a task registry, a single-worker run loop, and `WorkerPool`: N worker threads on one queue plus a reaper thread, stopped by SIGINT/SIGTERM after the running jobs finish. `python -m taskq worker --registry myapp.tasks:registry` runs one.
+- **M3, backend side:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval; applying the backoff from the worker is planned (#31).
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON.
@@ -38,11 +39,12 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes) |
-| `taskq.cli` | `python -m taskq`: `enqueue` and `get` commands, printing jobs as JSON (`taskq.job.job_to_dict`) |
+| `taskq.cli` | `python -m taskq`: `enqueue` and `get` commands, printing jobs as JSON (`taskq.job.job_to_dict`), and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions |
-| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail); worker pool (calls `reap()` periodically) and graceful shutdown *(planned)* |
+| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail) |
+| `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
@@ -51,7 +53,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 
 - [x] M0: Job model, backend contract, in-memory backend, CI
 - [x] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
-- [ ] M2: Worker pool + task registry + graceful shutdown
+- [x] M2: Worker pool + task registry + graceful shutdown
 - [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; dead-letter commands planned in #42)
@@ -105,6 +107,15 @@ worker.run()  # until worker.stop() is called, e.g. from another thread
 
 `Worker.run()` claims due jobs one at a time and acks each one whose handler returns. Handlers are regular (synchronous) functions. If the handler raises (or no handler is registered for the task), the job is failed with a one-line error summary and requeued until `max_attempts`, then marked DEAD. A failing handler never stops the loop. When no job is due it waits `idle_wait` seconds (default 0.5) and tries again. Each attempt is logged once on the `taskq.worker` logger with `job_id`, `queue`, `task`, `attempt`, `outcome` and `duration_ms` (the handler's run time).
 
+To run several workers on one queue, use `WorkerPool`. It starts the workers on threads, calls `backend.reap()` on a thread of its own every `reap_interval` seconds (default: a tenth of the visibility timeout), and `run()` returns after `stop()` once the jobs in progress have finished (or after `shutdown_timeout` seconds, returning `False`). Handlers run on several threads at once, so they must be thread-safe.
+
+```python
+from taskq import WorkerPool
+
+pool = WorkerPool(backend, registry, queue="default", workers=4)
+pool.run()  # blocks; pool.stop() (e.g. from a signal handler) shuts it down gracefully
+```
+
 You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 
 ```python
@@ -126,7 +137,7 @@ if claimed is not None:
     else:
         backend.ack(claimed)  # SUCCEEDED
 
-# Periodically (the M2 worker pool will do this): requeue, or mark DEAD, every
+# Periodically (`WorkerPool` does this for you): requeue, or mark DEAD, every
 # job whose claim expired, e.g. because its worker crashed.
 reaped = backend.reap()
 
@@ -157,6 +168,14 @@ python -m taskq get 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 | jq .status
 ```
 
 `--payload` must be a JSON object (default `{}`). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error or a missing `DATABASE_URL` exits 2.
+
+Run a worker process from the shell. `--registry` names a `TaskRegistry` as `module:attribute`, imported from the current directory or the Python path:
+
+```bash
+python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
+```
+
+On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
 
 ## Development
 

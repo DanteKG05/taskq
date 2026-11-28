@@ -22,10 +22,10 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from taskq.backend import Backend, ClaimLostError
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError
 from taskq.job import JobStatus
 from taskq.registry import TaskRegistry
 
@@ -90,6 +90,9 @@ class Worker:
     processed the next claim happens at once, so a backlog drains without
     waiting.
 
+    `visibility_timeout` is how long each claim lasts before `reap()` may take
+    the job back (D013); it must exceed the longest normal handler run time.
+
     `clock` supplies the `now` passed to `claim` (which jobs are due), and
     `wait` performs the idle wait. Both are injectable so tests are
     deterministic; by default `wait` waits on the worker's stop event, so
@@ -103,16 +106,20 @@ class Worker:
         *,
         queue: str = "default",
         idle_wait: float = 0.5,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
         clock: Callable[[], datetime] = _utc_now,
         wait: Callable[[float], object] | None = None,
     ) -> None:
         if idle_wait <= 0:
             # Zero would turn an empty queue into a busy loop of claims.
             raise ValueError("idle_wait must be > 0")
+        if visibility_timeout <= timedelta(0):
+            raise ValueError("visibility_timeout must be > 0")
         self.backend = backend
         self.registry = registry
         self.queue = queue
         self.idle_wait = idle_wait
+        self.visibility_timeout = visibility_timeout
         self._clock = clock
         self._stopping = threading.Event()
         self._wait = wait if wait is not None else self._stopping.wait
@@ -144,7 +151,9 @@ class Worker:
         for a job that no longer exists, propagates. `BaseException`s that are not `Exception`s
         (KeyboardInterrupt, SystemExit) propagate and leave the job RUNNING.
         """
-        job = self.backend.claim(self.queue, now=self._clock())
+        job = self.backend.claim(
+            self.queue, now=self._clock(), visibility_timeout=self.visibility_timeout
+        )
         if job is None:
             return False
 

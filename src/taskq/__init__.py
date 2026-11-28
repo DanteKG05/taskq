@@ -2,6 +2,7 @@
 
 from taskq.backend import Backend, ClaimLostError, InMemoryBackend, NotDeadError
 from taskq.job import Job, JobStatus
+from taskq.pool import WorkerPool
 from taskq.postgres import PostgresBackend
 from taskq.registry import Handler, TaskRegistry
 from taskq.retry import Backoff
@@ -19,4 +20,5 @@ __all__ = [
     "PostgresBackend",
     "TaskRegistry",
     "Worker",
+    "WorkerPool",
 ]

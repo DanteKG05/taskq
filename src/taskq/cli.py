@@ -3,28 +3,44 @@
     python -m taskq enqueue TASK [--queue Q] [--payload JSON] [--max-attempts N]
                                  [--idempotency-key K]
     python -m taskq get JOB_ID
+    python -m taskq worker --registry MODULE:ATTR [--queue Q] [--workers N]
+                           [--visibility-timeout S] [--reap-interval S]
+                           [--shutdown-timeout S]
 
-Both use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`,
-and print the job as JSON on stdout (`job_to_dict`). Exit codes: 0 success;
-1 the job does not exist, or the database refused or could not be reached;
-2 the command line or `DATABASE_URL` is wrong.
+All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
+`enqueue` and `get` print the job as JSON on stdout (`job_to_dict`). `worker`
+runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish.
+Exit codes: 0 success (for `worker`: shut down with every job finished); 1 the
+job does not exist, the database refused or could not be reached, or `worker`
+gave up on jobs still running at its shutdown timeout; 2 the command line or
+`DATABASE_URL` is wrong.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
 import json
+import logging
 import math
 import os
+import signal
 import sys
+import threading
+import types
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from datetime import timedelta
 from typing import Any
 
 import psycopg
 
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT
 from taskq.job import Job, job_to_dict
+from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
+from taskq.registry import TaskRegistry
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -81,6 +97,46 @@ def _parser() -> argparse.ArgumentParser:
     get = commands.add_parser("get", help="print a job as JSON")
     get.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
     get.set_defaults(func=_get)
+
+    worker = commands.add_parser(
+        "worker", help="run a pool of workers until SIGINT or SIGTERM, then finish running jobs"
+    )
+    worker.add_argument(
+        "--registry",
+        required=True,
+        metavar="MODULE:ATTR",
+        help="the TaskRegistry holding the handlers, e.g. myapp.tasks:registry "
+        "(imported from the current directory or the Python path)",
+    )
+    worker.add_argument("--queue", default="default", help="queue name (default: %(default)s)")
+    worker.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help="concurrent workers (default: %(default)s)",
+    )
+    worker.add_argument(
+        "--visibility-timeout",
+        type=_positive_seconds,
+        default=DEFAULT_VISIBILITY_TIMEOUT.total_seconds(),
+        metavar="SECONDS",
+        help="how long a claim lasts before the job may be reaped; must exceed the longest "
+        "handler run (default: %(default)s)",
+    )
+    worker.add_argument(
+        "--reap-interval",
+        type=_positive_seconds,
+        metavar="SECONDS",
+        help="time between reaps of expired claims (default: a tenth of the visibility timeout)",
+    )
+    worker.add_argument(
+        "--shutdown-timeout",
+        type=_non_negative_seconds,
+        default=DEFAULT_SHUTDOWN_TIMEOUT,
+        metavar="SECONDS",
+        help="after a signal, how long to wait for running jobs (default: %(default)s)",
+    )
+    worker.set_defaults(func=_worker)
     return parser
 
 
@@ -114,6 +170,105 @@ def _get(args: argparse.Namespace) -> int:
         return 1
     _print_job(job)
     return 0
+
+
+def _worker(args: argparse.Namespace) -> int:
+    registry = _load_registry(args.registry)
+    try:
+        pool = WorkerPool(
+            _backend(),
+            registry,
+            queue=args.queue,
+            workers=args.workers,
+            visibility_timeout=timedelta(seconds=args.visibility_timeout),
+            reap_interval=args.reap_interval,
+            shutdown_timeout=args.shutdown_timeout,
+        )
+    except (ValueError, OverflowError) as exc:
+        # OverflowError: timedelta cannot hold an absurdly large --visibility-timeout.
+        raise _UsageError(str(exc) or "a setting is out of range") from None
+    # Without a handler on the root logger the pool's records would go nowhere.
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    with _stop_on_signals(pool):
+        drained = pool.run()
+    if not drained:
+        print(
+            "error: shutdown timeout reached with jobs still running; "
+            "they stay RUNNING until their claims expire and are reaped",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+@contextlib.contextmanager
+def _stop_on_signals(pool: WorkerPool) -> Iterator[None]:
+    """Stop `pool` on the first SIGINT or SIGTERM; a second one gets the previous behavior.
+
+    The previous handlers (by default: Ctrl-C raises KeyboardInterrupt, SIGTERM
+    kills the process) are restored as soon as the first signal arrives, so an
+    operator can still abort a shutdown that is waiting on a stuck job. Must be
+    called from the main thread, the only one that can install signal handlers.
+    """
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+
+    def restore() -> None:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+    def on_signal(signum: int, frame: types.FrameType | None) -> None:
+        restore()
+        # Not `pool.stop()` itself: this handler interrupts the main thread, which may be
+        # inside Event.wait holding the lock that `Event.set` needs. A separate thread
+        # takes that lock the ordinary way, once the main thread has released it.
+        threading.Thread(target=pool.stop, name="taskq-signal-stop", daemon=True).start()
+
+    for sig in signals:
+        signal.signal(sig, on_signal)
+    try:
+        yield
+    finally:
+        restore()
+
+
+def _non_negative_seconds(text: str) -> float:
+    """argparse `type=` for a finite number of seconds >= 0 (rejects NaN and infinity)."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds") from None
+    if not (0 <= value < math.inf):
+        raise argparse.ArgumentTypeError(f"{text!r} must be a finite number of seconds >= 0")
+    return value
+
+
+def _positive_seconds(text: str) -> float:
+    """argparse `type=` for a finite number of seconds > 0."""
+    value = _non_negative_seconds(text)
+    if value == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} must be greater than 0")
+    return value
+
+
+def _load_registry(spec: str) -> TaskRegistry:
+    """Resolve `MODULE:ATTR` (ATTR may be dotted) to a `TaskRegistry`."""
+    module_name, sep, attr = spec.partition(":")
+    if not (module_name and sep and attr):
+        raise _UsageError(f"--registry must look like MODULE:ATTR, not {spec!r}")
+    try:
+        value: Any = importlib.import_module(module_name)
+        for part in attr.split("."):
+            value = getattr(value, part)
+    except ImportError as exc:
+        raise _UsageError(f"cannot import {module_name!r} for --registry: {exc}") from None
+    except AttributeError:
+        raise _UsageError(f"{module_name!r} has no attribute {attr!r}") from None
+    if not isinstance(value, TaskRegistry):
+        raise _UsageError(f"{spec} is a {type(value).__name__}, not a TaskRegistry")
+    return value
 
 
 def _parse_payload(text: str) -> dict[str, Any]:
