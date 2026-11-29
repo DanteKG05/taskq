@@ -6,16 +6,18 @@ every backend. Idle waits are injected (`wait=`), so nothing here sleeps.
 
 from __future__ import annotations
 
+import itertools
 import logging
+import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from taskq import Backend, InMemoryBackend, Job, JobStatus, TaskRegistry, Worker
+from taskq import Backend, Backoff, InMemoryBackend, Job, JobStatus, TaskRegistry, Worker
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT
-from taskq.worker import MAX_ERROR_LENGTH
+from taskq.worker import DEFAULT_BACKOFF, MAX_ERROR_LENGTH
 
 
 def _stored(backend: Backend, job_id: uuid.UUID) -> Job:
@@ -81,7 +83,10 @@ def test_job_that_keeps_failing_goes_dead_after_its_last_attempt(backend: Backen
     registry = TaskRegistry()
     registry.register("broken", lambda job: 1 / 0)
     job = backend.enqueue(Job(task="broken", max_attempts=2))
-    worker = Worker(backend, registry)
+    # Each reading of the clock is an hour later, so the retry is due by the next claim.
+    hours = itertools.count()
+    start = datetime.now(UTC)
+    worker = Worker(backend, registry, clock=lambda: start + timedelta(hours=next(hours)))
 
     assert worker.run_once() is True
     assert worker.run_once() is True
@@ -433,6 +438,11 @@ def test_each_attempt_logs_one_structured_record(
     assert fields["attempt"] == 1
     assert fields["outcome"] == outcome
     assert isinstance(fields["duration_ms"], float)
+    # Only a requeued job has a time it is next due.
+    if outcome == "retrying":
+        assert datetime.fromisoformat(fields["retry_at"]) == _stored(backend, job.id).run_at
+    else:
+        assert "retry_at" not in fields
     if task == "ok":
         assert "error" not in fields
         assert record.exc_info is None
@@ -454,3 +464,197 @@ def test_visibility_timeout_must_be_positive(visibility_timeout: timedelta) -> N
 def test_idle_wait_must_be_positive(idle_wait: float) -> None:
     with pytest.raises(ValueError, match="idle_wait"):
         Worker(InMemoryBackend(), TaskRegistry(), idle_wait=idle_wait)
+
+
+# --- retry backoff (D018) ---------------------------------------------------------
+
+
+class _Clock:
+    """A settable clock for the worker's `now`."""
+
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def _failing_registry(**task_backoffs: Backoff) -> TaskRegistry:
+    """A registry with one always-failing task per keyword, using that backoff."""
+    registry = TaskRegistry()
+    for name, backoff in task_backoffs.items():
+        registry.register(name, lambda job: 1 / 0, backoff=backoff)
+    return registry
+
+
+def test_a_failed_job_is_claimed_again_only_once_its_delay_has_passed(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    clock = _Clock(now)
+    seed = 7
+    expected_delay = DEFAULT_BACKOFF.delay(1, rng=random.Random(seed))
+    assert expected_delay > timedelta(0)  # otherwise this test proves nothing
+    registry = _failing_registry(flaky=DEFAULT_BACKOFF)
+    job = backend.enqueue(Job(task="flaky", max_attempts=3, run_at=now - timedelta(minutes=1)))
+    worker = Worker(backend, registry, rng=random.Random(seed), clock=clock)
+
+    assert worker.run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.QUEUED
+    assert stored.run_at == now + expected_delay
+    clock.now = stored.run_at - timedelta(microseconds=1)
+    assert worker.run_once() is False
+    clock.now = stored.run_at
+    assert worker.run_once() is True
+    assert _stored(backend, job.id).attempts == 2
+
+
+def test_the_delay_grows_with_the_attempt_number(backend: Backend) -> None:
+    # With the jitter pinned to its maximum (randint returns the upper bound),
+    # the delay after attempt n is the ceiling: base * 2 ** (n - 1).
+    class MaxRandom(random.Random):
+        def randint(self, a: int, b: int) -> int:
+            return b
+
+    now = datetime.now(UTC)
+    clock = _Clock(now)
+    policy = Backoff(base=timedelta(seconds=10), cap=timedelta(hours=1))
+    registry = _failing_registry(flaky=policy)
+    job = backend.enqueue(Job(task="flaky", max_attempts=4, run_at=now - timedelta(minutes=1)))
+    worker = Worker(backend, registry, rng=MaxRandom(), clock=clock)
+
+    delays = []
+    for _ in range(3):
+        assert worker.run_once() is True
+        due = _stored(backend, job.id).run_at
+        delays.append(due - clock.now)
+        clock.now = due
+
+    assert delays == [timedelta(seconds=10), timedelta(seconds=20), timedelta(seconds=40)]
+
+
+def test_each_task_uses_its_own_policy(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    quick = Backoff(base=timedelta(seconds=1), cap=timedelta(seconds=1))
+    slow = Backoff(base=timedelta(hours=1), cap=timedelta(hours=1))
+    registry = _failing_registry(quick=quick, slow=slow)
+    due = now - timedelta(minutes=1)
+    quick_job = backend.enqueue(Job(task="quick", run_at=due))
+    slow_job = backend.enqueue(Job(task="slow", run_at=due + timedelta(seconds=1)))
+    seed = 11
+    # The worker draws one delay per failure, in claim order.
+    expected = random.Random(seed)
+    quick_delay = quick.delay(1, rng=expected)
+    slow_delay = slow.delay(1, rng=expected)
+    assert slow_delay > quick.cap  # the two policies must be distinguishable here
+
+    worker = Worker(backend, registry, rng=random.Random(seed), clock=_Clock(now))
+    assert worker.run_once() is True
+    assert worker.run_once() is True
+
+    assert _stored(backend, quick_job.id).run_at == now + quick_delay
+    assert _stored(backend, slow_job.id).run_at == now + slow_delay
+
+
+def test_a_task_without_a_policy_uses_the_workers_default(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    default = Backoff(base=timedelta(minutes=5), cap=timedelta(minutes=5))
+    registry = TaskRegistry()
+    registry.register("plain", lambda job: 1 / 0)  # no backoff= given
+    plain = backend.enqueue(Job(task="plain", run_at=now - timedelta(minutes=1)))
+    seed = 3
+    expected = default.delay(1, rng=random.Random(seed))
+
+    worker = Worker(backend, registry, backoff=default, rng=random.Random(seed), clock=_Clock(now))
+    assert worker.run_once() is True
+
+    assert _stored(backend, plain.id).run_at == now + expected
+
+
+def test_a_task_policy_wins_over_the_workers_default(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    own = Backoff(base=timedelta(seconds=2), cap=timedelta(seconds=2))
+    registry = _failing_registry(mine=own)
+    mine = backend.enqueue(Job(task="mine", run_at=now - timedelta(minutes=1)))
+    worker = Worker(
+        backend,
+        registry,
+        backoff=Backoff(base=timedelta(hours=1), cap=timedelta(hours=1)),
+        clock=_Clock(now),
+    )
+
+    assert worker.run_once() is True
+
+    assert _stored(backend, mine.id).run_at <= now + timedelta(seconds=2)
+
+
+def test_a_job_with_no_handler_is_retried_with_the_workers_default(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    default = Backoff(base=timedelta(minutes=5), cap=timedelta(minutes=5))
+    job = backend.enqueue(Job(task="not_registered", run_at=now - timedelta(minutes=1)))
+    seed = 5
+    expected = default.delay(1, rng=random.Random(seed))
+    assert expected > DEFAULT_BACKOFF.ceiling(1)  # the library default could not produce this
+
+    worker = Worker(
+        backend, TaskRegistry(), backoff=default, rng=random.Random(seed), clock=_Clock(now)
+    )
+    assert worker.run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.last_error == "no handler registered for task 'not_registered'"
+    assert stored.run_at == now + expected
+
+
+def test_a_job_that_goes_dead_keeps_its_run_at(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    run_at = now - timedelta(minutes=1)
+    registry = _failing_registry(flaky=Backoff(base=timedelta(hours=1), cap=timedelta(hours=1)))
+    job = backend.enqueue(Job(task="flaky", max_attempts=1, run_at=run_at))
+
+    assert Worker(backend, registry, clock=_Clock(now)).run_once() is True
+
+    stored = _stored(backend, job.id)
+    assert stored.status is JobStatus.DEAD
+    assert stored.run_at == run_at
+
+
+def test_a_job_that_succeeds_is_not_delayed(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    run_at = now - timedelta(minutes=1)
+    registry = TaskRegistry()
+    registry.register("ok", lambda job: None, backoff=Backoff())
+    job = backend.enqueue(Job(task="ok", run_at=run_at))
+
+    assert Worker(backend, registry, clock=_Clock(now)).run_once() is True
+
+    assert _stored(backend, job.id).run_at == run_at
+
+
+def test_the_default_policy_only_spreads_retries_out() -> None:
+    # D018: the default (Backoff(): 1 s base, 10 min cap) is not tuned to ride out
+    # outages. With the default max_attempts=3 a job is dead within 3 s.
+    policy = Worker(InMemoryBackend(), TaskRegistry()).backoff
+    waits = Job(task="t").max_attempts - 1
+    assert sum((policy.ceiling(n) for n in range(1, waits + 1)), timedelta(0)) <= timedelta(
+        seconds=3
+    )
+
+
+def test_the_delay_is_measured_from_when_the_attempt_ends(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    clock = _Clock(now)
+    seed = 7
+    expected_delay = DEFAULT_BACKOFF.delay(1, rng=random.Random(seed))
+    registry = TaskRegistry()
+
+    def slow_failure(job: Job) -> None:
+        clock.now += timedelta(minutes=5)  # the handler takes five minutes, then fails
+        raise RuntimeError("down")
+
+    registry.register("slow", slow_failure)
+    job = backend.enqueue(Job(task="slow", run_at=now - timedelta(minutes=1)))
+
+    assert Worker(backend, registry, rng=random.Random(seed), clock=clock).run_once() is True
+
+    assert _stored(backend, job.id).run_at == now + timedelta(minutes=5) + expected_delay

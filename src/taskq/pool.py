@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import threading
 import time
 from collections.abc import Callable
@@ -22,7 +23,8 @@ from datetime import UTC, datetime, timedelta
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend
 from taskq.registry import TaskRegistry
-from taskq.worker import Worker
+from taskq.retry import Backoff
+from taskq.worker import DEFAULT_BACKOFF, Worker
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,9 @@ class WorkerPool:
     a tenth of `visibility_timeout`. The reaper is not scoped to the pool's
     queue: `reap()` requeues expired claims in every queue (D013). `visibility_timeout`
     is passed to every claim, so it must exceed the longest normal handler run time
-    (D013).
+    (D013). `backoff` is every worker's default retry policy and `rng` the generator they
+    all draw its jitter from (D018). The workers share one generator, so a seeded
+    pool's delays depend on thread timing; seed a single `Worker` for reproducibility.
     `shutdown_timeout` bounds how long `run()` waits for running jobs after
     `stop()`.
 
@@ -70,6 +74,8 @@ class WorkerPool:
         workers: int = DEFAULT_WORKERS,
         idle_wait: float = 0.5,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        backoff: Backoff = DEFAULT_BACKOFF,
+        rng: random.Random | None = None,
         reap_interval: float | None = None,
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
         clock: Callable[[], datetime] = _utc_now,
@@ -104,6 +110,8 @@ class WorkerPool:
                 queue=queue,
                 idle_wait=idle_wait,
                 visibility_timeout=visibility_timeout,
+                backoff=backoff,
+                rng=rng,
                 clock=clock,
                 wait=wait,
             )

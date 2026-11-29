@@ -9,7 +9,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M0:** job lifecycle, in-memory reference backend, contract test suite.
 - **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
 - **M2:** a task registry, a single-worker run loop, and `WorkerPool`: N worker threads on one queue plus a reaper thread, stopped by SIGINT/SIGTERM after the running jobs finish. `python -m taskq worker --registry myapp.tasks:registry` runs one.
-- **M3, backend side:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval; applying the backoff from the worker is planned (#31).
+- **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)).
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON.
@@ -42,8 +42,8 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.cli` | `python -m taskq`: `enqueue` and `get` commands, printing jobs as JSON (`taskq.job.job_to_dict`), and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
-| `taskq.registry` | `TaskRegistry`: maps task names to handler functions |
-| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail) |
+| `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
+| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay) |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
 
@@ -54,7 +54,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M0: Job model, backend contract, in-memory backend, CI
 - [x] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
 - [x] M2: Worker pool + task registry + graceful shutdown
-- [ ] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
+- [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; dead-letter commands planned in #42)
 - [ ] M6: Per-queue rate limiting and priorities
@@ -116,6 +116,30 @@ pool = WorkerPool(backend, registry, queue="default", workers=4)
 pool.run()  # blocks; pool.stop() (e.g. from a signal handler) shuts it down gracefully
 ```
 
+### Retries
+
+When a handler fails and the job has attempts left, the worker requeues it with a delay: exponential backoff with full jitter (`Backoff`, after attempt *n* a random wait of up to `base * 2**(n-1)`, at most `cap`). The default policy is 1 s base and 10 min cap. With the default `max_attempts=3` a failing job is dead within 3 s, which spreads out a burst of failures but does not outlast an outage. A task that calls something slow to recover says so where it is registered, and the job's `max_attempts` sets how many waits there are:
+
+```python
+from datetime import timedelta
+
+from taskq import Backoff
+
+
+# Waits of up to 30 s, 1 min, 2 min, 4 min and 8 min (15.5 min in all) between 6 attempts.
+@registry.task("sync_crm", backoff=Backoff(base=timedelta(seconds=30)))
+def sync_crm(job: Job) -> None:
+    crm.push(job.payload)
+
+
+backend.enqueue(Job(task="sync_crm", payload={"id": 7}, max_attempts=6))
+
+# Tasks without their own policy use the worker's (the pool's takes the same argument):
+worker = Worker(backend, registry, backoff=Backoff(base=timedelta(seconds=5)))
+```
+
+The log record for a retried attempt has a `retry_at` field with the time the job is next due (a record for a job that went dead has none). Jobs whose task has no registered handler use the worker's default policy.
+
 You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 
 ```python
@@ -124,7 +148,7 @@ You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 # each job goes to one caller. The claim expires after visibility_timeout.
 claimed = backend.claim("default", visibility_timeout=timedelta(minutes=10))
 # Finish it with ack() or fail(), passing the job claim() returned. `Worker`
-# does this for you (a per-task backoff is planned in #31). Both raise
+# does this for you, with a backoff per task (see Retries above). Both raise
 # ClaimLostError if the claim expired and the job was reaped.
 if claimed is not None:
     try:
