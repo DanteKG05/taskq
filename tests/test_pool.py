@@ -7,13 +7,14 @@ Every wait a test makes has a timeout, so a regression fails instead of hanging.
 
 from __future__ import annotations
 
+import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from taskq import Backend, InMemoryBackend, Job, JobStatus, TaskRegistry, WorkerPool
+from taskq import Backend, Backoff, InMemoryBackend, Job, JobStatus, TaskRegistry, WorkerPool
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 
 TIMEOUT = 10.0
@@ -352,6 +353,28 @@ def test_workers_claim_with_the_pools_visibility_timeout() -> None:
 
     [during_run] = seen
     assert during_run.locked_until == claimed_now + timedelta(seconds=42)
+
+
+def test_workers_retry_with_the_pools_backoff_and_rng() -> None:
+    backend = InMemoryBackend()
+    registry = TaskRegistry()
+    now = datetime.now(UTC)
+    policy = Backoff(base=timedelta(hours=1), cap=timedelta(hours=1))
+    expected = policy.delay(1, rng=random.Random(9))
+    job = backend.enqueue(Job(task="t", run_at=now - timedelta(minutes=1)))
+
+    def handler(job: Job) -> None:
+        pool.stop()
+        raise RuntimeError("down")
+
+    registry.register("t", handler)
+    pool = WorkerPool(
+        backend, registry, workers=1, backoff=policy, rng=random.Random(9), clock=lambda: now
+    )
+
+    assert pool.run() is True
+
+    assert _stored(backend, job.id).run_at == now + expected
 
 
 def test_the_reaper_log_does_not_claim_a_queue(caplog: pytest.LogCaptureFixture) -> None:

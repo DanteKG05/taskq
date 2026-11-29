@@ -7,7 +7,9 @@ handler its `TaskRegistry` has for the job's task name:
 - the handler raises an `Exception`, returns an awaitable (async handlers are
   not supported), or no handler is registered: the job is failed with a
   one-line error summary, so the backend requeues it while attempts remain
-  and marks it DEAD after that.
+  and marks it DEAD after that. A requeued job is due again after a backoff
+  delay: the task's own `Backoff` from the registry, else the worker's default
+  (DECISIONS.md D018).
 
 Handler exceptions never escape the loop. Errors from the backend itself
 (e.g. the database is unreachable) do, so a misconfigured worker stops
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import random
 import threading
 import time
 from collections.abc import Callable
@@ -28,6 +31,7 @@ from typing import Literal
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError
 from taskq.job import JobStatus
 from taskq.registry import TaskRegistry
+from taskq.retry import Backoff
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +45,10 @@ _OUTCOME_LEVELS: dict[Outcome, int] = {
     "claim_lost": logging.WARNING,
 }
 
+
+#: Retry policy for tasks that do not register their own. Delays stay short
+#: (D018): it spreads out retries, it does not ride out a long outage.
+DEFAULT_BACKOFF = Backoff()
 
 #: Longest `last_error` the worker writes; longer summaries are truncated.
 MAX_ERROR_LENGTH = 500
@@ -93,10 +101,15 @@ class Worker:
     `visibility_timeout` is how long each claim lasts before `reap()` may take
     the job back (D013); it must exceed the longest normal handler run time.
 
-    `clock` supplies the `now` passed to `claim` (which jobs are due), and
-    `wait` performs the idle wait. Both are injectable so tests are
-    deterministic; by default `wait` waits on the worker's stop event, so
-    `stop()` ends an idle wait immediately.
+    `backoff` is the retry policy for a failed job whose task did not register
+    its own (`TaskRegistry.register(..., backoff=)`), including a job whose task
+    has no handler. `rng` draws the jitter; pass a seeded `random.Random` for
+    reproducible delays (the default is the `random` module's shared generator).
+
+    `clock` supplies the `now` passed to `claim` (which jobs are due) and the
+    base of every retry delay, and `wait` performs the idle wait. Both are
+    injectable so tests are deterministic; by default `wait` waits on the
+    worker's stop event, so `stop()` ends an idle wait immediately.
     """
 
     def __init__(
@@ -107,6 +120,8 @@ class Worker:
         queue: str = "default",
         idle_wait: float = 0.5,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        backoff: Backoff = DEFAULT_BACKOFF,
+        rng: random.Random | None = None,
         clock: Callable[[], datetime] = _utc_now,
         wait: Callable[[float], object] | None = None,
     ) -> None:
@@ -120,6 +135,8 @@ class Worker:
         self.queue = queue
         self.idle_wait = idle_wait
         self.visibility_timeout = visibility_timeout
+        self.backoff = backoff
+        self._rng = rng
         self._clock = clock
         self._stopping = threading.Event()
         self._wait = wait if wait is not None else self._stopping.wait
@@ -143,7 +160,9 @@ class Worker:
     def run_once(self) -> bool:
         """Claim one due job and run it to completion. Returns False if none was claimed.
 
-        Exceptions from the handler are recorded with `fail`. If `ack` or
+        Exceptions from the handler are recorded with `fail`, with a `retry_at`
+        from the task's backoff policy (else the worker's default), so the job
+        is not claimable again before then. If `ack` or
         `fail` raises `ClaimLostError` (D013), the claim was lost while the
         handler ran (the job was reaped, or claimed again since); the result
         is logged and dropped, since the job's state now belongs to whoever
@@ -183,12 +202,17 @@ class Worker:
 
         outcome: Outcome
         lost_reason: str | None = None
+        retry_at: datetime | None = None
         try:
             if error is None:
                 self.backend.ack(job)
                 outcome = "succeeded"
             else:
-                failed = self.backend.fail(job, error)
+                policy = self.registry.backoff_for(job.task)
+                if policy is None:
+                    policy = self.backoff
+                retry_at = policy.retry_at(job.attempts, now=self._clock(), rng=self._rng)
+                failed = self.backend.fail(job, error, retry_at=retry_at)
                 outcome = "dead" if failed.status is JobStatus.DEAD else "retrying"
         except ClaimLostError as e:
             outcome = "claim_lost"
@@ -204,6 +228,8 @@ class Worker:
         }
         if error is not None:
             extra["error"] = error
+        if outcome == "retrying" and retry_at is not None:
+            extra["retry_at"] = retry_at.isoformat()
         if lost_reason is not None:
             extra["claim_lost_reason"] = lost_reason
         logger.log(
