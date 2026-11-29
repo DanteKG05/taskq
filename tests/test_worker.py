@@ -631,6 +631,30 @@ def test_a_job_that_succeeds_is_not_delayed(backend: Backend) -> None:
     assert _stored(backend, job.id).run_at == run_at
 
 
-def test_the_default_policy_is_the_libraries_default() -> None:
-    # D018: the worker's default only spreads retries out; it is not tuned to ride out outages.
-    assert Worker(InMemoryBackend(), TaskRegistry()).backoff == Backoff()
+def test_the_default_policy_only_spreads_retries_out() -> None:
+    # D018: the default (Backoff(): 1 s base, 10 min cap) is not tuned to ride out
+    # outages. With the default max_attempts=3 a job is dead within 3 s.
+    policy = Worker(InMemoryBackend(), TaskRegistry()).backoff
+    waits = Job(task="t").max_attempts - 1
+    assert sum((policy.ceiling(n) for n in range(1, waits + 1)), timedelta(0)) <= timedelta(
+        seconds=3
+    )
+
+
+def test_the_delay_is_measured_from_when_the_attempt_ends(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    clock = _Clock(now)
+    seed = 7
+    expected_delay = DEFAULT_BACKOFF.delay(1, rng=random.Random(seed))
+    registry = TaskRegistry()
+
+    def slow_failure(job: Job) -> None:
+        clock.now += timedelta(minutes=5)  # the handler takes five minutes, then fails
+        raise RuntimeError("down")
+
+    registry.register("slow", slow_failure)
+    job = backend.enqueue(Job(task="slow", run_at=now - timedelta(minutes=1)))
+
+    assert Worker(backend, registry, rng=random.Random(seed), clock=clock).run_once() is True
+
+    assert _stored(backend, job.id).run_at == now + timedelta(minutes=5) + expected_delay

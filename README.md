@@ -138,7 +138,7 @@ backend.enqueue(Job(task="sync_crm", payload={"id": 7}, max_attempts=6))
 worker = Worker(backend, registry, backoff=Backoff(base=timedelta(seconds=5)))
 ```
 
-The log record for a retried attempt has a `retry_at` field with the time the job is next due. Jobs whose task has no registered handler use the worker's default policy.
+The log record for a retried attempt has a `retry_at` field with the time the job is next due (a record for a job that went dead has none). Jobs whose task has no registered handler use the worker's default policy.
 
 You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 
@@ -148,7 +148,7 @@ You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 # each job goes to one caller. The claim expires after visibility_timeout.
 claimed = backend.claim("default", visibility_timeout=timedelta(minutes=10))
 # Finish it with ack() or fail(), passing the job claim() returned. `Worker`
-# does this for you, with a backoff per task (see Retries below). Both raise
+# does this for you, with a backoff per task (see Retries above). Both raise
 # ClaimLostError if the claim expired and the job was reaped.
 if claimed is not None:
     try:

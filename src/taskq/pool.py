@@ -51,7 +51,8 @@ class WorkerPool:
     queue: `reap()` requeues expired claims in every queue (D013). `visibility_timeout`
     is passed to every claim, so it must exceed the longest normal handler run time
     (D013). `backoff` is every worker's default retry policy and `rng` the generator they
-    all draw its jitter from (D018).
+    all draw its jitter from (D018). The workers share one generator, so a seeded
+    pool's delays depend on thread timing; seed a single `Worker` for reproducibility.
     `shutdown_timeout` bounds how long `run()` waits for running jobs after
     `stop()`.
 

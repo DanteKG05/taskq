@@ -29,7 +29,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError
-from taskq.job import JobStatus
+from taskq.job import Job, JobStatus
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
 
@@ -157,6 +157,11 @@ class Worker:
                 self._wait(self.idle_wait)
         logger.info("worker stopped", extra={"queue": self.queue})
 
+    def _policy_for(self, job: Job) -> Backoff:
+        """The task's own retry policy, else the worker's default (also for unknown tasks)."""
+        policy = self.registry.backoff_for(job.task)
+        return policy if policy is not None else self.backoff
+
     def run_once(self) -> bool:
         """Claim one due job and run it to completion. Returns False if none was claimed.
 
@@ -203,15 +208,17 @@ class Worker:
         outcome: Outcome
         lost_reason: str | None = None
         retry_at: datetime | None = None
+        if error is not None:
+            # Read the clock now, after the handler ran, so a slow handler does not
+            # eat into the delay. Nothing here can lose the claim; only ack/fail can.
+            retry_at = self._policy_for(job).retry_at(
+                job.attempts, now=self._clock(), rng=self._rng
+            )
         try:
             if error is None:
                 self.backend.ack(job)
                 outcome = "succeeded"
             else:
-                policy = self.registry.backoff_for(job.task)
-                if policy is None:
-                    policy = self.backoff
-                retry_at = policy.retry_at(job.attempts, now=self._clock(), rng=self._rng)
                 failed = self.backend.fail(job, error, retry_at=retry_at)
                 outcome = "dead" if failed.status is JobStatus.DEAD else "retrying"
         except ClaimLostError as e:
