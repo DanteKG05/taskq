@@ -12,7 +12,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)).
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
-- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON.
+- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue.
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -39,7 +39,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes) |
-| `taskq.cli` | `python -m taskq`: `enqueue` and `get` commands, printing jobs as JSON (`taskq.job.job_to_dict`), and `worker`, which runs a pool until SIGINT or SIGTERM |
+| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
@@ -56,7 +56,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; dead-letter commands planned in #42)
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42)
 - [ ] M6: Per-queue rate limiting and priorities
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
@@ -192,6 +192,15 @@ python -m taskq get 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 | jq .status
 ```
 
 `--payload` must be a JSON object (default `{}`). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error or a missing `DATABASE_URL` exits 2.
+
+List the jobs that ran out of attempts and send one back to the queue, once the cause is fixed. `dead` prints a JSON array (newest first, `[]` if there are none) of every queue, or of `--queue`, at most `--limit` jobs (default 100, at least 1). `redrive` prints the re-driven job: `queued`, due at once, with `attempts` back to 0 and `last_error` kept:
+
+```bash
+python -m taskq dead --queue mail --limit 20 | jq -r '.[] | "\(.id) \(.task) \(.last_error)"'
+python -m taskq redrive 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
+```
+
+`redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything.
 
 Run a worker process from the shell. `--registry` names a `TaskRegistry` as `module:attribute`, imported from the current directory or the Python path:
 

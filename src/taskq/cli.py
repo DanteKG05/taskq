@@ -1,19 +1,22 @@
-"""Command line: enqueue a job and look one up (`python -m taskq`).
+"""Command line: enqueue, inspect and re-drive jobs, and run workers (`python -m taskq`).
 
     python -m taskq enqueue TASK [--queue Q] [--payload JSON] [--max-attempts N]
                                  [--idempotency-key K]
     python -m taskq get JOB_ID
+    python -m taskq dead [--queue Q] [--limit N]
+    python -m taskq redrive JOB_ID
     python -m taskq worker --registry MODULE:ATTR [--queue Q] [--workers N]
                            [--visibility-timeout S] [--reap-interval S]
                            [--shutdown-timeout S]
 
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
-`enqueue` and `get` print the job as JSON on stdout (`job_to_dict`). `worker`
-runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish.
+`enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
+`dead` prints a JSON array of them, newest first. `worker` runs a `WorkerPool`
+until SIGINT or SIGTERM, then lets running jobs finish.
 Exit codes: 0 success (for `worker`: shut down with every job finished); 1 the
-job does not exist, the database refused or could not be reached, or `worker`
-gave up on jobs still running at its shutdown timeout; 2 the command line or
-`DATABASE_URL` is wrong.
+job does not exist (or, for `redrive`, is not dead), the database refused or
+could not be reached, or `worker` gave up on jobs still running at its shutdown
+timeout; 2 the command line or `DATABASE_URL` is wrong.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ from typing import Any
 
 import psycopg
 
-from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
 from taskq.job import Job, job_to_dict
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
@@ -70,6 +73,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
 
+DEFAULT_DEAD_LIMIT = 100
+_MAX_LIMIT = 2**63 - 1  # Postgres bigint, the type of a LIMIT
+
+
 class _UsageError(Exception):
     """The command line or environment is wrong; main() prints it and exits 2."""
 
@@ -97,6 +104,24 @@ def _parser() -> argparse.ArgumentParser:
     get = commands.add_parser("get", help="print a job as JSON")
     get.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
     get.set_defaults(func=_get)
+
+    dead = commands.add_parser(
+        "dead", help="list dead jobs (those that ran out of attempts) as a JSON array, newest first"
+    )
+    dead.add_argument("--queue", help="only this queue (default: every queue)")
+    dead.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=DEFAULT_DEAD_LIMIT,
+        help="at most this many jobs (default: %(default)s)",
+    )
+    dead.set_defaults(func=_dead)
+
+    redrive = commands.add_parser(
+        "redrive", help="send a dead job back to the queue with fresh attempts; print it as JSON"
+    )
+    redrive.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
+    redrive.set_defaults(func=_redrive)
 
     worker = commands.add_parser(
         "worker", help="run a pool of workers until SIGINT or SIGTERM, then finish running jobs"
@@ -172,6 +197,26 @@ def _get(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dead(args: argparse.Namespace) -> int:
+    jobs = _backend().list_dead(args.queue, limit=args.limit)
+    print(json.dumps([job_to_dict(job) for job in jobs], indent=2))
+    return 0
+
+
+def _redrive(args: argparse.Namespace) -> int:
+    try:
+        job = _backend().redrive(args.job_id)
+    except KeyError:
+        print(f"error: no job {args.job_id}", file=sys.stderr)
+        return 1
+    except NotDeadError as exc:
+        # Someone else may have re-driven it, or it never died: the message has the status.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    _print_job(job)
+    return 0
+
+
 def _worker(args: argparse.Namespace) -> int:
     registry = _load_registry(args.registry)
     try:
@@ -242,6 +287,17 @@ def _non_negative_seconds(text: str) -> float:
         raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds") from None
     if not (0 <= value < math.inf):
         raise argparse.ArgumentTypeError(f"{text!r} must be a finite number of seconds >= 0")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    """argparse `type=` for an integer >= 1 that Postgres accepts as a LIMIT."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if not 1 <= value <= _MAX_LIMIT:
+        raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
     return value
 
 

@@ -67,6 +67,16 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["get"],
         ["get", "not-a-uuid"],
         ["get", str(uuid.uuid4()), "extra"],
+        ["dead", "extra"],
+        ["dead", "--limit"],
+        ["dead", "--limit", "many"],
+        ["dead", "--limit", "1.5"],
+        ["dead", "--limit", "0"],
+        ["dead", "--limit", "-1"],
+        ["dead", "--limit", str(2**63)],  # more than Postgres accepts as a LIMIT
+        ["redrive"],
+        ["redrive", "not-a-uuid"],
+        ["redrive", str(uuid.uuid4()), "extra"],
     ],
 )
 def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -118,7 +128,10 @@ def test_values_a_job_rejects_exit_2(
     assert err.startswith("error: ")
 
 
-@pytest.mark.parametrize("argv", [["enqueue", "t"], ["get", str(uuid.uuid4())]])
+@pytest.mark.parametrize(
+    "argv",
+    [["enqueue", "t"], ["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]],
+)
 @pytest.mark.parametrize("value", [None, "", "  "])
 def test_a_missing_database_url_exits_2(
     argv: list[str],
@@ -136,7 +149,12 @@ def test_a_missing_database_url_exits_2(
 
 
 @pytest.mark.parametrize(
-    "argv", [["enqueue", "report-\udcff"], ["enqueue", "t", "--queue", "\udcff"]]
+    "argv",
+    [
+        ["enqueue", "report-\udcff"],
+        ["enqueue", "t", "--queue", "\udcff"],
+        ["dead", "--queue", "\udcff"],
+    ],
 )
 def test_a_lone_surrogate_argument_exits_2(
     argv: list[str], cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
@@ -153,10 +171,11 @@ def test_an_unreachable_database_exits_1(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://localhost:1/none?connect_timeout=2")
-    code, out, err = run(capsys, "get", str(uuid.uuid4()))
-    assert (code, out) == (1, "")
-    assert err.startswith("error: database error: ")
-    assert err.count("\n") == 1
+    for argv in (["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]):
+        code, out, err = run(capsys, *argv)
+        assert (code, out) == (1, "")
+        assert err.startswith("error: database error: ")
+        assert err.count("\n") == 1
 
 
 # --- against Postgres ---
@@ -272,10 +291,130 @@ def test_an_unmigrated_database_says_to_run_the_migrations(
 ) -> None:
     with fresh_schema(database_url) as conninfo:
         monkeypatch.setenv("DATABASE_URL", conninfo)
-        for argv in (["enqueue", "t"], ["get", str(uuid.uuid4())]):
+        for argv in (
+            ["enqueue", "t"],
+            ["get", str(uuid.uuid4())],
+            ["dead"],
+            ["redrive", str(uuid.uuid4())],
+        ):
             code, out, err = run(capsys, *argv)
             assert (code, out) == (1, "")
             assert "python -m taskq.migrate" in err
+
+
+# --- dead letters: `dead` and `redrive` (D015, D019) ---
+
+
+def kill(backend: PostgresBackend, task: str, *, queue: str = "default") -> Job:
+    """Enqueue a one-attempt job and fail it, so that it ends DEAD with last_error "boom"."""
+    backend.enqueue(Job(task=task, queue=queue, max_attempts=1))
+    claimed = backend.claim(queue)
+    assert claimed is not None and claimed.task == task
+    backend.fail(claimed, "boom")
+    dead = backend.get(claimed.id)
+    assert dead is not None and dead.status is JobStatus.DEAD
+    return dead
+
+
+def run_json_list(capsys: pytest.CaptureFixture[str], *argv: str) -> list[dict[str, Any]]:
+    code, out, err = run(capsys, *argv)
+    assert (code, err) == (0, "")
+    data = json.loads(out)
+    assert isinstance(data, list)
+    return data
+
+
+def test_dead_with_no_dead_jobs_prints_an_empty_array(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.enqueue(Job(task="still-queued"))
+    assert run_json_list(capsys, "dead") == []
+
+
+def test_dead_lists_dead_jobs_newest_first_in_the_job_json_shape(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = kill(cli_db, "first")
+    second = kill(cli_db, "second", queue="mail")
+    cli_db.enqueue(Job(task="queued"))  # not dead: not listed
+    assert run_json_list(capsys, "dead") == [job_to_dict(second), job_to_dict(first)]
+
+
+def test_dead_filters_by_queue_and_applies_the_limit(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kill(cli_db, "a")
+    mail = [kill(cli_db, "m1", queue="mail"), kill(cli_db, "m2", queue="mail")]
+    kill(cli_db, "b")
+    assert [j["task"] for j in run_json_list(capsys, "dead", "--queue", "mail")] == ["m2", "m1"]
+    assert [j["task"] for j in run_json_list(capsys, "dead", "--limit", "3")] == ["b", "m2", "m1"]
+    assert [j["id"] for j in run_json_list(capsys, "dead", "--queue", "mail", "--limit", "1")] == [
+        str(mail[1].id)
+    ]
+    assert run_json_list(capsys, "dead", "--queue", "nothing-here") == []
+
+
+def test_dead_limits_to_100_by_default(
+    cli_db: PostgresBackend, jobs_conninfo: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with psycopg.connect(jobs_conninfo) as conn:
+        conn.execute(
+            "INSERT INTO taskq_jobs (id, queue, task, payload, status, attempts, max_attempts,"
+            " run_at) SELECT gen_random_uuid(), 'default', 't', '{}', 'dead', 1, 1, now()"
+            " FROM generate_series(1, 101)"
+        )
+    assert len(run_json_list(capsys, "dead")) == 100
+    assert len(run_json_list(capsys, "dead", "--limit", "101")) == 101
+
+
+def test_redrive_requeues_a_dead_job_and_a_worker_can_claim_it(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dead = kill(cli_db, "flaky")
+    assert dead.attempts == 1
+    data = run_json(capsys, "redrive", str(dead.id))
+    assert (data["id"], data["status"], data["attempts"]) == (str(dead.id), "queued", 0)
+    assert data["last_error"] == "boom"  # kept as history (D015)
+    stored = cli_db.get(dead.id)
+    assert stored is not None
+    assert data == job_to_dict(stored)
+    assert run_json_list(capsys, "dead") == []
+    claimed = cli_db.claim("default")
+    assert claimed is not None and claimed.id == dead.id
+    assert claimed.attempts == 1
+
+
+def test_redrive_reports_an_unknown_job_with_exit_1(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = uuid.uuid4()
+    code, out, err = run(capsys, "redrive", str(missing))
+    assert (code, out) == (1, "")
+    assert err == f"error: no job {missing}\n"
+
+
+def test_redrive_says_when_the_job_is_not_dead(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    running = cli_db.enqueue(Job(task="first"))
+    queued = cli_db.enqueue(Job(task="second"))
+    claimed = cli_db.claim("default")  # the oldest due job: `first`
+    assert claimed is not None and claimed.id == running.id
+    for job, status in ((running, "running"), (queued, "queued")):
+        code, out, err = run(capsys, "redrive", str(job.id))
+        assert (code, out) == (1, "")
+        assert err == f"error: job {job.id} is not dead (status is now {status})\n"
+        assert "no job" not in err  # not the message for an unknown id
+
+
+def test_redriving_a_job_twice_fails_the_second_time(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dead = kill(cli_db, "once")
+    run_json(capsys, "redrive", str(dead.id))
+    code, out, err = run(capsys, "redrive", str(dead.id))
+    assert (code, out) == (1, "")
+    assert "is not dead" in err and "no job" not in err
 
 
 def test_python_dash_m_taskq_runs_main(
