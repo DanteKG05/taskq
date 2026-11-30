@@ -71,6 +71,8 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["dead", "--limit"],
         ["dead", "--limit", "many"],
         ["dead", "--limit", "1.5"],
+        ["dead", "--limit", "1_000"],
+        ["dead", "--limit", "\uff15"],  # a full-width digit
         ["dead", "--limit", "0"],
         ["dead", "--limit", "-1"],
         ["dead", "--limit", str(2**63)],  # more than Postgres accepts as a LIMIT
@@ -167,15 +169,17 @@ def test_a_lone_surrogate_argument_exits_2(
     assert err == "error: arguments must be valid Unicode text\n"
 
 
+@pytest.mark.parametrize(
+    "argv", [["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]]
+)
 def test_an_unreachable_database_exits_1(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    argv: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://localhost:1/none?connect_timeout=2")
-    for argv in (["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]):
-        code, out, err = run(capsys, *argv)
-        assert (code, out) == (1, "")
-        assert err.startswith("error: database error: ")
-        assert err.count("\n") == 1
+    code, out, err = run(capsys, *argv)
+    assert (code, out) == (1, "")
+    assert err.startswith("error: database error: ")
+    assert err.count("\n") == 1
 
 
 # --- against Postgres ---
@@ -286,20 +290,22 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         assert conn.execute("SELECT count(*) FROM taskq_jobs").fetchone() == (0,)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [["enqueue", "t"], ["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]],
+    ids=["enqueue", "get", "dead", "redrive"],
+)
 def test_an_unmigrated_database_says_to_run_the_migrations(
-    database_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    argv: list[str],
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     with fresh_schema(database_url) as conninfo:
         monkeypatch.setenv("DATABASE_URL", conninfo)
-        for argv in (
-            ["enqueue", "t"],
-            ["get", str(uuid.uuid4())],
-            ["dead"],
-            ["redrive", str(uuid.uuid4())],
-        ):
-            code, out, err = run(capsys, *argv)
-            assert (code, out) == (1, "")
-            assert "python -m taskq.migrate" in err
+        code, out, err = run(capsys, *argv)
+        assert (code, out) == (1, "")
+        assert "python -m taskq.migrate" in err
 
 
 # --- dead letters: `dead` and `redrive` (D015, D019) ---
@@ -357,6 +363,7 @@ def test_dead_filters_by_queue_and_applies_the_limit(
 def test_dead_limits_to_100_by_default(
     cli_db: PostgresBackend, jobs_conninfo: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # Raw SQL: 101 jobs killed through claim and fail would be slow for one boundary check.
     with psycopg.connect(jobs_conninfo) as conn:
         conn.execute(
             "INSERT INTO taskq_jobs (id, queue, task, payload, status, attempts, max_attempts,"

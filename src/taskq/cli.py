@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import sys
 import threading
@@ -44,6 +45,11 @@ from taskq.job import Job, job_to_dict
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
 from taskq.registry import TaskRegistry
+
+# The default of `Backend.list_dead(limit=)`, repeated here so that `--help` can show it.
+DEAD_LIMIT_DEFAULT = 100
+# Postgres takes a LIMIT as a bigint; `list_dead` is only implemented on Postgres here.
+_MAX_LIMIT = 2**63 - 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -71,10 +77,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         # bytes that way, and psycopg cannot send it.
         print("error: arguments must be valid Unicode text", file=sys.stderr)
         return 2
-
-
-DEFAULT_DEAD_LIMIT = 100
-_MAX_LIMIT = 2**63 - 1  # Postgres bigint, the type of a LIMIT
 
 
 class _UsageError(Exception):
@@ -112,7 +114,7 @@ def _parser() -> argparse.ArgumentParser:
     dead.add_argument(
         "--limit",
         type=_positive_int,
-        default=DEFAULT_DEAD_LIMIT,
+        default=DEAD_LIMIT_DEFAULT,
         help="at most this many jobs (default: %(default)s)",
     )
     dead.set_defaults(func=_dead)
@@ -199,7 +201,7 @@ def _get(args: argparse.Namespace) -> int:
 
 def _dead(args: argparse.Namespace) -> int:
     jobs = _backend().list_dead(args.queue, limit=args.limit)
-    print(json.dumps([job_to_dict(job) for job in jobs], indent=2))
+    _print_json([job_to_dict(job) for job in jobs])
     return 0
 
 
@@ -292,9 +294,12 @@ def _non_negative_seconds(text: str) -> float:
 
 def _positive_int(text: str) -> int:
     """argparse `type=` for an integer >= 1 that Postgres accepts as a LIMIT."""
+    # int() alone would also take "1_000", " 5 " and non-ASCII digits.
+    if not re.fullmatch(r"-?[0-9]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer")
     try:
         value = int(text)
-    except ValueError:
+    except ValueError:  # more digits than int() converts
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if not 1 <= value <= _MAX_LIMIT:
         raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
@@ -359,7 +364,11 @@ def _backend() -> PostgresBackend:
 
 
 def _print_job(job: Job) -> None:
-    print(json.dumps(job_to_dict(job), indent=2))
+    _print_json(job_to_dict(job))
+
+
+def _print_json(value: object) -> None:
+    print(json.dumps(value, indent=2))
 
 
 def _first_line(text: str) -> str:

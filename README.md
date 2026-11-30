@@ -200,7 +200,7 @@ python -m taskq dead --queue mail --limit 20 | jq -r '.[] | "\(.id) \(.task) \(.
 python -m taskq redrive 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
 ```
 
-`redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything.
+`redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything. There is no option to re-drive many jobs at once (#45); loop over `dead` instead, for example `python -m taskq dead --queue mail | jq -r '.[].id' | xargs -n1 python -m taskq redrive`. A usage error exits 2, as for `get`.
 
 Run a worker process from the shell. `--registry` names a `TaskRegistry` as `module:attribute`, imported from the current directory or the Python path:
 
