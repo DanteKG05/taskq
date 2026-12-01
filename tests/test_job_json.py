@@ -39,6 +39,11 @@ def test_uuids_timestamps_and_status_are_strings() -> None:
     assert datetime.fromisoformat(data["created_at"]) == job.created_at
 
 
+def test_priority_is_a_json_number() -> None:
+    assert job_to_dict(Job(task="t"))["priority"] == 0
+    assert job_to_dict(Job(task="t", priority=-3))["priority"] == -3
+
+
 def test_absent_values_are_null() -> None:
     data = job_to_dict(Job(task="t"))
     assert data["claim_id"] is None

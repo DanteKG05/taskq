@@ -70,14 +70,16 @@ class Backend(Protocol):
         *,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
     ) -> Job | None:
-        """Atomically take the oldest due QUEUED job and mark it RUNNING.
+        """Atomically take the first due QUEUED job and mark it RUNNING.
 
-        Due means `run_at <= now`; ties on `run_at` go to the job created
-        first. Increments `attempts`. `now` defaults to the current time and
-        must be timezone-aware (ValueError otherwise). Returns None if no due
-        job is available; a backend may skip due jobs it cannot take without
-        waiting (Postgres skips row-locked ones, D009), so None does not
-        always mean the queue is empty.
+        Due means `run_at <= now`. Among due jobs the highest `priority` goes
+        first; equal priorities go to the earliest `run_at`, then to the job
+        created first (DECISIONS.md D020). A job that is not due yet never
+        blocks a due one, whatever its priority. Increments `attempts`. `now`
+        defaults to the current time and must be timezone-aware (ValueError
+        otherwise). Returns None if no due job is available; a backend may skip
+        due jobs it cannot take without waiting (Postgres skips row-locked
+        ones, D009), so None does not always mean the queue is empty.
 
         The returned job carries a new `claim_id`, which `ack`/`fail` check,
         and `locked_until = now + visibility_timeout`, after which `reap` may
@@ -232,7 +234,7 @@ class InMemoryBackend:
             ]
             if not due:
                 return None
-            job = min(due, key=lambda j: (j.run_at, j.created_at))
+            job = min(due, key=lambda j: (-j.priority, j.run_at, j.created_at))
             job.status = JobStatus.RUNNING
             job.attempts += 1
             job.claim_id = uuid.uuid4()

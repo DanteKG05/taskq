@@ -15,6 +15,9 @@ when it expires and the reaper may return the job to the queue (D013).
 A job may carry an `idempotency_key`: enqueuing another job with the same key
 in the same queue returns the job already stored instead of adding a second
 one, for as long as that job exists (D014).
+
+A job has an integer `priority` (default 0): within a queue, `claim` takes the
+highest-priority due job first (D020).
 """
 
 from __future__ import annotations
@@ -30,6 +33,11 @@ from typing import Any
 # 1020 bytes in UTF-8, so every key Job accepts fits the index (DECISIONS.md
 # D014). The migration enforces the same limit.
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
+
+# The range of `Job.priority`: a Postgres `integer`, so every backend stores the
+# same values (D020). The migration's column type enforces the same limits.
+MIN_PRIORITY = -(2**31)
+MAX_PRIORITY = 2**31 - 1
 
 
 class JobStatus(enum.StrEnum):
@@ -81,6 +89,8 @@ class Job:
     locked_until: datetime | None = None
     # At most one job per (queue, idempotency_key) exists (DECISIONS.md D014).
     idempotency_key: str | None = None
+    # Higher runs first within a queue (DECISIONS.md D020).
+    priority: int = 0
 
     def __post_init__(self) -> None:
         if not self.task:
@@ -96,6 +106,11 @@ class Job:
             _require_aware(self.locked_until, "locked_until")
         if self.idempotency_key is not None:
             _require_storable_key(self.idempotency_key)
+        # bool is an int, but Postgres would refuse True for an integer column.
+        if not isinstance(self.priority, int) or isinstance(self.priority, bool):
+            raise ValueError("priority must be an integer")
+        if not MIN_PRIORITY <= self.priority <= MAX_PRIORITY:
+            raise ValueError(f"priority must be between {MIN_PRIORITY} and {MAX_PRIORITY}")
 
 
 def _require_storable_key(key: str) -> None:
@@ -139,4 +154,5 @@ def job_to_dict(job: Job) -> dict[str, Any]:
         "claim_id": None if job.claim_id is None else str(job.claim_id),
         "locked_until": None if job.locked_until is None else job.locked_until.isoformat(),
         "idempotency_key": job.idempotency_key,
+        "priority": job.priority,
     }

@@ -12,12 +12,13 @@ own writes (D001). A job with an `idempotency_key` already used in its queue
 is not inserted again: `INSERT … ON CONFLICT DO NOTHING` skips it and
 `enqueue` returns the stored job instead (D014).
 
-`claim` takes the oldest due job in one statement, locking it with `FOR
-UPDATE SKIP LOCKED` so concurrent workers each get a different job without
-waiting on each other (D009). `ack` and `fail` finish a claimed job with one
-conditional `UPDATE … WHERE status = 'running' AND claim_id = …`, so of two
-concurrent calls on the same claim exactly one wins (D010), and a worker whose
-claim expired cannot finish a job it no longer holds. `reap` returns jobs
+`claim` takes the first due job (highest priority, then oldest) in one
+statement, locking it with `FOR UPDATE SKIP LOCKED` so concurrent workers each
+get a different job without waiting on each other (D009, D020). `ack` and
+`fail` finish a claimed job with one conditional
+`UPDATE … WHERE status = 'running' AND claim_id = …`, so of two concurrent
+calls on the same claim exactly one wins (D010), and a worker whose claim
+expired cannot finish a job it no longer holds. `reap` returns jobs
 whose claim expired to the queue (D013).
 """
 
@@ -52,14 +53,14 @@ logger = logging.getLogger(__name__)
 # _job_from_row reads it.
 _JOB_COLUMNS = (
     "id, queue, task, payload, status, attempts, max_attempts, last_error, run_at, created_at,"
-    " claim_id, locked_until, idempotency_key"
+    " claim_id, locked_until, idempotency_key, priority"
 )
 
 _VALUES = """
     VALUES
         (%(id)s, %(queue)s, %(task)s, %(payload)s, %(status)s, %(attempts)s,
          %(max_attempts)s, %(last_error)s, %(run_at)s, %(created_at)s,
-         %(claim_id)s, %(locked_until)s, %(idempotency_key)s)
+         %(claim_id)s, %(locked_until)s, %(idempotency_key)s, %(priority)s)
 """
 
 # Idempotent insert (DECISIONS.md D014). No conflict target, so every unique
@@ -105,8 +106,9 @@ _SELECT_BY_ID = f"""
 
 # One statement, so the claim is atomic without an explicit transaction
 # (DECISIONS.md D009):
-# - The subquery finds the oldest due queued job through taskq_jobs_claim_idx
-#   (its WHERE and ORDER BY match the partial index, D006) and locks it.
+# - The subquery finds the first due queued job (highest priority, then oldest)
+#   through taskq_jobs_claim_idx (its WHERE and ORDER BY match the partial
+#   index, D006, D020) and locks it.
 #   SKIP LOCKED makes it pass over rows other claims have locked instead of
 #   waiting for them, so concurrent claims each take a different job.
 # - `id = (subquery)` makes the subquery a scalar InitPlan that runs exactly
@@ -125,7 +127,7 @@ _CLAIM = f"""
         SELECT id
         FROM taskq_jobs
         WHERE queue = %(queue)s AND status = 'queued' AND run_at <= %(now)s
-        ORDER BY run_at, created_at
+        ORDER BY priority DESC, run_at, created_at
         LIMIT 1
         FOR UPDATE SKIP LOCKED
     )
@@ -500,6 +502,7 @@ def _insert_or_find(conn: psycopg.Connection[Any], job: Job) -> tuple[Job, bool]
         "claim_id": job.claim_id,
         "locked_until": job.locked_until,
         "idempotency_key": job.idempotency_key,
+        "priority": job.priority,
     }
     if conn.execute(_INSERT_UNLESS_TAKEN, params).fetchone() is not None:
         return job, True
@@ -529,4 +532,5 @@ def _job_from_row(row: dict[str, Any]) -> Job:
         claim_id=row["claim_id"],
         locked_until=None if row["locked_until"] is None else row["locked_until"].astimezone(UTC),
         idempotency_key=row["idempotency_key"],
+        priority=row["priority"],
     )
