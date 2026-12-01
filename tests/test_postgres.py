@@ -366,6 +366,8 @@ def _explain(conninfo: str, query: str, params: dict[str, Any]) -> list[dict[str
 def test_claim_query_uses_the_claim_index_without_sorting(jobs_conninfo: str) -> None:
     # The claim index (D006) is only useful if Postgres can read the oldest due
     # job straight off it: an index scan on taskq_jobs_claim_idx and no Sort.
+    # Since D020 the ORDER BY starts with `priority DESC`, so an index without
+    # the priority column would fail this test.
     t0 = datetime(2030, 1, 1, tzinfo=UTC)
     params = {"queue": "default", "now": t0, "claim_id": uuid.uuid4(), "locked_until": t0}
     nodes = _explain(jobs_conninfo, _CLAIM, params)

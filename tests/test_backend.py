@@ -1263,7 +1263,7 @@ def test_an_existing_idempotency_key_keeps_the_stored_priority(backend: Backend)
     assert again.id == first.id and again.priority == 1
 
 
-def test_concurrent_claims_take_each_job_once_and_never_go_back_up_in_priority(
+def test_concurrent_claims_take_each_job_once_and_each_thread_never_goes_back_up_in_priority(
     backend: Backend,
 ) -> None:
     # Jobs only leave the queue here, so the best job a thread can take never

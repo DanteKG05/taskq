@@ -57,7 +57,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42)
-- [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; rate limiting in #49)
+- [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; rate limiting not started, first piece is #49)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
 ## Usage (so far)
@@ -150,7 +150,7 @@ The log record for a retried attempt has a `retry_at` field with the time the jo
 You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 
 ```python
-# Take the oldest due job in a queue (it is now RUNNING), or None if no due job
+# Take the first due job in a queue, highest priority then oldest (it is now RUNNING), or None if no due job
 # is available right now. Safe to call from many threads and processes at once:
 # each job goes to one caller. The claim expires after visibility_timeout.
 claimed = backend.claim("default", visibility_timeout=timedelta(minutes=10))

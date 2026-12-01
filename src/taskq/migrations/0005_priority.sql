@@ -13,8 +13,9 @@
 -- (D006). Still partial on queued rows. The index keeps its name, so code and
 -- tests that name it need no change.
 --
--- DROP and CREATE hold a lock on taskq_jobs that blocks writes while the new
--- index is built (a migration runs in one transaction, so it cannot use
+-- ALTER TABLE takes an exclusive lock on taskq_jobs that blocks reads and
+-- writes until the migration's transaction commits, so it is held while the
+-- new index is built (a migration runs in one transaction, so it cannot use
 -- CREATE INDEX CONCURRENTLY). Apply it while workers are stopped or traffic
 -- is low. Workers running the previous release between this migration and
 -- their upgrade still claim correctly, in (run_at, created_at) order, but
