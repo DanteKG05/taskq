@@ -38,7 +38,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 |---|---|
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
-| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes) |
+| `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
@@ -57,7 +57,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42)
-- [ ] M6: Per-queue rate limiting and priorities
+- [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; rate limiting in #49)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
 ## Usage (so far)
@@ -89,6 +89,13 @@ receipt = Job(task="send_receipt", payload={"order_id": 42}, idempotency_key="re
 stored = backend.enqueue(receipt)
 if stored.id != receipt.id:
     print("already enqueued:", stored.id, stored.status)
+
+# Priorities: within a queue, a due job with a higher `priority` is claimed first
+# (default 0, negative allowed). Equal priorities run oldest first. Priority is
+# strict: a steady stream of high-priority jobs can keep lower ones waiting, so
+# put work that must always progress on its own queue.
+backend.enqueue(Job(task="send_password_reset", payload={"user": 7}, priority=10))
+backend.enqueue(Job(task="send_newsletter", payload={"issue": 12}, priority=-5))
 
 # Run jobs: register a handler per task name, then start a worker on a queue.
 from taskq import TaskRegistry, Worker

@@ -24,7 +24,13 @@ from taskq import Job, JobStatus, PostgresBackend
 from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH
 from taskq.migrate import Migration, load_migrations, main, migrate
 
-PACKAGED = ["0001_jobs", "0002_claim_expiry", "0003_idempotency_key", "0004_dead_index"]
+PACKAGED = [
+    "0001_jobs",
+    "0002_claim_expiry",
+    "0003_idempotency_key",
+    "0004_dead_index",
+    "0005_priority",
+]
 
 
 # --- loading migration files (no database needed) ---------------------------
@@ -33,7 +39,7 @@ PACKAGED = ["0001_jobs", "0002_claim_expiry", "0003_idempotency_key", "0004_dead
 def test_packaged_migrations_load_in_order() -> None:
     migrations = load_migrations()
     assert [m.name for m in migrations] == PACKAGED
-    assert [m.version for m in migrations] == [1, 2, 3, 4]
+    assert [m.version for m in migrations] == [1, 2, 3, 4, 5]
     assert b"CREATE TABLE taskq_jobs" in migrations[0].sql
 
 
@@ -177,7 +183,9 @@ def test_failed_migration_leaves_database_unchanged(conninfo: str) -> None:
         assert migrate(conn) == PACKAGED
 
 
-def test_claim_index_is_partial_on_queued_jobs(conninfo: str) -> None:
+def test_claim_index_matches_the_claim_order_and_is_partial_on_queued_jobs(
+    conninfo: str,
+) -> None:
     with psycopg.connect(conninfo) as conn:
         migrate(conn)
         row = conn.execute(
@@ -185,7 +193,7 @@ def test_claim_index_is_partial_on_queued_jobs(conninfo: str) -> None:
         ).fetchone()
     assert row is not None
     indexdef = str(row[0])
-    assert "(queue, run_at, created_at)" in indexdef
+    assert "(queue, priority DESC, run_at, created_at)" in indexdef
     assert "WHERE (status = 'queued'::text)" in indexdef
 
 
@@ -258,6 +266,23 @@ def test_jobs_claimed_before_the_claim_expiry_migration_become_reapable(conninfo
     reaped, untouched = backend.get(running), backend.get(queued)
     assert reaped is not None and reaped.status is JobStatus.QUEUED
     assert untouched is not None and untouched.locked_until is None
+
+
+def test_jobs_that_exist_before_the_priority_migration_get_priority_zero(conninfo: str) -> None:
+    old, raw = uuid.uuid4(), uuid.uuid4()
+    with psycopg.connect(conninfo) as conn:
+        migrate(conn, load_migrations()[:4])
+        conn.execute("INSERT INTO taskq_jobs (id, task) VALUES (%s, 't')", (old,))
+        conn.commit()
+        assert migrate(conn) == PACKAGED[4:]
+        # A raw INSERT that does not mention priority, as the previous release
+        # (or an application's own SQL) would write it, is a priority-0 job too.
+        conn.execute("INSERT INTO taskq_jobs (id, task) VALUES (%s, 't')", (raw,))
+        conn.commit()
+    backend = PostgresBackend(conninfo)
+    for job_id in (old, raw):
+        job = backend.get(job_id)
+        assert job is not None and job.priority == 0
 
 
 @pytest.mark.parametrize(

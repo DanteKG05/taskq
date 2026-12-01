@@ -16,7 +16,7 @@ import pytest
 
 from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus, NotDeadError
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
-from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, _now
+from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, MAX_PRIORITY, MIN_PRIORITY, _now
 
 
 def _claim(backend: Backend, queue: str = "default", **kwargs: Any) -> Job:
@@ -46,6 +46,7 @@ def test_enqueue_then_get_round_trips_every_field(backend: Backend) -> None:
         claim_id=uuid.uuid4(),
         locked_until=datetime(2030, 1, 2, 3, 9, 5, 654321, tzinfo=UTC),
         idempotency_key="resize:a.png",
+        priority=7,
     )
     assert backend.enqueue(job) is job
     assert backend.get(job.id) == job
@@ -821,6 +822,10 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
         {"task": "x", "idempotency_key": "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1)},
         {"task": "x", "idempotency_key": "a\x00b"},
         {"task": "x", "idempotency_key": "a\ud800b"},
+        {"task": "x", "priority": MAX_PRIORITY + 1},
+        {"task": "x", "priority": MIN_PRIORITY - 1},
+        {"task": "x", "priority": True},
+        {"task": "x", "priority": 1.5},
     ],
     ids=[
         "empty_task",
@@ -832,6 +837,10 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
         "too_long_idempotency_key",
         "nul_in_idempotency_key",
         "lone_surrogate_in_idempotency_key",
+        "priority_above_the_integer_range",
+        "priority_below_the_integer_range",
+        "bool_priority",
+        "float_priority",
     ],
 )
 def test_job_validation(kwargs: dict[str, object]) -> None:
@@ -1151,3 +1160,136 @@ def test_concurrent_redrive_and_claim_never_lose_or_double_a_job(backend: Backen
     if failures:
         raise failures[0]
     assert sorted(claimed) == sorted(job.id for job in jobs)
+
+
+# --- priorities (D020) ---------------------------------------------------------------
+
+
+def test_priority_defaults_to_zero() -> None:
+    assert Job(task="t").priority == 0
+
+
+@pytest.mark.parametrize("priority", [MIN_PRIORITY, -1, 0, 1, MAX_PRIORITY])
+def test_the_whole_priority_range_round_trips(backend: Backend, priority: int) -> None:
+    job = backend.enqueue(Job(task="t", priority=priority))
+    stored = backend.get(job.id)
+    assert stored is not None and stored.priority == priority
+    assert _claim(backend).priority == priority
+
+
+def test_a_higher_priority_job_beats_an_older_lower_priority_one(backend: Backend) -> None:
+    t0 = _now()
+    backend.enqueue(Job(task="old", run_at=t0 - timedelta(hours=1), created_at=t0))
+    urgent = backend.enqueue(Job(task="urgent", priority=1, run_at=t0, created_at=t0))
+    assert _claim(backend, now=t0).id == urgent.id
+
+
+def test_claims_come_out_in_descending_priority_order(backend: Backend) -> None:
+    t0 = _now()
+    # Enqueued out of order, with run_at pointing the other way, so neither
+    # insertion order nor age can produce the expected order by accident.
+    priorities = [0, 5, -3, 10, 5, 0]
+    for i, priority in enumerate(priorities):
+        backend.enqueue(Job(task=str(i), priority=priority, run_at=t0 - timedelta(seconds=i)))
+    claimed = [_claim(backend, now=t0).priority for _ in priorities]
+    assert claimed == sorted(priorities, reverse=True)
+    assert backend.claim(now=t0) is None
+
+
+def test_negative_priorities_run_after_the_default(backend: Backend) -> None:
+    t0 = _now()
+    backend.enqueue(Job(task="low", priority=-1, run_at=t0 - timedelta(hours=1)))
+    normal = backend.enqueue(Job(task="normal", run_at=t0))
+    assert _claim(backend, now=t0).id == normal.id
+
+
+def test_equal_priorities_keep_the_run_at_then_created_at_order(backend: Backend) -> None:
+    t0 = _now()
+    sec = timedelta(seconds=1)
+    # Enqueued in the reverse of the expected order.
+    third = backend.enqueue(Job(task="3", priority=2, run_at=t0, created_at=t0))
+    second = backend.enqueue(Job(task="2", priority=2, run_at=t0, created_at=t0 - sec))
+    first = backend.enqueue(Job(task="1", priority=2, run_at=t0 - sec, created_at=t0))
+    order = [_claim(backend, now=t0).id for _ in range(3)]
+    assert order == [first.id, second.id, third.id]
+
+
+def test_a_high_priority_job_that_is_not_due_does_not_block_a_due_one(backend: Backend) -> None:
+    t0 = _now()
+    backend.enqueue(Job(task="soon", priority=100, run_at=t0 + timedelta(minutes=1)))
+    due = backend.enqueue(Job(task="now", priority=0, run_at=t0))
+    assert _claim(backend, now=t0).id == due.id
+    assert backend.claim(now=t0) is None
+    # Once it is due it goes first again.
+    assert _claim(backend, now=t0 + timedelta(minutes=1)).priority == 100
+
+
+def test_priority_does_not_cross_queues(backend: Backend) -> None:
+    backend.enqueue(Job(task="vip", queue="other", priority=100))
+    mine = backend.enqueue(Job(task="mine", queue="default", priority=-100))
+    assert _claim(backend, "default").id == mine.id
+
+
+def test_a_retried_job_keeps_its_priority(backend: Backend) -> None:
+    t0 = _now()
+    job = backend.enqueue(Job(task="t", priority=4, run_at=t0))
+    backend.enqueue(Job(task="rival", priority=3, run_at=t0 - timedelta(hours=1)))
+    first = _claim(backend, now=t0)
+    assert first.id == job.id
+    backend.fail(first, "boom")
+    # Failed once, due again at once, and still ahead of the older, lower-priority rival.
+    again = _claim(backend, now=t0)
+    assert (again.id, again.priority, again.attempts) == (job.id, 4, 2)
+
+
+def test_a_reaped_job_keeps_its_priority(backend: Backend) -> None:
+    t0 = _now()
+    job = backend.enqueue(Job(task="t", priority=4, run_at=t0))
+    _claim(backend, now=t0, visibility_timeout=timedelta(seconds=1))
+    assert backend.reap(now=t0 + timedelta(seconds=1)) == 1
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.QUEUED and stored.priority == 4
+
+
+def test_a_redriven_job_keeps_its_priority(backend: Backend) -> None:
+    dead = _kill(backend, priority=9)
+    assert backend.redrive(dead.id).priority == 9
+    assert _claim(backend).priority == 9
+
+
+def test_an_existing_idempotency_key_keeps_the_stored_priority(backend: Backend) -> None:
+    first = backend.enqueue(Job(task="t", idempotency_key="k", priority=1))
+    again = backend.enqueue(Job(task="t", idempotency_key="k", priority=50))
+    assert again.id == first.id and again.priority == 1
+
+
+def test_concurrent_claims_take_each_job_once_and_never_go_back_up_in_priority(
+    backend: Backend,
+) -> None:
+    # Jobs only leave the queue here, so the best job a thread can take never
+    # gets better: a later claim in one thread must not return a higher
+    # priority than an earlier one. That holds on Postgres too, where SKIP
+    # LOCKED may hand a claim the second-best job while another claim holds
+    # the best one (D009): the best one is then RUNNING, not queued.
+    t0 = _now()
+    n_jobs, n_threads = 60, 6
+    for i in range(n_jobs):
+        backend.enqueue(Job(task=str(i), priority=i % 5, run_at=t0))
+    barrier = threading.Barrier(n_threads)
+    taken: list[list[Job]] = [[] for _ in range(n_threads)]
+
+    def work(slot: int) -> None:
+        barrier.wait()
+        while (job := backend.claim(now=t0)) is not None:
+            taken[slot].append(job)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    jobs = [j for per_thread in taken for j in per_thread]
+    assert len({j.id for j in jobs}) == len(jobs) == n_jobs
+    for per_thread in taken:
+        priorities = [j.priority for j in per_thread]
+        assert priorities == sorted(priorities, reverse=True)
