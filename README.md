@@ -43,7 +43,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
-| `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`) for per-queue rate limits: pure functions, not yet applied by `claim` |
+| `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`) for per-queue rate limits: pure functions, not yet applied by `claim` |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay) |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |

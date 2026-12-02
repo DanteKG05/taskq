@@ -5,13 +5,15 @@ from __future__ import annotations
 import math
 import random
 from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from taskq import RateLimit
-from taskq.ratelimit import MAX_BURST, refill, try_take
+from taskq.ratelimit import MAX_BURST, advance, refill, try_take
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+NEW_YORK = ZoneInfo("America/New_York")
 LIMIT = RateLimit(rate=10.0, burst=5)
 
 
@@ -27,7 +29,9 @@ def test_rate_limit_keeps_its_values() -> None:
     assert (limit.rate, limit.burst) == (0.5, 3)
 
 
-@pytest.mark.parametrize("rate", [0, 0.0, -1.0, -1, math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize(
+    "rate", [0, 0.0, -1.0, -1, math.nan, math.inf, -math.inf, 10**400, -(10**400)]
+)
 def test_rate_must_be_positive_and_finite(rate: float) -> None:
     with pytest.raises(ValueError, match="rate"):
         RateLimit(rate=rate, burst=1)
@@ -52,7 +56,7 @@ def test_burst_must_be_an_integer(burst: object) -> None:
 
 
 def test_the_smallest_and_largest_limits_are_valid() -> None:
-    RateLimit(rate=5e-324, burst=1)  # one job per ~10**300 years, but valid
+    RateLimit(rate=5e-324, burst=1)  # effectively never refills, but valid
     RateLimit(rate=1e300, burst=MAX_BURST)
 
 
@@ -99,23 +103,53 @@ def test_a_clock_that_moves_backwards_does_not_mint_tokens() -> None:
 
 
 def test_a_backwards_step_does_not_double_count_time_once_last_is_kept() -> None:
-    # The caller stores max(last, now), so the second of "5 s" is counted once:
-    # at t=10 the bucket is full of what accrued up to t=10, and the later,
-    # earlier-stamped call (t=8) adds nothing and moves nothing back.
+    # Calls stamped 10 s, 8 s and 12 s after T0, in that order. 12 s of real time
+    # passed, so the bucket gains 12 tokens, because `advance` keeps `last` at 10 s
+    # through the call stamped 8 s. Storing `now` instead moves `last` back to 8 s,
+    # and the stretch from 8 s to 10 s is then counted a second time: 14 tokens.
     limit = RateLimit(rate=1.0, burst=100)
-    tokens, last = 0.0, T0
-    for stamp in (10, 8, 12):
-        now = after(stamp)
-        tokens = refill(tokens, last, now, limit)
-        last = max(last, now)
-    assert tokens == pytest.approx(12.0)  # 12 seconds of real time, counted once
+
+    def run(keep_latest: bool) -> float:
+        tokens, last = 0.0, T0
+        for stamp in (10, 8, 12):
+            now = after(stamp)
+            tokens = refill(tokens, last, now, limit)
+            last = advance(last, now) if keep_latest else now
+        return tokens
+
+    assert run(keep_latest=True) == pytest.approx(12.0)
+    assert run(keep_latest=False) == pytest.approx(14.0)  # the bug `advance` prevents
 
 
-def test_refill_works_across_time_zones_and_dst_offsets() -> None:
+def test_refill_works_across_different_utc_offsets() -> None:
     plus9 = timezone(timedelta(hours=9))
     now = T0.astimezone(plus9) + timedelta(seconds=1)
     assert refill(0.0, T0, now, LIMIT) == pytest.approx(5.0)  # 10/s, capped at 5
     assert refill(0.0, T0, now, RateLimit(rate=2.0, burst=5)) == pytest.approx(2.0)
+
+
+def test_refill_counts_real_time_across_a_spring_forward_gap() -> None:
+    # Both datetimes carry the same ZoneInfo object, as values read back from one
+    # Postgres session do. Python subtracts such values as wall-clock readings, which
+    # would make the 60 real seconds between 01:59:30 EST and 03:00:30 EDT look like
+    # 3660 and mint an hour of tokens.
+    limit = RateLimit(rate=1.0, burst=10_000)
+    last = datetime(2026, 3, 8, 1, 59, 30, tzinfo=NEW_YORK)
+    now = datetime(2026, 3, 8, 3, 0, 30, tzinfo=NEW_YORK)
+    assert (now - last).total_seconds() == 3660  # what naive subtraction gives
+    assert refill(0.0, last, now, limit) == pytest.approx(60.0)
+
+
+def test_refill_counts_real_time_across_a_fall_back_fold() -> None:
+    # 01:30 happens twice on 2026-11-01 (EDT, then EST): one real hour apart, which
+    # naive subtraction reads as zero.
+    limit = RateLimit(rate=1.0, burst=10_000)
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=0)
+    second = datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=1)
+    assert (second - first).total_seconds() == 0  # what naive subtraction gives
+    assert refill(0.0, first, second, limit) == pytest.approx(3600.0)
+    # And the reverse order is a clock that stepped back: nothing is minted.
+    assert refill(5.0, second, first, limit) == 5.0
 
 
 def test_refill_rejects_naive_datetimes() -> None:
@@ -126,7 +160,7 @@ def test_refill_rejects_naive_datetimes() -> None:
         refill(0.0, T0, naive, LIMIT)
 
 
-@pytest.mark.parametrize("tokens", [-0.5, -1.0, math.nan, math.inf])
+@pytest.mark.parametrize("tokens", [-0.5, -1.0, math.nan, math.inf, 10**400, True, "1", None])
 def test_refill_rejects_a_bucket_that_cannot_exist(tokens: float) -> None:
     with pytest.raises(ValueError, match="tokens"):
         refill(tokens, T0, after(1), LIMIT)
@@ -153,6 +187,10 @@ def test_try_take_on_an_empty_bucket_is_refused_and_changes_nothing() -> None:
 
 def test_try_take_keeps_a_partial_token() -> None:
     assert try_take(0.999, LIMIT) == (False, 0.999)
+    # The whole-token boundary is exact: the largest float below 1 is not a token.
+    just_under_one = math.nextafter(1.0, 0.0)
+    assert try_take(just_under_one, LIMIT) == (False, just_under_one)
+    assert try_take(1.0, LIMIT) == (True, 0.0)
 
 
 def test_the_bucket_never_goes_negative() -> None:
@@ -167,10 +205,47 @@ def test_try_take_cuts_a_bucket_that_holds_more_than_burst() -> None:
     assert try_take(50.0, LIMIT) == (True, 4.0)  # capped to 5, then one taken
 
 
-@pytest.mark.parametrize("tokens", [-1.0, math.nan, math.inf])
+@pytest.mark.parametrize("tokens", [-1.0, math.nan, math.inf, 10**400, True, "1", None])
 def test_try_take_rejects_a_bucket_that_cannot_exist(tokens: float) -> None:
     with pytest.raises(ValueError, match="tokens"):
         try_take(tokens, LIMIT)
+
+
+# --- advance --------------------------------------------------------------------
+
+
+def test_advance_keeps_the_later_instant() -> None:
+    assert advance(T0, after(5)) == after(5)
+    assert advance(after(5), T0) == after(5)  # the clock stepped back: keep `last`
+    assert advance(T0, T0) == T0
+
+
+def test_advance_compares_instants_not_wall_clock_readings() -> None:
+    # Same ZoneInfo on both: 01:30 (fold=1) is an hour after 01:30 (fold=0), though
+    # the two compare equal as wall-clock readings; 03:00 EDT is only a minute after
+    # 01:59 EST on the same morning, though it reads an hour and a minute later.
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=0)
+    second = datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=1)
+    assert advance(first, second) == second.astimezone(UTC)
+    assert advance(second, first) == second.astimezone(UTC)
+    before = datetime(2026, 3, 8, 1, 59, 30, tzinfo=NEW_YORK)
+    after_gap = datetime(2026, 3, 8, 3, 0, 30, tzinfo=NEW_YORK)
+    assert advance(before, after_gap) == after_gap.astimezone(UTC)
+
+
+def test_advance_returns_utc() -> None:
+    plus9 = timezone(timedelta(hours=9))
+    result = advance(T0, T0.astimezone(plus9) + timedelta(seconds=1))
+    assert result == after(1)
+    assert result.utcoffset() == timedelta(0)
+
+
+def test_advance_rejects_naive_datetimes() -> None:
+    naive = datetime(2026, 1, 1, 12, 0, 0)
+    with pytest.raises(ValueError, match="last"):
+        advance(naive, T0)
+    with pytest.raises(ValueError, match="now"):
+        advance(T0, naive)
 
 
 # --- the two together ---------------------------------------------------------
@@ -206,26 +281,39 @@ def test_polling_faster_than_the_rate_does_not_lose_tokens() -> None:
     assert tokens == pytest.approx(refill(0.0, T0, after(2), limit))
 
 
+@pytest.mark.parametrize("zone", [UTC, NEW_YORK], ids=["utc", "new-york-spring-forward"])
 @pytest.mark.parametrize("seed", range(20))
-def test_grants_never_exceed_burst_plus_rate_times_elapsed(seed: int) -> None:
+def test_grants_never_exceed_burst_plus_rate_times_elapsed(seed: int, zone: ZoneInfo) -> None:
+    # `zone` is the time zone of the clock the bucket sees. The New York run starts
+    # two minutes before the 2026-03-08 spring-forward, so some runs cross the gap
+    # with every datetime sharing one ZoneInfo, where wall-clock arithmetic is wrong.
     rng = random.Random(seed)
     limit = RateLimit(rate=rng.choice([0.1, 1.0, 7.5, 250.0]), burst=rng.randint(1, 20))
-    tokens, last = float(limit.burst), T0
-    now = T0
+    start = datetime(2026, 3, 8, 6, 58, tzinfo=UTC)  # 01:58 in New York
+    real_now = start  # the true instant, as the random walk below moves it
+    tokens, last = float(limit.burst), start.astimezone(zone)
     granted = 0
-    for _ in range(2000):
+    checkpoints: list[tuple[datetime, int]] = []  # (last, granted) after earlier steps
+    for i in range(2000):
         # Mostly forward in uneven steps (including zero), sometimes a step back.
-        step = rng.choice([0.0, 0.0001, 0.01, 0.2, 1.0, 5.0, -0.5, -3.0])
-        now = now + timedelta(seconds=step)
+        real_now += timedelta(seconds=rng.choice([0.0, 0.0001, 0.01, 0.2, 1.0, 5.0, -0.5, -3.0]))
+        now = real_now.astimezone(zone)
         tokens = refill(tokens, last, now, limit)
-        last = max(last, now)
+        # Stored and read back in the session's zone, as a timestamptz column would be.
+        last = advance(last, now).astimezone(zone)
         for _ in range(rng.randint(0, 4)):
             ok, tokens = try_take(tokens, limit)
             granted += ok
             assert 0.0 <= tokens <= limit.burst
-        # The bound holds at every point, measured to the latest time seen.
-        elapsed = (last - T0).total_seconds()
+        # The bound holds at every point, measured to the latest time seen...
+        elapsed = (last - start).total_seconds()
         assert granted <= limit.burst + limit.rate * elapsed + 1e-6
+        # ...and for a window that starts at an earlier point, not only at the start.
+        if i % 40 == 0:
+            checkpoints.append((last, granted))
+        for window_start, granted_then in checkpoints:
+            window = (last - window_start).total_seconds()
+            assert granted - granted_then <= limit.burst + limit.rate * window + 1e-6
 
 
 def test_grants_over_a_long_run_are_close_to_the_bound_not_far_below() -> None:
