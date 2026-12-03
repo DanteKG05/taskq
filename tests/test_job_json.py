@@ -1,4 +1,4 @@
-"""`job_to_dict`: the JSON form of a job shared by the CLI and, later, the HTTP API."""
+"""`job_to_dict`: the JSON form of a job shared by the CLI and the HTTP API."""
 
 from __future__ import annotations
 

@@ -138,7 +138,7 @@ def job_to_dict(job: Job) -> dict[str, Any]:
     UUIDs and timestamps become strings (the UUID's canonical form, and ISO 8601
     with the UTC offset); the status becomes its value. Every field is always
     present, `None` where a job has no value (DECISIONS.md D016). The command
-    line prints this; the admin HTTP API can return the same shape.
+    line prints this and the admin HTTP API returns it.
     """
     return {
         "id": str(job.id),
