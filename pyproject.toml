@@ -11,7 +11,10 @@ requires-python = ">=3.12"
 dependencies = ["psycopg[binary]>=3.2,<4"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
+# The admin HTTP API (`taskq.api`, DECISIONS.md D022).
+api = ["fastapi>=0.115,<1"]
+# httpx2 is what FastAPI's test client sends requests with.
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "taskq[api]", "httpx2>=2"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/taskq"]

@@ -13,6 +13,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue.
+- **M5, HTTP API (first slice):** `taskq.api.create_app(backend)` is a read-only FastAPI app with a health check and job lookup (see [HTTP API](#http-api)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -46,7 +47,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`) for per-queue rate limits: pure functions, not yet applied by `claim` |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay) |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API: enqueue, inspect, re-drive dead jobs *(planned)* |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check and job lookup; enqueue and re-drive *(planned)* |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -57,7 +58,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42)
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; applying it in `claim` is #60)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
@@ -217,6 +218,41 @@ python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
 ```
 
 On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
+
+## HTTP API
+
+A small admin API over a backend, for looking at jobs without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
+
+```bash
+pip install -e ".[api]" uvicorn   # from a checkout of this repository
+export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+python -m taskq.migrate
+```
+
+```python
+# admin.py
+import os
+
+from taskq import PostgresBackend
+from taskq.api import create_app
+
+app = create_app(PostgresBackend(os.environ["DATABASE_URL"]))
+```
+
+```bash
+uvicorn admin:app --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/healthz       # {"status":"ok"}
+curl http://127.0.0.1:8000/jobs/3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
+```
+
+| Request | Response |
+|---|---|
+| `GET /healthz` | 200 `{"status": "ok"}`. The process is serving requests; the database is not checked. |
+| `GET /jobs/{id}` | 200 with the job, the same fields as `python -m taskq get`; 404 `{"detail": "no job <id>"}` if there is none; 422 if the id is not a UUID. |
+
+If the backend fails (for example the database is down), the response is a 500 and the cause is in the server's log. The OpenAPI schema is at `/openapi.json`; the interactive docs pages are turned off.
+
+**There is no authentication.** Anyone who can reach the API can read any job by id, including its payload and last error. Keep it on a trusted network or behind a proxy that authenticates.
 
 ## Development
 
