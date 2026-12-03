@@ -4,8 +4,9 @@
     GET /jobs/{job_id}  the job as `job_to_dict`; 404 if there is no such job,
                         422 if `job_id` is not a UUID
 
-Needs the optional `api` extra (`pip install "taskq[api]"`). `taskq` itself
-does not import this module, so the core library works without FastAPI.
+Needs the optional `api` extra (from a checkout, `pip install -e ".[api]"`).
+`taskq` itself does not import this module, so the core library works without
+FastAPI.
 
 There is no authentication: anyone who can reach the app can read any job,
 payload included. Serve it only on a trusted network, or behind something that
@@ -41,7 +42,7 @@ def create_app(backend: Backend) -> FastAPI:
         return {"status": "ok"}
 
     # Plain `def`, so FastAPI runs it on a worker thread: backend calls block.
-    @app.get("/jobs/{job_id}")
+    @app.get("/jobs/{job_id}", responses={404: {"description": "No job with this id"}})
     def get_job(job_id: uuid.UUID) -> JSONResponse:
         job = backend.get(job_id)
         if job is None:

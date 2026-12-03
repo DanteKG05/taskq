@@ -221,10 +221,12 @@ On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to
 
 ## HTTP API
 
-A small admin API over a backend, for looking at jobs without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn:
+A small admin API over a backend, for looking at jobs without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
 
 ```bash
 pip install -e ".[api]" uvicorn   # from a checkout of this repository
+export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+python -m taskq.migrate
 ```
 
 ```python

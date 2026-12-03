@@ -9,9 +9,12 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Iterator
 
+import anyio.to_thread
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
@@ -38,6 +41,34 @@ def test_healthz_answers_without_asking_the_backend() -> None:
         response = client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_healthz_answers_while_every_worker_thread_is_busy() -> None:
+    """A hung database must not take the liveness probe down with it."""
+    entered, release = threading.Event(), threading.Event()
+
+    class Hanging(InMemoryBackend):
+        def get(self, job_id: uuid.UUID) -> Job | None:
+            entered.set()
+            release.wait(10)  # bounded, so a failing run cannot hang the suite
+            return None
+
+    async def scenario() -> int:
+        # One worker thread, which the stuck lookup takes. The limiter belongs
+        # to this event loop, so other tests are unaffected.
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+        transport = httpx2.ASGITransport(app=create_app(Hanging()))
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            stuck = asyncio.create_task(client.get(f"/jobs/{uuid.uuid4()}"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                response = await asyncio.wait_for(client.get("/healthz"), 5)
+            finally:
+                release.set()
+                await stuck
+        return response.status_code
+
+    assert asyncio.run(scenario()) == 200
 
 
 def test_get_job_returns_job_to_dict(backend: Backend) -> None:
@@ -73,6 +104,9 @@ def test_get_job_shows_the_state_a_worker_left(backend: Backend) -> None:
 
         backend.fail(claimed, "boom")
         dead = client.get(f"/jobs/{job.id}").json()
+    stored = backend.get(job.id)
+    assert stored is not None
+    assert dead == job_to_dict(stored)
     assert (dead["status"], dead["last_error"], dead["claim_id"]) == ("dead", "boom", None)
 
 
@@ -126,6 +160,11 @@ def test_the_api_is_read_only(memory_client: TestClient) -> None:
         "/jobs/{job_id}": ["get"],
     }
     assert memory_client.delete(f"/jobs/{uuid.uuid4()}").status_code == 405
+
+
+def test_the_schema_lists_the_404(memory_client: TestClient) -> None:
+    schema = memory_client.get("/openapi.json").json()
+    assert "404" in schema["paths"]["/jobs/{job_id}"]["get"]["responses"]
 
 
 @pytest.mark.parametrize("path", ["/docs", "/redoc"])
