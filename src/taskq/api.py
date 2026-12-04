@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from starlette.datastructures import Headers
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -47,10 +49,10 @@ def create_app(
     requests, so it must be thread-safe, as `PostgresBackend` and
     `InMemoryBackend` are.
     """
-    if (token is None) == (not allow_unauthenticated):
+    if (token is not None) == allow_unauthenticated:  # both, or neither
         raise ValueError("pass either token=... or allow_unauthenticated=True")
     # The message must not quote the token: it may end up in a log.
-    if token is not None and not (token and all("!" <= char <= "~" for char in token)):
+    if token is not None and not re.fullmatch(r"[!-~]+", token):
         raise ValueError("token must be non-empty printable ASCII without spaces")
 
     # The interactive docs pages are off: they load their scripts from a public
@@ -64,11 +66,17 @@ def create_app(
         return {"status": "ok"}
 
     if token is not None:
+        # Picked by its handler, not by position: whatever this is goes unauthenticated.
+        health_route = next(
+            route
+            for route in app.router.routes
+            if isinstance(route, APIRoute) and route.endpoint is healthz
+        )
         # Only the digest is kept: Starlette's repr of a middleware shows its arguments.
         app.add_middleware(
             _RequireBearerToken,
             token_digest=hashlib.sha256(token.encode("ascii")).digest(),
-            public=app.router.routes[-1],  # /healthz, registered just above
+            public=health_route,
         )
 
     # Plain `def`, so FastAPI runs it on a worker thread: backend calls block.

@@ -343,7 +343,7 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 
 ## D023: Admin API authentication: a bearer token, required unless turned off
 
-**Context:** The API of D022 showed any job, payload included, to whoever could reach it, and D022 said to revisit that before any endpoint that changes data. HTTP enqueue (#66) and re-drive (#67) come next. This replaces D022's "No authentication"; the rest of D022 stands.
+**Context:** The API of D022 showed any job, payload included, to whoever could reach it, and D022 said to revisit that before any endpoint that changes data. HTTP enqueue (#66) and re-drive (#67) come next. This is that revisit: it replaces D022's "No authentication" and changes the signature D022 gave, `create_app(backend)`; the rest of D022 stands.
 **Decision:**
 - **One static token, passed by the application:** `create_app(backend, token=...)`. Clients send `Authorization: Bearer <token>`. As with the backend, `create_app` reads no environment variable; the application says where the secret comes from.
 - **Nothing configured is an error.** `create_app` needs exactly one of `token=` and `allow_unauthenticated=True`, and raises `ValueError` otherwise. An empty token, or one with anything but printable ASCII without spaces (a trailing newline from a secrets file, say), is also refused, without being quoted. So an unset or mangled secret stops the application at startup, and serving without authentication is something written in the code.
@@ -358,5 +358,5 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Generate a random token and log it:* closed and convenient, but puts a secret in the log and changes it on every restart and in every worker process.
 - *FastAPI's `HTTPBearer` as an app-wide dependency:* adds the scheme to the OpenAPI schema, but has the dependency drawbacks above, does not cover mounted apps or the schema route, and needs its own exemption for `/healthz`.
 
-**Consequences:** Breaking: `create_app(backend)` alone now raises. One shared token means no per-caller identity, scopes or audit trail, and changing it needs a restart. There is no rate limit on failed attempts, so the token should be long and random, and TLS is the deployment's job. The OpenAPI schema does not declare the scheme or the 401. Middleware an application adds to the returned app runs before this check. No new dependency. (PR #68)
+**Consequences:** Breaking: `create_app(backend)` alone now raises. One shared token means no per-caller identity, scopes or audit trail, and changing it needs a restart. There is no rate limit on failed attempts, so the token should be long and random, and TLS is the deployment's job. taskq does not log refused requests: an ASGI server's access log already records the 401 with its method and path, and a second line per attempt would give an unauthenticated caller another way to fill the logs. The OpenAPI schema does not declare the scheme or the 401. Middleware an application adds to the returned app runs before this check. No new dependency. (PR #68)
 

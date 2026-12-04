@@ -10,8 +10,8 @@ import uuid
 
 import pytest
 from fastapi import FastAPI, WebSocket
-from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 from starlette.websockets import WebSocketDisconnect
 
 from taskq import Backend, InMemoryBackend, Job
@@ -119,12 +119,13 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
     """Covers routes that `create_app` gains later: each is requested without credentials."""
     backend = _RecordingBackend()
     app = create_app(backend, token=TOKEN)
-    operations = [
-        (method, re.sub(r"\{[^}]*\}", str(uuid.uuid4()), route.path))
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        for method in sorted(route.methods)
-    ]
+    operations: list[tuple[str, str]] = []
+    for route in app.routes:
+        # A websocket route or a mount cannot be tried with a plain request, so
+        # fail rather than skip it: whoever adds one extends this test.
+        assert isinstance(route, Route), f"not covered by this test: {route!r}"
+        path = re.sub(r"\{[^}]*\}", str(uuid.uuid4()), route.path)
+        operations += [(method, path) for method in sorted(route.methods or ())]
     operations += [
         (method.upper(), re.sub(r"\{[^}]*\}", str(uuid.uuid4()), path))
         for path, methods in app.openapi()["paths"].items()
@@ -138,6 +139,7 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
             for method, path in operations
             if client.request(method, path).status_code != 401
         }
+    assert ("GET", "/openapi.json") in operations
     assert public == {("GET", "/healthz")}
     assert backend.lookups == 0
 

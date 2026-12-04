@@ -244,10 +244,11 @@ app = create_app(
 
 ```bash
 export TASKQ_API_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+echo "$TASKQ_API_TOKEN"   # clients need this value
 uvicorn admin:app --host 127.0.0.1 --port 8000
 ```
 
-Then, from a shell that has the same `TASKQ_API_TOKEN`:
+Then, in another shell, set `TASKQ_API_TOKEN` to the printed value and:
 
 ```bash
 curl http://127.0.0.1:8000/healthz       # {"status":"ok"}, no token needed
@@ -266,9 +267,9 @@ If the backend fails (for example the database is down), the response is a 500 a
 
 Every request except `GET /healthz` must send `Authorization: Bearer <token>` with the token given to `create_app`; anything else gets 401 `{"detail": "missing or invalid bearer token"}` without the backend being asked, whether or not the path exists. The check runs before routing, so routes you add to the returned app are covered too.
 
-`create_app` needs either `token=` (printable ASCII, no spaces; use a long random one) or `allow_unauthenticated=True`, and raises `ValueError` without one, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: whoever can reaches every job, including its payload and last error.
+`create_app` needs exactly one of `token=` (printable ASCII, no spaces; use a long random one) and `allow_unauthenticated=True`, and raises `ValueError` otherwise, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: anyone who does can read every job, including its payload and last error.
 
-The one token grants everything the API can do. It is sent with each request, so use HTTPS (for example from a reverse proxy) whenever traffic leaves the machine. To change it, restart the application with the new value. taskq does not limit or log failed attempts.
+The one token grants everything the API can do. It is sent with each request, so use HTTPS (for example from a reverse proxy) whenever traffic leaves the machine. To change it, restart the application with the new value. taskq does not limit or log failed attempts; your ASGI server's access log, if on, shows the 401s.
 
 ## Development
 
