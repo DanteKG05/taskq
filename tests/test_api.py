@@ -25,7 +25,7 @@ from taskq.job import job_to_dict
 
 @pytest.fixture
 def memory_client() -> Iterator[TestClient]:
-    with TestClient(create_app(InMemoryBackend())) as client:
+    with TestClient(create_app(InMemoryBackend(), allow_unauthenticated=True)) as client:
         yield client
 
 
@@ -37,7 +37,7 @@ class _UnreachableBackend(InMemoryBackend):
 
 
 def test_healthz_answers_without_asking_the_backend() -> None:
-    with TestClient(create_app(_UnreachableBackend())) as client:
+    with TestClient(create_app(_UnreachableBackend(), allow_unauthenticated=True)) as client:
         response = client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
@@ -57,7 +57,7 @@ def test_healthz_answers_while_every_worker_thread_is_busy() -> None:
         # One worker thread, which the stuck lookup takes. The limiter belongs
         # to this event loop, so other tests are unaffected.
         anyio.to_thread.current_default_thread_limiter().total_tokens = 1
-        transport = httpx2.ASGITransport(app=create_app(Hanging()))
+        transport = httpx2.ASGITransport(app=create_app(Hanging(), allow_unauthenticated=True))
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             stuck = asyncio.create_task(client.get(f"/jobs/{uuid.uuid4()}"))
             try:
@@ -82,7 +82,7 @@ def test_get_job_returns_job_to_dict(backend: Backend) -> None:
             priority=-3,
         )
     )
-    with TestClient(create_app(backend)) as client:
+    with TestClient(create_app(backend, allow_unauthenticated=True)) as client:
         response = client.get(f"/jobs/{job.id}")
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/json"
@@ -95,7 +95,7 @@ def test_get_job_returns_job_to_dict(backend: Backend) -> None:
 def test_get_job_shows_the_state_a_worker_left(backend: Backend) -> None:
     """A claimed job has its claim; a failed one its error. Read afresh per request."""
     job = backend.enqueue(Job(task="t", max_attempts=1))
-    with TestClient(create_app(backend)) as client:
+    with TestClient(create_app(backend, allow_unauthenticated=True)) as client:
         claimed = backend.claim()
         assert claimed is not None
         running = client.get(f"/jobs/{job.id}").json()
@@ -112,7 +112,7 @@ def test_get_job_shows_the_state_a_worker_left(backend: Backend) -> None:
 
 def test_unknown_job_is_404_with_a_json_error(backend: Backend) -> None:
     missing = uuid.uuid4()
-    with TestClient(create_app(backend)) as client:
+    with TestClient(create_app(backend, allow_unauthenticated=True)) as client:
         response = client.get(f"/jobs/{missing}")
     assert response.status_code == 404
     assert response.json() == {"detail": f"no job {missing}"}
@@ -120,14 +120,14 @@ def test_unknown_job_is_404_with_a_json_error(backend: Backend) -> None:
 
 @pytest.mark.parametrize("job_id", ["42", "not-a-uuid", str(uuid.uuid4())[:-1]])
 def test_malformed_job_id_is_422_and_never_reaches_the_backend(job_id: str) -> None:
-    with TestClient(create_app(_UnreachableBackend())) as client:
+    with TestClient(create_app(_UnreachableBackend(), allow_unauthenticated=True)) as client:
         response = client.get(f"/jobs/{job_id}")
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"] == ["path", "job_id"]
 
 
 def test_backend_failure_is_a_500_that_does_not_leak_the_error() -> None:
-    app = create_app(_UnreachableBackend())
+    app = create_app(_UnreachableBackend(), allow_unauthenticated=True)
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.get(f"/jobs/{uuid.uuid4()}")
     assert response.status_code == 500
@@ -148,7 +148,7 @@ def test_backend_is_called_off_the_event_loop() -> None:
                 on_event_loop.append(True)
             return None
 
-    with TestClient(create_app(Probe())) as client:
+    with TestClient(create_app(Probe(), allow_unauthenticated=True)) as client:
         client.get(f"/jobs/{uuid.uuid4()}")
     assert on_event_loop == [False]
 
