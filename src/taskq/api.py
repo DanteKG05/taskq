@@ -49,7 +49,7 @@ def create_app(
     requests, so it must be thread-safe, as `PostgresBackend` and
     `InMemoryBackend` are.
     """
-    if (token is not None) == allow_unauthenticated:  # both, or neither
+    if (token is None) != (allow_unauthenticated is True):  # both, or neither
         raise ValueError("pass either token=... or allow_unauthenticated=True")
     # The message must not quote the token: it may end up in a log.
     if token is not None and not re.fullmatch(r"[!-~]+", token):

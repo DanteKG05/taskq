@@ -242,7 +242,10 @@ def test_neither_the_token_nor_a_wrong_guess_is_logged(caplog: pytest.LogCapture
     assert TOKEN not in repr(app.user_middleware)
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"token": None}, {"allow_unauthenticated": False}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"token": None}, {"allow_unauthenticated": False}, {"allow_unauthenticated": None}],
+)
 def test_without_a_token_or_an_explicit_opt_out_there_is_no_app(
     kwargs: dict[str, object],
 ) -> None:
