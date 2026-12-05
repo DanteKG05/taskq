@@ -360,3 +360,24 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 
 **Consequences:** Breaking: `create_app(backend)` alone now raises. One shared token means no per-caller identity, scopes or audit trail, and changing it needs a restart. There is no rate limit on failed attempts, so the token should be long and random, and TLS is the deployment's job. taskq does not log refused requests: an ASGI server's access log already records the 401 with its method and path, and a second line per attempt would give an unauthenticated caller another way to fill the logs. The OpenAPI schema does not declare the scheme or the 401. Middleware an application adds to the returned app runs before this check. No new dependency. (PR #68)
 
+## D024: Enqueue over HTTP: `POST /jobs`
+
+**Context:** M5 (#66). The admin API could look a job up but not create one. D023 put authentication in front of every route first. An enqueue body is untrusted JSON, and both `Job` and the in-memory backend accept values that Postgres refuses (#20, #38).
+**Decision:**
+- **`POST /jobs`** takes `task` and optionally `queue`, `payload`, `max_attempts`, `priority` and `idempotency_key`, with `Job`'s defaults, and returns `job_to_dict` of what `backend.enqueue` returned. The other fields of a job are the queue's business, so sending one is an error.
+- **201 for a new job, 200 for a taken idempotency key.** The 200 body is the stored job, unchanged. As in D014 and the CLI (D016), a reused key is a success, not an error, because a retrying client is what the key is for; the status code says what the CLI says on stderr. The route tells the two apart by `stored.id != job.id` (D014).
+- **The request model is strict and closed** (Pydantic `strict=True`, `extra="forbid"`): no `"3"` for 3 or `true` for 1, and a misspelled `priorty` is refused rather than ignored.
+- **Everything refused is a 422 that stores nothing**, in the shape `{"detail": [{"type", "loc", "msg"}]}`. Besides what `Job` rejects, the API refuses what only Postgres would: NUL or lone surrogates in `task`, `queue` or any payload string; NaN and Infinity (including `1e999`); `max_attempts` above a Postgres `integer`; a queue over 255 characters, since the queue is part of two btree indexes with a limit of about 2.7 kB per entry; and a payload nested more than 100 deep, which could otherwise be stored and then fail to serialize in a response. The checks are the same for every backend.
+- **A 422 no longer quotes the input.** FastAPI's default does, and a NaN or lone surrogate there cannot be encoded, turning the 422 into a 500. This applies to every route, including the malformed id of `GET /jobs/{id}`.
+- **A body must be declared as JSON.** The `api` extra now needs `fastapi>=0.132` (D022 said 0.115): older releases read a body with no `Content-Type` as JSON, and a web page on another site can send one without a CORS preflight, which matters when `allow_unauthenticated=True` sits behind a proxy that authenticates with cookies.
+
+**Alternatives:**
+- *409 for a taken key:* turns a safe retry into an error every client must special-case, against D014. *201 both times:* the caller could not tell that its payload was dropped. *A `created` field in the body:* the body would no longer be `job_to_dict`.
+- *Put the new checks in `Job`:* the backends would then agree for the library and CLI too, which is better, but it changes what `Job` accepts for every caller; #20 and #38 track that. The text check is now a shared function in `taskq.job`, ready for them.
+- *Let Postgres refuse and map its errors to 422:* the in-memory backend would still accept the values, and telling a bad value from a database fault by exception class is fragile.
+- *Parse the body by hand* to turn undecodable bodies into 422 too: loses FastAPI's validation and the request schema in OpenAPI for a case that 400 already describes.
+- *A body size limit:* the right place is the server or proxy, which can refuse before buffering; any figure taskq picked would be arbitrary.
+- *A `Location` header:* the right URL depends on how a proxy rewrites paths; the body has the id.
+
+**Consequences:** Whoever holds the token can now enqueue any task name with any payload, so it grants running the application's handlers with chosen input, not only reading. The API does not check that a handler exists (it has no registry). A queue longer than 255 characters can still be created through the library but not over HTTP. A body that cannot be decoded at all (not UTF-8, an integer of thousands of digits, nesting of many thousands) is FastAPI's 400 `{"detail": "There was an error parsing the body"}`. There is no delayed enqueue (`run_at`) over HTTP yet. Covered by tests on both backends (every field, defaults, the taken key, eight concurrent requests with one key, the largest accepted values) and tests of each kind of refusal, the content type, authentication and a backend failure.
+

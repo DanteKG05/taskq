@@ -153,10 +153,11 @@ def test_backend_is_called_off_the_event_loop() -> None:
     assert on_event_loop == [False]
 
 
-def test_the_api_is_read_only(memory_client: TestClient) -> None:
+def test_the_api_has_these_operations_and_no_others(memory_client: TestClient) -> None:
     paths = memory_client.get("/openapi.json").json()["paths"]
     assert {path: sorted(operations) for path, operations in paths.items()} == {
         "/healthz": ["get"],
+        "/jobs": ["post"],
         "/jobs/{job_id}": ["get"],
     }
     assert memory_client.delete(f"/jobs/{uuid.uuid4()}").status_code == 405

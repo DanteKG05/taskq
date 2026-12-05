@@ -114,22 +114,27 @@ class Job:
 
 
 def _require_storable_key(key: str) -> None:
-    """Raise ValueError unless every backend can store `key` (DECISIONS.md D014).
-
-    Postgres `text` cannot hold NUL, and psycopg cannot encode a lone
-    surrogate as UTF-8; the in-memory backend would accept both, so the
-    backends would disagree about which keys work.
-    """
+    """Raise ValueError unless every backend can store `key` (DECISIONS.md D014)."""
     if not 1 <= len(key) <= MAX_IDEMPOTENCY_KEY_LENGTH:
         raise ValueError(
             f"idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters long"
         )
-    if "\x00" in key:
-        raise ValueError("idempotency_key must not contain NUL characters")
+    _require_storable_text(key, "idempotency_key")
+
+
+def _require_storable_text(text: str, name: str) -> None:
+    """Raise ValueError, calling the value `name`, unless Postgres can hold `text`.
+
+    Postgres `text` and `jsonb` cannot hold NUL, and psycopg cannot encode a
+    lone surrogate as UTF-8; the in-memory backend would accept both, so the
+    backends would disagree about which values work.
+    """
+    if "\x00" in text:
+        raise ValueError(f"{name} must not contain NUL characters")
     try:
-        key.encode("utf-8")
+        text.encode("utf-8")
     except UnicodeEncodeError:
-        raise ValueError("idempotency_key must be valid Unicode text") from None
+        raise ValueError(f"{name} must be valid Unicode text") from None
 
 
 def job_to_dict(job: Job) -> dict[str, Any]:

@@ -148,8 +148,8 @@ def test_a_route_added_later_is_protected_by_default() -> None:
     app = create_app(InMemoryBackend(), token=TOKEN)
     calls: list[str] = []
 
-    @app.post("/jobs")
-    def add_job() -> None:
+    @app.post("/later")
+    def added_later() -> None:
         calls.append("called")
 
     other = FastAPI()
@@ -161,15 +161,15 @@ def test_a_route_added_later_is_protected_by_default() -> None:
     app.mount("/mounted", other)
 
     with TestClient(app) as client:
-        assert client.post("/jobs").status_code == 401
+        assert client.post("/later").status_code == 401
         # Refused before the body is looked at, so not a 4xx about its content.
         bad_body = client.post(
-            "/jobs", content=b"{not json", headers={"Content-Type": "application/json"}
+            "/later", content=b"{not json", headers={"Content-Type": "application/json"}
         )
         assert bad_body.status_code == 401
         assert client.get("/mounted/stats").status_code == 401
         assert calls == []
-        assert client.post("/jobs", headers=AUTH).status_code == 200
+        assert client.post("/later", headers=AUTH).status_code == 200
         assert client.get("/mounted/stats", headers=AUTH).status_code == 200
     assert calls == ["called", "called"]
 
