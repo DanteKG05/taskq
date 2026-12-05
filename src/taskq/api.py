@@ -1,8 +1,11 @@
-"""Admin HTTP API: `create_app(backend, token=...)` returns a FastAPI app (D022, D023).
+"""Admin HTTP API: `create_app(backend, token=...)` returns a FastAPI app (D022-D024).
 
     GET /healthz        200 {"status": "ok"}: the process is serving requests
     GET /jobs/{job_id}  the job as `job_to_dict`; 404 if there is no such job,
                         422 if `job_id` is not a UUID
+    POST /jobs          enqueue a job: 201 with the new job; 200 with the stored job
+                        if its idempotency key is taken (nothing added); 422 if a
+                        job cannot be made from the body (nothing stored)
 
 Needs the optional `api` extra (from a checkout, `pip install -e ".[api]"`).
 `taskq` itself does not import this module, so the core library works without
@@ -19,31 +22,95 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
 import uuid
+from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from starlette.datastructures import Headers
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
 from taskq.backend import Backend
-from taskq.job import job_to_dict
+from taskq.job import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    MAX_PRIORITY,
+    MIN_PRIORITY,
+    Job,
+    _require_storable_text,
+    job_to_dict,
+)
+
+# Longest queue name `POST /jobs` accepts, in characters. Postgres keeps the queue
+# in two btree indexes (claim, and idempotency key), whose entries must stay under
+# about 2.7 kB: 255 characters of queue and 255 of key are at most 2040 bytes.
+MAX_QUEUE_LENGTH = 255
+
+# How deeply objects and arrays may nest in a payload, counting the payload itself.
+# Storing a job and sending it back both recurse over the payload, so without a
+# limit a deep one could be accepted and then fail with a 500.
+MAX_PAYLOAD_DEPTH = 100
+
+# The largest Postgres `integer`, the type of the `max_attempts` column.
+_MAX_POSTGRES_INTEGER = 2**31 - 1
+
+
+class EnqueueRequest(BaseModel):
+    """The body of `POST /jobs`: the fields of a `Job` that its producer chooses.
+
+    Strict, so `"3"` is not taken for 3, and closed, so a misspelled field is
+    refused instead of silently leaving its default. `Job`'s limits are repeated
+    here so that a 422 names the field and the OpenAPI schema lists them. The
+    payload's contents are checked by the route, not here.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    task: str = Field(min_length=1)
+    queue: str = Field(Job.queue, max_length=MAX_QUEUE_LENGTH)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    max_attempts: int = Field(Job.max_attempts, ge=1, le=_MAX_POSTGRES_INTEGER)
+    priority: int = Field(Job.priority, ge=MIN_PRIORITY, le=MAX_PRIORITY)
+    idempotency_key: str | None = Field(
+        Job.idempotency_key, min_length=1, max_length=MAX_IDEMPOTENCY_KEY_LENGTH
+    )
+
+    # `Job` checks the key's characters but not yet the others' (#38).
+    @field_validator("task", "queue", "idempotency_key")
+    @classmethod
+    def _storable(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None:
+            _require_storable_text(value, str(info.field_name))
+        return value
+
+    def new_job(self) -> Job:
+        """A `Job` with these fields; ValueError if `Job` refuses them."""
+        return Job(
+            task=self.task,
+            queue=self.queue,
+            payload=self.payload,
+            max_attempts=self.max_attempts,
+            priority=self.priority,
+            idempotency_key=self.idempotency_key,
+        )
 
 
 def create_app(
     backend: Backend, *, token: str | None = None, allow_unauthenticated: bool = False
 ) -> FastAPI:
-    """Return an app that serves the jobs in `backend`.
+    """Return an app that reads and enqueues the jobs in `backend`.
 
     Pass exactly one of `token`, the shared secret clients must send as a bearer
-    token, or `allow_unauthenticated=True`, which serves every job to whoever can
-    reach the app. Raises `ValueError` otherwise, or if the token is empty or has
-    characters other than printable ASCII without spaces, so that a missing or
-    mangled secret stops the application at startup.
+    token, or `allow_unauthenticated=True`, which lets whoever can reach the app
+    read every job and enqueue new ones. Raises `ValueError` otherwise, or if the
+    token is empty or has characters other than printable ASCII without spaces,
+    so that a missing or mangled secret stops the application at startup.
 
     Serve it with any ASGI server. The backend is shared by concurrent
     requests, so it must be thread-safe, as `PostgresBackend` and
@@ -89,7 +156,68 @@ def create_app(
         # instead of re-serializing it through a response model.
         return JSONResponse(job_to_dict(job))
 
+    @app.post(
+        "/jobs",
+        status_code=201,
+        responses={
+            200: {
+                "description": "The idempotency key is taken: its job; nothing was added",
+                "content": {"application/json": {"schema": {}}},
+            },
+            201: {"description": "The job was added"},
+            400: {"description": "The body could not be decoded"},
+        },
+    )
+    def enqueue_job(body: EnqueueRequest) -> JSONResponse:
+        # Not a validator on the model: this walks the whole payload, and FastAPI
+        # validates the model on the event loop.
+        try:
+            _require_storable_payload(body.payload)
+        except ValueError as exc:
+            raise _refusal(exc, "body", "payload") from None
+        try:
+            job = body.new_job()
+        except ValueError as exc:  # a rule of `Job`'s that the model does not repeat
+            raise _refusal(exc, "body") from None
+        stored = backend.enqueue(job)
+        # Another id means the key's job was returned instead (D014).
+        return JSONResponse(job_to_dict(stored), status_code=201 if stored.id == job.id else 200)
+
+    # FastAPI's own 422 includes the rejected input. NaN or a lone surrogate in it
+    # cannot be written as JSON, which would turn the 422 into a 500. This replaces
+    # the handler for every route of the app, including ones added later.
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
+
     return app
+
+
+def _refusal(exc: ValueError, *loc: str) -> RequestValidationError:
+    """The same 422 as for a body the model refuses."""
+    return RequestValidationError([{"type": "value_error", "loc": loc, "msg": str(exc)}])
+
+
+def _require_storable_payload(payload: dict[str, Any]) -> None:
+    """Raise ValueError unless `payload`, as parsed from JSON, can be stored and sent back.
+
+    The parser accepts what Postgres `jsonb` and a JSON response cannot hold: NaN,
+    Infinity (also from a number like 1e999), NUL and lone surrogates.
+    """
+    # A list of values still to check, not recursion: the client chooses the depth.
+    pending: list[tuple[object, int]] = [(payload, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, str):
+            _require_storable_text(value, "payload strings")
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("payload numbers must be finite")
+        elif isinstance(value, dict | list):
+            if depth > MAX_PAYLOAD_DEPTH:
+                raise ValueError(f"payload must not nest more than {MAX_PAYLOAD_DEPTH} deep")
+            children = [*value.keys(), *value.values()] if isinstance(value, dict) else value
+            pending.extend((child, depth + 1) for child in children)
 
 
 class _RequireBearerToken:

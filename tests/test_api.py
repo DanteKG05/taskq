@@ -123,7 +123,9 @@ def test_malformed_job_id_is_422_and_never_reaches_the_backend(job_id: str) -> N
     with TestClient(create_app(_UnreachableBackend(), allow_unauthenticated=True)) as client:
         response = client.get(f"/jobs/{job_id}")
     assert response.status_code == 422
-    assert response.json()["detail"][0]["loc"] == ["path", "job_id"]
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["path", "job_id"]
+    assert sorted(error) == ["loc", "msg", "type"]  # not the input (D024)
 
 
 def test_backend_failure_is_a_500_that_does_not_leak_the_error() -> None:
@@ -153,10 +155,11 @@ def test_backend_is_called_off_the_event_loop() -> None:
     assert on_event_loop == [False]
 
 
-def test_the_api_is_read_only(memory_client: TestClient) -> None:
+def test_the_api_has_these_operations_and_no_others(memory_client: TestClient) -> None:
     paths = memory_client.get("/openapi.json").json()["paths"]
     assert {path: sorted(operations) for path, operations in paths.items()} == {
         "/healthz": ["get"],
+        "/jobs": ["post"],
         "/jobs/{job_id}": ["get"],
     }
     assert memory_client.delete(f"/jobs/{uuid.uuid4()}").status_code == 405
