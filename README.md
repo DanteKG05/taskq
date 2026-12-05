@@ -276,7 +276,7 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/j
 | `priority` | integer | 0 | -2147483648 to 2147483647 |
 | `idempotency_key` | string or null | null | 1 to 255 characters |
 
-Values are not converted (`"3"` is not 3), unknown fields are refused, and no string may contain NUL or a lone surrogate. A 422 lists what is wrong as `{"detail": [{"type": ..., "loc": [...], "msg": ...}]}` without repeating the input, and nothing is stored. A body that cannot be decoded at all (not UTF-8, say) is a 400.
+Values are not converted (`"3"` is not 3), unknown fields are refused, and no string may contain NUL or a lone surrogate. A 422 lists what is wrong as `{"detail": [{"type": ..., "loc": [...], "msg": ...}]}` and nothing is stored. It does not include the rejected value, though `loc` names an unknown field as you sent it. A body sent without `Content-Type: application/json` (what `curl -d` does by default) is a 422 saying the input should be a valid dictionary or object. A body that cannot be decoded at all (not UTF-8, say) is a 400. This 422 shape applies to every route of the app, including ones you add.
 
 A client that may retry a request (after a timeout, for example) should send an `idempotency_key`: without one, every request adds a job. taskq does not check that a worker has a handler for `task`, and does not limit the size of a body; set that limit in the server or proxy in front of it.
 

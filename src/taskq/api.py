@@ -31,14 +31,21 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from starlette.datastructures import Headers
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
 from taskq.backend import Backend
-from taskq.job import MAX_PRIORITY, Job, _require_storable_text, job_to_dict
+from taskq.job import (
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    MAX_PRIORITY,
+    MIN_PRIORITY,
+    Job,
+    _require_storable_text,
+    job_to_dict,
+)
 
 # Longest queue name `POST /jobs` accepts, in characters. Postgres keeps the queue
 # in two btree indexes (claim, and idempotency key), whose entries must stay under
@@ -50,25 +57,48 @@ MAX_QUEUE_LENGTH = 255
 # limit a deep one could be accepted and then fail with a 500.
 MAX_PAYLOAD_DEPTH = 100
 
-# `max_attempts` is a Postgres `integer`, the same range as `priority`.
-_MAX_ATTEMPTS = MAX_PRIORITY
+# The largest Postgres `integer`, the type of the `max_attempts` column.
+_MAX_POSTGRES_INTEGER = 2**31 - 1
 
 
 class EnqueueRequest(BaseModel):
     """The body of `POST /jobs`: the fields of a `Job` that its producer chooses.
 
     Strict, so `"3"` is not taken for 3, and closed, so a misspelled field is
-    refused instead of silently leaving its default.
+    refused instead of silently leaving its default. `Job`'s limits are repeated
+    here so that a 422 names the field and the OpenAPI schema lists them. The
+    payload's contents are checked by the route, not here.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    task: str
+    task: str = Field(min_length=1)
     queue: str = Field(Job.queue, max_length=MAX_QUEUE_LENGTH)
     payload: dict[str, Any] = Field(default_factory=dict)
-    max_attempts: int = Field(Job.max_attempts, le=_MAX_ATTEMPTS)
-    priority: int = Job.priority
-    idempotency_key: str | None = Job.idempotency_key
+    max_attempts: int = Field(Job.max_attempts, ge=1, le=_MAX_POSTGRES_INTEGER)
+    priority: int = Field(Job.priority, ge=MIN_PRIORITY, le=MAX_PRIORITY)
+    idempotency_key: str | None = Field(
+        Job.idempotency_key, min_length=1, max_length=MAX_IDEMPOTENCY_KEY_LENGTH
+    )
+
+    # `Job` checks the key's characters but not yet the others' (#38).
+    @field_validator("task", "queue", "idempotency_key")
+    @classmethod
+    def _storable(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None:
+            _require_storable_text(value, str(info.field_name))
+        return value
+
+    def new_job(self) -> Job:
+        """A `Job` with these fields; ValueError if `Job` refuses them."""
+        return Job(
+            task=self.task,
+            queue=self.queue,
+            payload=self.payload,
+            max_attempts=self.max_attempts,
+            priority=self.priority,
+            idempotency_key=self.idempotency_key,
+        )
 
 
 def create_app(
@@ -130,53 +160,43 @@ def create_app(
         "/jobs",
         status_code=201,
         responses={
-            200: {"description": "The idempotency key is taken: its job; nothing was added"},
+            200: {
+                "description": "The idempotency key is taken: its job; nothing was added",
+                "content": {"application/json": {"schema": {}}},
+            },
             201: {"description": "The job was added"},
+            400: {"description": "The body could not be decoded"},
         },
     )
     def enqueue_job(body: EnqueueRequest) -> JSONResponse:
+        # Not a validator on the model: this walks the whole payload, and FastAPI
+        # validates the model on the event loop.
         try:
-            job = _new_job(body)
+            _require_storable_payload(body.payload)
         except ValueError as exc:
-            # The same 422 as for a body of the wrong shape.
-            raise RequestValidationError(
-                [{"type": "value_error", "loc": ("body",), "msg": str(exc)}]
-            ) from None
+            raise _refusal(exc, "body", "payload") from None
+        try:
+            job = body.new_job()
+        except ValueError as exc:  # a rule of `Job`'s that the model does not repeat
+            raise _refusal(exc, "body") from None
         stored = backend.enqueue(job)
         # Another id means the key's job was returned instead (D014).
         return JSONResponse(job_to_dict(stored), status_code=201 if stored.id == job.id else 200)
 
-    # FastAPI's own 422 quotes the rejected input back. NaN or a lone surrogate in
-    # it cannot be written as JSON, which would turn the 422 into a 500.
+    # FastAPI's own 422 includes the rejected input. NaN or a lone surrogate in it
+    # cannot be written as JSON, which would turn the 422 into a 500. This replaces
+    # the handler for every route of the app, including ones added later.
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
-        errors = [
-            {
-                "type": error["type"],
-                "loc": [_printable(part) for part in error["loc"]],
-                "msg": error["msg"],
-            }
-            for error in exc.errors()
-        ]
+        errors = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
         return JSONResponse({"detail": errors}, status_code=422)
 
     return app
 
 
-def _new_job(body: EnqueueRequest) -> Job:
-    """The job `body` asks for; ValueError if `Job` or Postgres would not take it."""
-    # `Job` checks idempotency_key itself; these gaps are #20 and #38.
-    _require_storable_text(body.task, "task")
-    _require_storable_text(body.queue, "queue")
-    _require_storable_payload(body.payload)
-    return Job(
-        task=body.task,
-        queue=body.queue,
-        payload=body.payload,
-        max_attempts=body.max_attempts,
-        priority=body.priority,
-        idempotency_key=body.idempotency_key,
-    )
+def _refusal(exc: ValueError, *loc: str) -> RequestValidationError:
+    """The same 422 as for a body the model refuses."""
+    return RequestValidationError([{"type": "value_error", "loc": loc, "msg": str(exc)}])
 
 
 def _require_storable_payload(payload: dict[str, Any]) -> None:
@@ -198,13 +218,6 @@ def _require_storable_payload(payload: dict[str, Any]) -> None:
                 raise ValueError(f"payload must not nest more than {MAX_PAYLOAD_DEPTH} deep")
             children = [*value.keys(), *value.values()] if isinstance(value, dict) else value
             pending.extend((child, depth + 1) for child in children)
-
-
-def _printable(part: str | int) -> str | int:
-    """A piece of an error's location, which may be a field name the client made up."""
-    if isinstance(part, int):
-        return part
-    return part.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 class _RequireBearerToken:

@@ -159,7 +159,8 @@ def test_the_largest_values_accepted_can_be_stored(backend: Backend) -> None:
                 "payload": payload,
                 "max_attempts": MAX_PRIORITY,
                 "priority": priority,
-                "idempotency_key": f"{priority}"[:8] + key[8:],
+                # A different key each time, still four bytes per character.
+                "idempotency_key": chr(0x30000 + (priority > 0)) + key[1:],
             }
             response = client.post("/jobs", json=request)
             assert response.status_code == 201
@@ -247,7 +248,47 @@ def test_a_surrogate_sent_as_raw_bytes_is_422() -> None:
     assert backend.enqueued == 0
 
 
-def test_a_422_says_where_and_why_without_quoting_the_input() -> None:
+@pytest.mark.parametrize(
+    ("fields", "name"),
+    [
+        ({"task": ""}, "task"),
+        ({"task": "a\x00b"}, "task"),
+        ({"queue": "a\x00b"}, "queue"),
+        ({"queue": "q" * (MAX_QUEUE_LENGTH + 1)}, "queue"),
+        ({"payload": {"x": "a\x00b"}}, "payload"),
+        ({"payload": _nested(MAX_PAYLOAD_DEPTH + 1)}, "payload"),
+        ({"max_attempts": 0}, "max_attempts"),
+        ({"max_attempts": MAX_PRIORITY + 1}, "max_attempts"),
+        ({"priority": MIN_PRIORITY - 1}, "priority"),
+        ({"idempotency_key": ""}, "idempotency_key"),
+        ({"idempotency_key": "a\x00b"}, "idempotency_key"),
+    ],
+)
+def test_a_422_names_the_field(fields: dict[str, Any], name: str) -> None:
+    with _client(InMemoryBackend()) as client:
+        response = client.post("/jobs", json={"task": "t"} | fields)
+    assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", name]]
+
+
+def test_a_rule_of_job_that_the_model_does_not_repeat_is_still_a_422(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(job: Job) -> None:
+        raise ValueError("a new rule")
+
+    backend = _RecordingBackend()
+    with _client(backend) as client:
+        monkeypatch.setattr(Job, "__post_init__", refuse)
+        response = client.post("/jobs", json={"task": "t"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == [
+        {"type": "value_error", "loc": ["body"], "msg": "a new rule"}
+    ]
+    assert backend.enqueued == 0
+
+
+def test_a_422_says_where_and_why_without_the_input_value() -> None:
     with _client(InMemoryBackend()) as client:
         wrong_type = client.post("/jobs", json={"task": "t", "max_attempts": "hunter2"})
         refused = client.post("/jobs", json={"task": "t", "payload": {"k": "hunter2\x00"}})
@@ -255,7 +296,7 @@ def test_a_422_says_where_and_why_without_quoting_the_input() -> None:
     assert refused.json()["detail"] == [
         {
             "type": "value_error",
-            "loc": ["body"],
+            "loc": ["body", "payload"],
             "msg": "payload strings must not contain NUL characters",
         }
     ]
@@ -335,7 +376,20 @@ def test_the_schema_describes_the_request_and_both_successes() -> None:
     with _client(InMemoryBackend()) as client:
         schema = client.get("/openapi.json").json()
     operation = schema["paths"]["/jobs"]["post"]
-    assert {"200", "201", "422"} <= set(operation["responses"])
+    assert {"200", "201", "400", "422"} <= set(operation["responses"])
     request = schema["components"]["schemas"]["EnqueueRequest"]
     assert request["required"] == ["task"]
     assert request["additionalProperties"] is False
+    fields = request["properties"]
+    assert fields["task"]["minLength"] == 1
+    assert fields["queue"]["maxLength"] == MAX_QUEUE_LENGTH
+    assert (fields["max_attempts"]["minimum"], fields["max_attempts"]["maximum"]) == (
+        1,
+        MAX_PRIORITY,
+    )
+    assert (fields["priority"]["minimum"], fields["priority"]["maximum"]) == (
+        MIN_PRIORITY,
+        MAX_PRIORITY,
+    )
+    key = fields["idempotency_key"]["anyOf"][0]
+    assert (key["minLength"], key["maxLength"]) == (1, MAX_IDEMPOTENCY_KEY_LENGTH)

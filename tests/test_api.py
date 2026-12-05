@@ -123,7 +123,9 @@ def test_malformed_job_id_is_422_and_never_reaches_the_backend(job_id: str) -> N
     with TestClient(create_app(_UnreachableBackend(), allow_unauthenticated=True)) as client:
         response = client.get(f"/jobs/{job_id}")
     assert response.status_code == 422
-    assert response.json()["detail"][0]["loc"] == ["path", "job_id"]
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["path", "job_id"]
+    assert sorted(error) == ["loc", "msg", "type"]  # not the input (D024)
 
 
 def test_backend_failure_is_a_500_that_does_not_leak_the_error() -> None:
