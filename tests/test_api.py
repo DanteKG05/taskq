@@ -160,7 +160,9 @@ def test_the_api_has_these_operations_and_no_others(memory_client: TestClient) -
     assert {path: sorted(operations) for path, operations in paths.items()} == {
         "/healthz": ["get"],
         "/jobs": ["post"],
+        "/jobs/dead": ["get"],
         "/jobs/{job_id}": ["get"],
+        "/jobs/{job_id}/redrive": ["post"],
     }
     assert memory_client.delete(f"/jobs/{uuid.uuid4()}").status_code == 405
 
