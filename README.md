@@ -13,7 +13,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue.
-- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup and enqueue behind a bearer token (see [HTTP API](#http-api)).
+- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs and re-drive behind a bearer token (see [HTTP API](#http-api)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -47,7 +47,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`) for per-queue rate limits: pure functions, not yet applied by `claim` |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay) |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, with bearer-token authentication; listing and re-driving dead jobs *(planned)* |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, with bearer-token authentication |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -58,7 +58,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66)
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; open: queue statistics in the CLI, #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; applying it in `claim` is #60)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
@@ -221,7 +221,7 @@ On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to
 
 ## HTTP API
 
-A small admin API over a backend, for looking up and enqueuing jobs without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
+A small admin API over a backend, for looking up, enqueuing and re-driving jobs without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
 
 ```bash
 pip install -e ".[api]" uvicorn   # from a checkout of this repository
@@ -257,6 +257,9 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" \
 curl -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/json" \
     -d '{"task": "send_email", "payload": {"to": "a@example.com"}, "idempotency_key": "welcome:42"}' \
     http://127.0.0.1:8000/jobs
+curl -H "Authorization: Bearer $TASKQ_API_TOKEN" "http://127.0.0.1:8000/jobs/dead?queue=mail&limit=20"
+curl -X POST -H "Authorization: Bearer $TASKQ_API_TOKEN" \
+    http://127.0.0.1:8000/jobs/3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10/redrive
 ```
 
 | Request | Response |
@@ -264,6 +267,10 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/j
 | `GET /healthz` | 200 `{"status": "ok"}`. The process is serving requests; the database is not checked. |
 | `GET /jobs/{id}` | 200 with the job, the same fields as `python -m taskq get`; 404 `{"detail": "no job <id>"}` if there is none; 422 if the id is not a UUID. |
 | `POST /jobs` | 201 with the job it added; 200 with the stored job, and nothing added, if the queue already has one with that `idempotency_key`; 422 if the body is not a valid job. |
+| `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; leave it out for every queue, an empty value names the queue `""`) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
+| `POST /jobs/{id}/redrive` | 200 with the job, now `queued`, due at once, `attempts` back to 0 and `last_error` kept; 404 `{"detail": "no job <id>"}` if there is none; 409 `{"detail": "…"}` if the job is not dead; 422 if the id is not a UUID. Takes no body. |
+
+`GET /jobs/dead` is the API's `python -m taskq dead`, and `POST /jobs/{id}/redrive` its `redrive`, with the same effect (D015). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
 
 `POST /jobs` takes a JSON object, sent with `Content-Type: application/json`:
 
@@ -286,7 +293,7 @@ If the backend fails (for example the database is down), the response is a 500 a
 
 Every request except `GET /healthz` must send `Authorization: Bearer <token>` with the token given to `create_app`; anything else gets 401 `{"detail": "missing or invalid bearer token"}` without the backend being asked, whether or not the path exists. The check runs before routing, so routes you add to the returned app are covered too.
 
-`create_app` needs exactly one of `token=` (printable ASCII, no spaces; use a long random one) and `allow_unauthenticated=True`, and raises `ValueError` otherwise, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: anyone who does can read every job, including its payload and last error, and enqueue any task with any payload for your workers to run. If that proxy authenticates browsers with cookies, it is also responsible for cross-site request protection; the API itself only refuses a body that is not declared as JSON.
+`create_app` needs exactly one of `token=` (printable ASCII, no spaces; use a long random one) and `allow_unauthenticated=True`, and raises `ValueError` otherwise, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: anyone who does can read every job, including its payload and last error, enqueue any task with any payload for your workers to run, and make dead jobs run again. If that proxy authenticates browsers with cookies, it is also responsible for cross-site request protection; the API itself only refuses a body that is not declared as JSON, which covers `POST /jobs` but not `POST /jobs/{id}/redrive`, which takes no body.
 
 The one token grants everything the API can do. It is sent with each request, so use HTTPS (for example from a reverse proxy) whenever traffic leaves the machine. To change it, restart the application with the new value. taskq does not limit or log failed attempts; your ASGI server's access log, if on, shows the 401s.
 

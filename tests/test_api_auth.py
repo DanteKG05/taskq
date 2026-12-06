@@ -7,6 +7,7 @@ import hmac
 import logging
 import re
 import uuid
+from datetime import datetime
 
 import pytest
 from fastapi import FastAPI, WebSocket
@@ -23,15 +24,23 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 class _RecordingBackend(InMemoryBackend):
-    """Counts lookups, to show that a refused request never got that far."""
+    """Counts backend reads and re-drives, to show that a refused request never got that far."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.lookups = 0
+        self.calls = 0
 
     def get(self, job_id: uuid.UUID) -> Job | None:
-        self.lookups += 1
+        self.calls += 1
         return super().get(job_id)
+
+    def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
+        self.calls += 1
+        return super().list_dead(queue, limit)
+
+    def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
+        self.calls += 1
+        return super().redrive(job_id, now=now)
 
 
 @pytest.mark.parametrize(
@@ -61,7 +70,7 @@ def test_missing_or_wrong_credentials_are_401_before_the_backend_is_called(
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
     assert response.json() == {"detail": "missing or invalid bearer token"}
-    assert backend.lookups == 0
+    assert backend.calls == 0
 
 
 def test_a_token_in_the_query_string_is_not_accepted() -> None:
@@ -106,6 +115,8 @@ def test_healthz_needs_no_credentials() -> None:
         ("GET", "/no-such-path"),
         ("GET", "/jobs/not-a-uuid"),
         ("DELETE", f"/jobs/{uuid.uuid4()}"),
+        ("GET", f"/jobs/{uuid.uuid4()}/redrive"),
+        ("POST", "/jobs/dead"),
     ],
 )
 def test_nothing_else_is_public(method: str, path: str) -> None:
@@ -133,6 +144,8 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
     ]
     assert ("GET", "/healthz") in operations
     assert any(path.startswith("/jobs/") for _, path in operations)
+    assert ("GET", "/jobs/dead") in operations
+    assert any(path.endswith("/redrive") for _, path in operations)
     with TestClient(app) as client:
         public = {
             (method, path)
@@ -141,7 +154,7 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
         }
     assert ("GET", "/openapi.json") in operations
     assert public == {("GET", "/healthz")}
-    assert backend.lookups == 0
+    assert backend.calls == 0
 
 
 def test_a_route_added_later_is_protected_by_default() -> None:

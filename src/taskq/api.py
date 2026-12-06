@@ -3,6 +3,11 @@
     GET /healthz        200 {"status": "ok"}: the process is serving requests
     GET /jobs/{job_id}  the job as `job_to_dict`; 404 if there is no such job,
                         422 if `job_id` is not a UUID
+    GET /jobs/dead      the dead jobs, newest first, as an array of `job_to_dict`
+                        (`?queue=` and `?limit=`, 1 to 1000, default 100)
+    POST /jobs/{job_id}/redrive
+                        send a dead job back to the queue with fresh attempts and
+                        return it; 404 if there is no such job, 409 if it is not dead
     POST /jobs          enqueue a job: 201 with the new job; 200 with the stored job
                         if its idempotency key is taken (nothing added); 422 if a
                         job cannot be made from the body (nothing stored)
@@ -25,9 +30,9 @@ import hmac
 import math
 import re
 import uuid
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -37,7 +42,7 @@ from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
-from taskq.backend import Backend
+from taskq.backend import Backend, NotDeadError
 from taskq.job import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     MAX_PRIORITY,
@@ -56,6 +61,11 @@ MAX_QUEUE_LENGTH = 255
 # Storing a job and sending it back both recurse over the payload, so without a
 # limit a deep one could be accepted and then fail with a 500.
 MAX_PAYLOAD_DEPTH = 100
+
+# `GET /jobs/dead` returns this many jobs unless `?limit=` says otherwise (the default
+# of `Backend.list_dead`, as for `python -m taskq dead`), and at most MAX.
+DEAD_LIMIT_DEFAULT = 100
+DEAD_LIMIT_MAX = 1000
 
 # The largest Postgres `integer`, the type of the `max_attempts` column.
 _MAX_POSTGRES_INTEGER = 2**31 - 1
@@ -104,13 +114,14 @@ class EnqueueRequest(BaseModel):
 def create_app(
     backend: Backend, *, token: str | None = None, allow_unauthenticated: bool = False
 ) -> FastAPI:
-    """Return an app that reads and enqueues the jobs in `backend`.
+    """Return an app that reads, enqueues and re-drives the jobs in `backend`.
 
     Pass exactly one of `token`, the shared secret clients must send as a bearer
     token, or `allow_unauthenticated=True`, which lets whoever can reach the app
-    read every job and enqueue new ones. Raises `ValueError` otherwise, or if the
-    token is empty or has characters other than printable ASCII without spaces,
-    so that a missing or mangled secret stops the application at startup.
+    read every job (dead ones included), enqueue new ones and re-drive dead ones.
+    Raises `ValueError` otherwise, or if the token is empty or has characters
+    other than printable ASCII without spaces, so that a missing or mangled
+    secret stops the application at startup.
 
     Serve it with any ASGI server. The backend is shared by concurrent
     requests, so it must be thread-safe, as `PostgresBackend` and
@@ -146,7 +157,25 @@ def create_app(
             public=health_route,
         )
 
-    # Plain `def`, so FastAPI runs it on a worker thread: backend calls block.
+    # The job routes are plain `def`, so FastAPI runs them on a worker thread:
+    # backend calls block.
+
+    # Declared before `/jobs/{job_id}`: routes match in order, and that one would
+    # take "dead" for a job id and answer 422. An empty `?queue=` names the queue
+    # "" (as enqueue would), it does not mean "every queue": leave the parameter out.
+    @app.get("/jobs/dead")
+    def list_dead_jobs(
+        queue: Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)] = None,
+        limit: Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)] = DEAD_LIMIT_DEFAULT,
+    ) -> JSONResponse:
+        # A NUL in the filter would reach Postgres, which cannot compare with it.
+        if queue is not None:
+            try:
+                _require_storable_text(queue, "queue")
+            except ValueError as exc:
+                raise _refusal(exc, "query", "queue") from None
+        return JSONResponse([job_to_dict(job) for job in backend.list_dead(queue, limit=limit)])
+
     @app.get("/jobs/{job_id}", responses={404: {"description": "No job with this id"}})
     def get_job(job_id: uuid.UUID) -> JSONResponse:
         job = backend.get(job_id)
@@ -182,6 +211,23 @@ def create_app(
         stored = backend.enqueue(job)
         # Another id means the key's job was returned instead (D014).
         return JSONResponse(job_to_dict(stored), status_code=201 if stored.id == job.id else 200)
+
+    @app.post(
+        "/jobs/{job_id}/redrive",
+        responses={
+            404: {"description": "No job with this id"},
+            409: {"description": "The job is not dead; nothing was changed"},
+        },
+    )
+    def redrive_job(job_id: uuid.UUID) -> JSONResponse:
+        try:
+            job = backend.redrive(job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no job {job_id}") from None
+        except NotDeadError as exc:
+            # Never dead, or another request got there first. The message names the status.
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return JSONResponse(job_to_dict(job))
 
     # FastAPI's own 422 includes the rejected input. NaN or a lone surrogate in it
     # cannot be written as JSON, which would turn the 422 into a 500. This replaces
