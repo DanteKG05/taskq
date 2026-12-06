@@ -114,13 +114,14 @@ class EnqueueRequest(BaseModel):
 def create_app(
     backend: Backend, *, token: str | None = None, allow_unauthenticated: bool = False
 ) -> FastAPI:
-    """Return an app that reads and enqueues the jobs in `backend`.
+    """Return an app that reads, enqueues and re-drives the jobs in `backend`.
 
     Pass exactly one of `token`, the shared secret clients must send as a bearer
     token, or `allow_unauthenticated=True`, which lets whoever can reach the app
-    read every job and enqueue new ones. Raises `ValueError` otherwise, or if the
-    token is empty or has characters other than printable ASCII without spaces,
-    so that a missing or mangled secret stops the application at startup.
+    read every job (dead ones included), enqueue new ones and re-drive dead ones.
+    Raises `ValueError` otherwise, or if the token is empty or has characters
+    other than printable ASCII without spaces, so that a missing or mangled
+    secret stops the application at startup.
 
     Serve it with any ASGI server. The backend is shared by concurrent
     requests, so it must be thread-safe, as `PostgresBackend` and
@@ -156,9 +157,12 @@ def create_app(
             public=health_route,
         )
 
-    # Plain `def`, so FastAPI runs it on a worker thread: backend calls block.
+    # The job routes are plain `def`, so FastAPI runs them on a worker thread:
+    # backend calls block.
+
     # Declared before `/jobs/{job_id}`: routes match in order, and that one would
-    # take "dead" for a job id and answer 422.
+    # take "dead" for a job id and answer 422. An empty `?queue=` names the queue
+    # "" (as enqueue would), it does not mean "every queue": leave the parameter out.
     @app.get("/jobs/dead")
     def list_dead_jobs(
         queue: Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)] = None,

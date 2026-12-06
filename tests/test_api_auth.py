@@ -28,18 +28,18 @@ class _RecordingBackend(InMemoryBackend):
 
     def __init__(self) -> None:
         super().__init__()
-        self.lookups = 0
+        self.calls = 0
 
     def get(self, job_id: uuid.UUID) -> Job | None:
-        self.lookups += 1
+        self.calls += 1
         return super().get(job_id)
 
     def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
-        self.lookups += 1
+        self.calls += 1
         return super().list_dead(queue, limit)
 
     def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
-        self.lookups += 1
+        self.calls += 1
         return super().redrive(job_id, now=now)
 
 
@@ -70,7 +70,7 @@ def test_missing_or_wrong_credentials_are_401_before_the_backend_is_called(
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
     assert response.json() == {"detail": "missing or invalid bearer token"}
-    assert backend.lookups == 0
+    assert backend.calls == 0
 
 
 def test_a_token_in_the_query_string_is_not_accepted() -> None:
@@ -154,7 +154,7 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
         }
     assert ("GET", "/openapi.json") in operations
     assert public == {("GET", "/healthz")}
-    assert backend.lookups == 0
+    assert backend.calls == 0
 
 
 def test_a_route_added_later_is_protected_by_default() -> None:

@@ -102,6 +102,15 @@ def test_filters_by_queue_and_applies_the_limit(backend: Backend) -> None:
         assert tasks(queue="nothing-here") == []
 
 
+def test_an_empty_queue_filter_names_the_queue_called_empty_not_every_queue(
+    backend: Backend,
+) -> None:
+    _kill(backend, "in-default")
+    with _client(backend) as client:
+        assert client.get("/jobs/dead", params={"queue": ""}).json() == []
+        assert len(client.get("/jobs/dead").json()) == 1
+
+
 def test_the_default_limit_is_the_backends(backend: Backend) -> None:
     assert inspect.signature(backend.list_dead).parameters["limit"].default == DEAD_LIMIT_DEFAULT
     for number in range(DEAD_LIMIT_DEFAULT + 1):
@@ -247,6 +256,8 @@ def test_concurrent_redrives_of_one_job_succeed_exactly_once(
         together.wait()
         return redrive(job_id, now=now)
 
+    # The app calls `backend.redrive` when a request arrives, so this reaches it; the
+    # barrier timing out would fail the test loudly if that ever stopped being so.
     monkeypatch.setattr(backend, "redrive", redrive_together)
     with _client(backend) as client, ThreadPoolExecutor(clients) as threads:
         requests = [threads.submit(client.post, f"/jobs/{dead.id}/redrive") for _ in range(clients)]

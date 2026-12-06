@@ -58,7 +58,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; queue statistics in the CLI is #55)
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; open: queue statistics in the CLI, #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; applying it in `claim` is #60)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
@@ -267,7 +267,7 @@ curl -X POST -H "Authorization: Bearer $TASKQ_API_TOKEN" \
 | `GET /healthz` | 200 `{"status": "ok"}`. The process is serving requests; the database is not checked. |
 | `GET /jobs/{id}` | 200 with the job, the same fields as `python -m taskq get`; 404 `{"detail": "no job <id>"}` if there is none; 422 if the id is not a UUID. |
 | `POST /jobs` | 201 with the job it added; 200 with the stored job, and nothing added, if the queue already has one with that `idempotency_key`; 422 if the body is not a valid job. |
-| `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; default every queue) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
+| `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; leave it out for every queue, an empty value names the queue `""`) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
 | `POST /jobs/{id}/redrive` | 200 with the job, now `queued`, due at once, `attempts` back to 0 and `last_error` kept; 404 `{"detail": "no job <id>"}` if there is none; 409 `{"detail": "…"}` if the job is not dead; 422 if the id is not a UUID. Takes no body. |
 
 `GET /jobs/dead` is the API's `python -m taskq dead`, and `POST /jobs/{id}/redrive` its `redrive`, with the same effect (D015). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
@@ -293,7 +293,7 @@ If the backend fails (for example the database is down), the response is a 500 a
 
 Every request except `GET /healthz` must send `Authorization: Bearer <token>` with the token given to `create_app`; anything else gets 401 `{"detail": "missing or invalid bearer token"}` without the backend being asked, whether or not the path exists. The check runs before routing, so routes you add to the returned app are covered too.
 
-`create_app` needs exactly one of `token=` (printable ASCII, no spaces; use a long random one) and `allow_unauthenticated=True`, and raises `ValueError` otherwise, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: anyone who does can read every job, including its payload and last error, and enqueue any task with any payload for your workers to run. If that proxy authenticates browsers with cookies, it is also responsible for cross-site request protection; the API itself only refuses a body that is not declared as JSON.
+`create_app` needs exactly one of `token=` (printable ASCII, no spaces; use a long random one) and `allow_unauthenticated=True`, and raises `ValueError` otherwise, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: anyone who does can read every job, including its payload and last error, enqueue any task with any payload for your workers to run, and make dead jobs run again. If that proxy authenticates browsers with cookies, it is also responsible for cross-site request protection; the API itself only refuses a body that is not declared as JSON, which covers `POST /jobs` but not `POST /jobs/{id}/redrive`, which takes no body.
 
 The one token grants everything the API can do. It is sent with each request, so use HTTPS (for example from a reverse proxy) whenever traffic leaves the machine. To change it, restart the application with the new value. taskq does not limit or log failed attempts; your ASGI server's access log, if on, shows the 401s.
 
