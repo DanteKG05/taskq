@@ -14,7 +14,9 @@ is not inserted again: `INSERT … ON CONFLICT DO NOTHING` skips it and
 
 `claim` takes the first due job (highest priority, then oldest) in one
 statement, locking it with `FOR UPDATE SKIP LOCKED` so concurrent workers each
-get a different job without waiting on each other (D009, D020). `ack` and
+get a different job without waiting on each other (D009, D020). On a queue
+with a rate limit it first locks the queue's token bucket row, so those claims
+take turns (D026). `ack` and
 `fail` finish a claimed job with one conditional
 `UPDATE … WHERE status = 'running' AND claim_id = …`, so of two concurrent
 calls on the same claim exactly one wins (D010), and a worker whose claim
@@ -42,6 +44,7 @@ from taskq.backend import (
     _require_limit,
 )
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
+from taskq.ratelimit import RateLimit, advance, change_limit, refill, try_take
 
 if TYPE_CHECKING:
     from taskq.backend import Backend
@@ -233,6 +236,47 @@ _SELECT_STATUS = """
     WHERE id = %s
 """
 
+# Rate limits (D026). One row per limited queue in taskq_rate_limits holds the
+# limit and the token bucket's state; the arithmetic is taskq.ratelimit's, in
+# Python, so there is one copy of it (D021, D012).
+_HAS_LIMIT = "SELECT 1 FROM taskq_rate_limits WHERE queue = %s"
+
+_SELECT_LIMIT = "SELECT rate, burst FROM taskq_rate_limits WHERE queue = %s"
+
+# Locking the bucket row is what makes a claim on a limited queue take its token
+# and its job together: claims on that queue wait here for each other, and the
+# row is always locked before any job row, so every claim takes locks in the same
+# order and cannot deadlock with another.
+_LOCK_BUCKET = """
+    SELECT rate, burst, tokens, last
+    FROM taskq_rate_limits
+    WHERE queue = %s
+    FOR UPDATE
+"""
+
+_STORE_TOKENS = """
+    UPDATE taskq_rate_limits
+    SET tokens = %(tokens)s, last = %(last)s
+    WHERE queue = %(queue)s
+"""
+
+_REPLACE_LIMIT = """
+    UPDATE taskq_rate_limits
+    SET rate = %(rate)s, burst = %(burst)s, tokens = %(tokens)s, last = %(last)s
+    WHERE queue = %(queue)s
+"""
+
+# A new limit starts with a full bucket. DO NOTHING (not DO UPDATE) because a row
+# that already exists must be locked and settled first (set_rate_limit).
+_INSERT_LIMIT = """
+    INSERT INTO taskq_rate_limits (queue, rate, burst, tokens, last)
+    VALUES (%(queue)s, %(rate)s, %(burst)s, %(burst)s, %(now)s)
+    ON CONFLICT (queue) DO NOTHING
+    RETURNING queue
+"""
+
+_DELETE_LIMIT = "DELETE FROM taskq_rate_limits WHERE queue = %s"
+
 
 class PostgresBackend:
     """Backend that stores jobs in Postgres.
@@ -335,6 +379,11 @@ class PostgresBackend:
           necessarily "queue empty".
         - `now` defaults to this process's clock, not the database's, and so
           does the claim's `locked_until` (D013).
+        - A queue without a rate limit costs one extra read, of the limits table,
+          and is otherwise a single statement. On a limited queue the claim runs
+          in a transaction that locks the queue's bucket row first, so claims on
+          that queue take turns (D026). A limit set or cleared while a claim is
+          running applies from the next claim.
         """
         now = _require_aware_now(now)
         params = {
@@ -343,8 +392,12 @@ class PostgresBackend:
             "claim_id": uuid.uuid4(),
             "locked_until": _claim_expiry(now, visibility_timeout),
         }
-        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
-            row = cur.execute(_CLAIM, params).fetchone()
+        with self._connect() as conn:
+            if conn.execute(_HAS_LIMIT, (queue,)).fetchone() is None:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    row = cur.execute(_CLAIM, params).fetchone()
+            else:
+                row = _claim_limited(conn, params)
         if row is None:
             return None
         job = _job_from_row(row)
@@ -452,6 +505,36 @@ class PostgresBackend:
         )
         return job
 
+    def set_rate_limit(
+        self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
+    ) -> None:
+        """See `Backend.set_rate_limit`. Committed before this returns.
+
+        Replacing a limit locks the queue's bucket row, so it waits for claims
+        that are running on the queue and they wait for it; each sees the
+        bucket either before the change or after it.
+        """
+        now = _require_aware_now(now)
+        with self._connect() as conn:
+            if limit is None:
+                conn.execute(_DELETE_LIMIT, (queue,))
+            else:
+                _store_limit(conn, queue, limit, now)
+        logger.info(
+            "set rate limit",
+            extra={
+                "queue": queue,
+                "rate": None if limit is None else limit.rate,
+                "burst": None if limit is None else limit.burst,
+            },
+        )
+
+    def get_rate_limit(self, queue: str) -> RateLimit | None:
+        """See `Backend.get_rate_limit`. Reads committed state."""
+        with self._connect() as conn:
+            row = conn.execute(_SELECT_LIMIT, (queue,)).fetchone()
+        return None if row is None else RateLimit(rate=row[0], burst=row[1])
+
     @staticmethod
     def _claim_lost_error(
         conn: psycopg.Connection[Any], job_id: uuid.UUID
@@ -479,6 +562,59 @@ if TYPE_CHECKING:
     # Static check that PostgresBackend implements the Backend protocol: mypy
     # rejects this line if a method's signature drifts from backend.Backend.
     _protocol_check: type[Backend] = PostgresBackend
+
+
+def _claim_limited(conn: psycopg.Connection[Any], params: dict[str, Any]) -> dict[str, Any] | None:
+    """Claim from a rate-limited queue: a token and a job together, or neither (D026).
+
+    The bucket row is locked first and stays locked until the transaction ends,
+    so concurrent claims on the queue spend tokens one at a time. The token is
+    stored only if a job was claimed: with nothing due, or the bucket empty, the
+    stored state stays as it was (`refill` computes the same bucket later, so an
+    idle poll writes nothing).
+    """
+    queue, now = params["queue"], params["now"]
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        bucket = conn.execute(_LOCK_BUCKET, (queue,)).fetchone()
+        if bucket is None:
+            # The limit was cleared since the caller looked: claim without one.
+            return cur.execute(_CLAIM, params).fetchone()
+        rate, burst, tokens, last = bucket
+        limit = RateLimit(rate=rate, burst=burst)
+        granted, tokens = try_take(refill(tokens, last, now, limit), limit)
+        if not granted:
+            return None
+        row = cur.execute(_CLAIM, params).fetchone()
+        if row is not None:
+            conn.execute(
+                _STORE_TOKENS, {"queue": queue, "tokens": tokens, "last": advance(last, now)}
+            )
+        return row
+
+
+def _store_limit(
+    conn: psycopg.Connection[Any], queue: str, limit: RateLimit, now: datetime
+) -> None:
+    """Make `limit` the queue's limit: a full bucket if it had none, else `change_limit`."""
+    while True:
+        with conn.transaction():
+            params: dict[str, Any] = {
+                "queue": queue,
+                "rate": limit.rate,
+                "burst": limit.burst,
+                "now": now,
+            }
+            bucket = conn.execute(_LOCK_BUCKET, (queue,)).fetchone()
+            if bucket is None:
+                if conn.execute(_INSERT_LIMIT, params).fetchone() is not None:
+                    return
+                # Another set_rate_limit created the row after the read above:
+                # go round again to lock it and settle against it.
+                continue
+            old = RateLimit(rate=bucket[0], burst=bucket[1])
+            tokens, last = change_limit(bucket[2], bucket[3], now, old, limit)
+            conn.execute(_REPLACE_LIMIT, {**params, "tokens": tokens, "last": last})
+            return
 
 
 def _insert_or_find(conn: psycopg.Connection[Any], job: Job) -> tuple[Job, bool]:

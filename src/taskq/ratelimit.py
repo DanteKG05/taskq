@@ -10,12 +10,14 @@ values and the functions compute the next ones.
     granted, tokens = try_take(tokens, limit)    # spend one token if there is one
     last = advance(last, now)                    # store this, never an earlier time
 
+`change_limit` gives the state to keep when a queue's limit is replaced.
+
 Everything here is pure. Time is passed in, never read, and must be timezone-aware
 (D008). Elapsed time is real time: instants are compared in UTC, never as wall-clock
 readings. Python subtracts and compares two datetimes that share one `tzinfo` (what
 psycopg returns for `timestamptz`) as naive values, which is an hour off across a DST
-change. Nothing here touches a backend: applying a limit in `claim` is a later change
-that builds on these functions.
+change. Nothing here touches a backend: the backends keep the state and call these
+functions from `claim` and `set_rate_limit` (D026).
 """
 
 from __future__ import annotations
@@ -107,6 +109,22 @@ def try_take(tokens: float, limit: RateLimit) -> tuple[bool, float]:
     if held >= 1.0:
         return True, held - 1.0
     return False, held
+
+
+def change_limit(
+    tokens: float, last: datetime, now: datetime, old: RateLimit, new: RateLimit
+) -> tuple[float, datetime]:
+    """The bucket state `(tokens, last)` to keep when `old` is replaced by `new` at `now`.
+
+    First the bucket is brought up to `now` under the limit it has been running
+    under, so time that passed before the change is credited at the old rate and
+    cap. Then it is cut down to `new.burst`. Raising a limit therefore does not
+    top the bucket up, and setting the same limit again changes nothing: only a
+    queue that has no bucket yet starts full (D021, D026). The returned `last` is
+    `advance(last, now)`.
+    """
+    settled = refill(tokens, last, now, old)
+    return min(settled, float(new.burst)), advance(last, now)
 
 
 def _require_tokens(tokens: float) -> None:

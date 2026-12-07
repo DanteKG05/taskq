@@ -30,6 +30,7 @@ PACKAGED = [
     "0003_idempotency_key",
     "0004_dead_index",
     "0005_priority",
+    "0006_rate_limits",
 ]
 
 
@@ -39,7 +40,7 @@ PACKAGED = [
 def test_packaged_migrations_load_in_order() -> None:
     migrations = load_migrations()
     assert [m.name for m in migrations] == PACKAGED
-    assert [m.version for m in migrations] == [1, 2, 3, 4, 5]
+    assert [m.version for m in migrations] == [1, 2, 3, 4, 5, 6]
     assert b"CREATE TABLE taskq_jobs" in migrations[0].sql
 
 
