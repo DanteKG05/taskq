@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from taskq import RateLimit
-from taskq.ratelimit import MAX_BURST, advance, refill, try_take
+from taskq.ratelimit import MAX_BURST, advance, change_limit, refill, try_take
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 NEW_YORK = ZoneInfo("America/New_York")
@@ -333,3 +333,39 @@ def test_grants_over_a_long_run_are_close_to_the_bound_not_far_below() -> None:
             granted += 1
     owed = limit.burst + limit.rate * 60
     assert owed - 1 <= granted <= owed + 1e-6
+
+
+# --- change_limit ---------------------------------------------------------------
+
+
+def test_change_limit_settles_at_the_old_limit_before_applying_the_new_one() -> None:
+    old, new = RateLimit(rate=1.0, burst=10), RateLimit(rate=100.0, burst=10)
+    tokens, last = change_limit(0.0, T0, after(5), old, new)
+    assert (tokens, last) == (5.0, after(5))  # not 500 capped to 10
+
+
+def test_change_limit_cuts_the_bucket_down_to_the_new_burst() -> None:
+    old, new = RateLimit(rate=1.0, burst=10), RateLimit(rate=1.0, burst=3)
+    assert change_limit(8.0, T0, T0, old, new)[0] == 3.0
+
+
+def test_change_limit_does_not_top_up_a_raised_limit() -> None:
+    old, new = RateLimit(rate=1.0, burst=2), RateLimit(rate=1.0, burst=10)
+    assert change_limit(0.5, T0, T0, old, new)[0] == 0.5
+
+
+def test_change_limit_to_the_same_limit_is_a_refill() -> None:
+    assert change_limit(1.0, T0, after(2), LIMIT, LIMIT) == (
+        refill(1.0, T0, after(2), LIMIT),
+        after(2),
+    )
+
+
+def test_change_limit_keeps_the_later_last_when_the_clock_steps_back() -> None:
+    tokens, last = change_limit(2.0, after(10), T0, LIMIT, LIMIT)
+    assert (tokens, last) == (2.0, after(10))
+
+
+def test_change_limit_rejects_naive_datetimes() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        change_limit(1.0, T0, datetime(2026, 1, 1), LIMIT, LIMIT)

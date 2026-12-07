@@ -14,6 +14,9 @@ deadlock with a concurrent reap, uses the partial reap index, and logs each
 reaped job (D013).
 Dead letters: the dead-job listing is served by the partial dead index without a
 sort, and a re-drive is logged (D015).
+Rate limits: the bucket table refuses limits RateLimit refuses, claims on a limited
+queue wait on the bucket row and other queues do not, and a claim that hands out no
+job leaves the bucket's row untouched (D026).
 """
 
 from __future__ import annotations
@@ -32,9 +35,9 @@ from psycopg import errors
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.pq import TransactionStatus
 
-from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, postgres
+from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, RateLimit, postgres
 from taskq.backend import CLAIM_EXPIRED_ERROR
-from taskq.postgres import _CLAIM, _LIST_DEAD, _REAP
+from taskq.postgres import _CLAIM, _LIST_DEAD, _REAP, _claim_limited
 
 
 class Boom(Exception):
@@ -630,3 +633,165 @@ def test_redrive_is_logged_with_the_job_fields(
     [record] = [r for r in caplog.records if r.message.startswith("re-drove")]
     assert (record.job_id, record.queue, record.task) == (str(job.id), "q", "t")  # type: ignore[attr-defined]
     assert record.attempt == 0  # type: ignore[attr-defined]
+
+
+# --- rate limits (D026) --------------------------------------------------------
+
+RL_T0 = datetime(2030, 1, 1, tzinfo=UTC)
+
+
+def _bucket(conninfo: str, queue: str) -> tuple[Any, ...]:
+    """The bucket row's values and its xmin (which changes whenever the row is written)."""
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        row = conn.execute(
+            "SELECT rate, burst, tokens, last, xmin::text FROM taskq_rate_limits WHERE queue = %s",
+            (queue,),
+        ).fetchone()
+    assert row is not None
+    return row
+
+
+@pytest.mark.usefixtures("postgres_backend")  # empties the tables afterwards
+@pytest.mark.parametrize(
+    ("rate", "burst", "tokens"),
+    [
+        (0, 1, 0),
+        (-1, 1, 0),
+        ("NaN", 1, 0),
+        ("Infinity", 1, 0),
+        (1, 0, 0),
+        (1, 1, -1),
+        (1, 1, "NaN"),
+        (1, 1, "Infinity"),
+    ],
+)
+def test_the_rate_limit_table_refuses_what_ratelimit_refuses(
+    jobs_conninfo: str, rate: Any, burst: int, tokens: Any
+) -> None:
+    with (
+        psycopg.connect(jobs_conninfo, autocommit=True) as conn,
+        pytest.raises(errors.CheckViolation),
+    ):
+        conn.execute(
+            "INSERT INTO taskq_rate_limits (queue, rate, burst, tokens, last)"
+            " VALUES ('q', %s::float8, %s, %s::float8, now())",
+            (rate, burst, tokens),
+        )
+
+
+def test_a_rate_limit_round_trips_a_fractional_rate_exactly(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    postgres_backend.set_rate_limit("q", RateLimit(rate=0.1, burst=7), now=RL_T0)
+    assert postgres_backend.get_rate_limit("q") == RateLimit(rate=0.1, burst=7)
+    rate, burst, tokens, last, _ = _bucket(jobs_conninfo, "q")
+    assert (rate, burst, tokens, last) == (0.1, 7, 7.0, RL_T0)
+
+
+def test_a_claim_that_hands_out_no_job_does_not_write_the_bucket(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    postgres_backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    before = _bucket(jobs_conninfo, "default")
+    assert postgres_backend.claim(now=RL_T0) is None  # nothing queued
+    postgres_backend.enqueue(Job(task="later", run_at=RL_T0 + timedelta(hours=1)))
+    assert postgres_backend.claim(now=RL_T0) is None  # not due
+    assert _bucket(jobs_conninfo, "default") == before
+    postgres_backend.enqueue(Job(task="now", run_at=RL_T0))
+    assert postgres_backend.claim(now=RL_T0) is not None
+    after = _bucket(jobs_conninfo, "default")
+    assert after[2] == 0.0 and after[4] != before[4]
+    # With the bucket empty a due job is refused, and that does not write either.
+    postgres_backend.enqueue(Job(task="refused", run_at=RL_T0))
+    assert postgres_backend.claim(now=RL_T0) is None
+    assert _bucket(jobs_conninfo, "default") == after
+
+
+def test_a_claim_on_a_limited_queue_waits_for_its_bucket_row_and_other_queues_do_not(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    postgres_backend.set_rate_limit("limited", RateLimit(rate=1, burst=5), now=RL_T0)
+    postgres_backend.enqueue(Job(task="a", queue="limited", run_at=RL_T0))
+    postgres_backend.enqueue(Job(task="b", queue="free", run_at=RL_T0))
+    name = "taskq-bucket-wait"
+    claimer = PostgresBackend(
+        make_conninfo(_with_options(jobs_conninfo, "-c lock_timeout=10s"), application_name=name)
+    )
+    outcome: list[Job | BaseException | None] = []
+
+    def claim() -> None:
+        try:
+            outcome.append(claimer.claim("limited", now=RL_T0))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    with psycopg.connect(jobs_conninfo) as holder:
+        holder.execute("SELECT 1 FROM taskq_rate_limits WHERE queue = 'limited' FOR UPDATE")
+        thread = threading.Thread(target=claim)
+        thread.start()
+        _wait_until_blocked_on_a_lock(jobs_conninfo, name)
+        # A queue with no limit never looks at the bucket table's rows.
+        assert postgres_backend.claim("free", now=RL_T0) is not None
+        assert outcome == []
+        holder.commit()
+    thread.join(timeout=30)
+    assert len(outcome) == 1 and isinstance(outcome[0], Job) and outcome[0].task == "a"
+
+
+def test_a_limit_cleared_after_the_claim_looked_is_claimed_without_one(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    # `claim` reads the limits table, then locks the bucket row; the limit can be
+    # cleared in between. Calling the second step directly with no row models it.
+    job = postgres_backend.enqueue(Job(task="t", run_at=RL_T0))
+    params = {"queue": "default", "now": RL_T0, "claim_id": uuid.uuid4(), "locked_until": RL_T0}
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        row = _claim_limited(conn, params)
+    assert row is not None and row["id"] == job.id
+
+
+def test_set_rate_limit_waits_for_a_claim_on_the_queue_and_then_settles_against_it(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    postgres_backend.set_rate_limit("default", RateLimit(rate=1, burst=4), now=RL_T0)
+    for i in range(4):
+        postgres_backend.enqueue(Job(task=f"t{i}", run_at=RL_T0))
+    name = "taskq-set-wait"
+    setter = PostgresBackend(
+        make_conninfo(_with_options(jobs_conninfo, "-c lock_timeout=10s"), application_name=name)
+    )
+    outcome: list[BaseException | None] = []
+
+    def replace() -> None:
+        try:
+            setter.set_rate_limit("default", RateLimit(rate=1, burst=2), now=RL_T0)
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    with psycopg.connect(jobs_conninfo) as claiming:
+        # A claim in progress: it has taken a token (4 -> 3) and holds the row.
+        claiming.execute("UPDATE taskq_rate_limits SET tokens = 3 WHERE queue = 'default'")
+        thread = threading.Thread(target=replace)
+        thread.start()
+        _wait_until_blocked_on_a_lock(jobs_conninfo, name)
+        claiming.commit()
+    thread.join(timeout=30)
+    assert outcome == [None]
+    # 3 tokens, cut to the new burst of 2: the replacement saw the claim's write.
+    assert _bucket(jobs_conninfo, "default")[2] == 2.0
+
+
+def test_a_claim_that_finds_no_limit_row_does_not_touch_the_bucket(
+    postgres_backend: PostgresBackend, jobs_conninfo: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The other direction of the claim's check-then-claim race: a limit set after
+    # the claim looked is not applied to that claim, and nothing is spent.
+    postgres_backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    postgres_backend.enqueue(Job(task="a", run_at=RL_T0))
+    postgres_backend.enqueue(Job(task="b", run_at=RL_T0))
+    before = _bucket(jobs_conninfo, "default")
+    monkeypatch.setattr(postgres, "_HAS_LIMIT", "SELECT 1 WHERE %s::text IS NULL AND false")
+    assert postgres_backend.claim(now=RL_T0) is not None
+    assert postgres_backend.claim(now=RL_T0) is not None  # no bucket to run dry
+    assert _bucket(jobs_conninfo, "default") == before

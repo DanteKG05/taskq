@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Protocol
 
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
+from taskq.ratelimit import RateLimit, advance, change_limit, refill, try_take
 
 # How long a claim lasts unless the caller asks for another timeout. A job
 # whose handler runs longer than this is reaped and run again by another
@@ -85,6 +86,14 @@ class Backend(Protocol):
         and `locked_until = now + visibility_timeout`, after which `reap` may
         return the job to the queue (D013). `visibility_timeout` must be
         positive (ValueError otherwise).
+
+        If the queue has a rate limit (`set_rate_limit`), a claim also takes one
+        token from the queue's bucket, refilled to `now` first, and returns None
+        when the bucket holds less than one token. The token and the job are
+        taken together: a job is returned only with a token, and a token is
+        spent only when a job is returned, so an empty bucket never consumes a
+        due job and an empty queue never drains the bucket. Every claim costs a
+        token, including one that retries a failed or reaped job (D026).
         """
         ...
 
@@ -158,6 +167,27 @@ class Backend(Protocol):
         """
         ...
 
+    def set_rate_limit(
+        self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
+    ) -> None:
+        """Cap how fast `claim` hands out jobs from `queue`, or lift the cap with None.
+
+        A queue that has no limit yet gets a full bucket: `limit.burst` jobs can
+        be claimed at once. Replacing a limit keeps the bucket's tokens, brought
+        up to date under the old limit and cut down to the new burst, so setting
+        the same limit again (say, at every application start) does not hand out
+        a fresh burst, and raising a limit does not top the bucket up. Clearing
+        a limit and setting one later starts full again. `now` defaults to the
+        current time on the workers' clock and must be timezone-aware
+        (ValueError otherwise, checked before anything changes). The limit
+        applies to every worker of the queue, in every process (DECISIONS.md D026).
+        """
+        ...
+
+    def get_rate_limit(self, queue: str) -> RateLimit | None:
+        """The queue's rate limit, or None if it has none."""
+        ...
+
     def get(self, job_id: uuid.UUID) -> Job | None: ...
 
 
@@ -186,6 +216,15 @@ def _end_failed_attempt(job: Job, error: str) -> None:
     _release_claim(job, JobStatus.DEAD if dead else JobStatus.QUEUED)
 
 
+@dataclasses.dataclass
+class _Bucket:
+    """A queue's limit and its token bucket's state (see taskq.ratelimit)."""
+
+    limit: RateLimit
+    tokens: float
+    last: datetime
+
+
 class InMemoryBackend:
     """Thread-safe in-memory backend. Not durable; for tests and local dev.
 
@@ -204,6 +243,7 @@ class InMemoryBackend:
         # method that stores or changes a job must call `_touch`.
         self._changed: dict[uuid.UUID, int] = {}
         self._changes = 0
+        self._buckets: dict[str, _Bucket] = {}
 
     def enqueue(self, job: Job) -> Job:
         with self._lock:
@@ -234,6 +274,15 @@ class InMemoryBackend:
             ]
             if not due:
                 return None
+            bucket = self._buckets.get(queue)
+            if bucket is not None:
+                # Refill and take on a copy: the stored bucket changes only once
+                # a job is actually handed out.
+                tokens = refill(bucket.tokens, bucket.last, now, bucket.limit)
+                granted, tokens = try_take(tokens, bucket.limit)
+                if not granted:
+                    return None
+                bucket.tokens, bucket.last = tokens, advance(bucket.last, now)
             job = min(due, key=lambda j: (-j.priority, j.run_at, j.created_at))
             job.status = JobStatus.RUNNING
             job.attempts += 1
@@ -298,6 +347,26 @@ class InMemoryBackend:
             stored.run_at = now
             self._touch(stored)
             return dataclasses.replace(stored)
+
+    def set_rate_limit(
+        self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
+    ) -> None:
+        now = _require_aware_now(now)
+        with self._lock:
+            if limit is None:
+                self._buckets.pop(queue, None)
+                return
+            bucket = self._buckets.get(queue)
+            if bucket is None:
+                self._buckets[queue] = _Bucket(limit, float(limit.burst), now)
+            else:
+                tokens, last = change_limit(bucket.tokens, bucket.last, now, bucket.limit, limit)
+                self._buckets[queue] = _Bucket(limit, tokens, last)
+
+    def get_rate_limit(self, queue: str) -> RateLimit | None:
+        with self._lock:
+            bucket = self._buckets.get(queue)
+            return None if bucket is None else bucket.limit
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:

@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus, NotDeadError
+from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus, NotDeadError, RateLimit
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, MAX_PRIORITY, MIN_PRIORITY, _now
 
@@ -1293,3 +1293,304 @@ def test_concurrent_claims_take_each_job_once_and_each_thread_never_goes_back_up
     for per_thread in taken:
         priorities = [j.priority for j in per_thread]
         assert priorities == sorted(priorities, reverse=True)
+
+
+# --- per-queue rate limits (D021, D026) ---------------------------------------
+
+RL_T0 = datetime(2030, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+
+def _after(seconds: float) -> datetime:
+    return RL_T0 + timedelta(seconds=seconds)
+
+
+def _enqueue_due(backend: Backend, n: int, queue: str = "default", **fields: Any) -> list[Job]:
+    """`n` jobs that are due at RL_T0 and long after."""
+    run_at = RL_T0 - timedelta(hours=1)
+    return [
+        backend.enqueue(Job(task=f"t{i}", queue=queue, run_at=run_at, **fields)) for i in range(n)
+    ]
+
+
+def _drain(backend: Backend, now: datetime, queue: str = "default") -> list[Job]:
+    """Claim from `queue` at `now` until `claim` returns None."""
+    claimed = []
+    while (job := backend.claim(queue, now=now)) is not None:
+        claimed.append(job)
+    return claimed
+
+
+def test_a_queue_has_no_rate_limit_until_one_is_set(backend: Backend) -> None:
+    assert backend.get_rate_limit("default") is None
+
+
+def test_set_rate_limit_then_get_and_clear(backend: Backend) -> None:
+    limit = RateLimit(rate=0.1, burst=3)
+    backend.set_rate_limit("mail", limit, now=RL_T0)
+    assert backend.get_rate_limit("mail") == limit
+    assert backend.get_rate_limit("default") is None
+    backend.set_rate_limit("mail", None, now=RL_T0)
+    assert backend.get_rate_limit("mail") is None
+    # Clearing a queue that has no limit is not an error.
+    backend.set_rate_limit("mail", None, now=RL_T0)
+
+
+def test_set_rate_limit_rejects_a_naive_now_and_changes_nothing(backend: Backend) -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=datetime(2030, 1, 1))
+    assert backend.get_rate_limit("default") is None
+
+
+def test_a_new_limit_starts_with_a_full_bucket_then_refuses(backend: Backend) -> None:
+    jobs = _enqueue_due(backend, 10)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=3), now=RL_T0)
+    claimed = _drain(backend, RL_T0)
+    assert [j.id for j in claimed] == [j.id for j in jobs[:3]]
+    for job in jobs[3:]:
+        stored = backend.get(job.id)
+        assert stored is not None and (stored.status, stored.attempts) == (JobStatus.QUEUED, 0)
+
+
+def test_tokens_refill_with_the_injected_now_up_to_burst(backend: Backend) -> None:
+    _enqueue_due(backend, 30)
+    backend.set_rate_limit("default", RateLimit(rate=2, burst=3), now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 3
+    assert backend.claim(now=_after(0.4)) is None  # 0.8 of a token
+    assert len(_drain(backend, _after(0.5))) == 1  # the 0.8 became 1.0
+    assert backend.claim(now=_after(0.5)) is None
+    assert len(_drain(backend, _after(10))) == 3  # 20 tokens accrued, the bucket holds 3
+
+
+def test_an_empty_bucket_does_not_consume_a_due_job(backend: Backend) -> None:
+    (job,) = _enqueue_due(backend, 1)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    (first,) = _enqueue_due(backend, 1, priority=5)
+    assert _claim(backend, now=RL_T0).id == first.id
+    for _ in range(3):
+        assert backend.claim(now=RL_T0) is None
+    stored = backend.get(job.id)
+    assert stored is not None and (stored.status, stored.attempts) == (JobStatus.QUEUED, 0)
+    assert _claim(backend, now=_after(1)).id == job.id
+
+
+def test_a_claim_that_finds_no_job_does_not_spend_a_token(backend: Backend) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=2), now=RL_T0)
+    for _ in range(5):
+        assert backend.claim(now=RL_T0) is None  # empty queue
+    backend.enqueue(Job(task="later", run_at=_after(60)))
+    assert backend.claim(now=RL_T0) is None  # a job, but not due
+    _enqueue_due(backend, 5)
+    assert len(_drain(backend, RL_T0)) == 2
+
+
+def test_a_queue_without_a_limit_is_not_capped_by_another_queues_limit(backend: Backend) -> None:
+    _enqueue_due(backend, 5, queue="limited")
+    _enqueue_due(backend, 5, queue="free")
+    backend.set_rate_limit("limited", RateLimit(rate=1, burst=1), now=RL_T0)
+    assert len(_drain(backend, RL_T0, "limited")) == 1
+    assert len(_drain(backend, RL_T0, "free")) == 5
+
+
+def test_each_queue_has_its_own_bucket(backend: Backend) -> None:
+    _enqueue_due(backend, 5, queue="a")
+    _enqueue_due(backend, 5, queue="b")
+    backend.set_rate_limit("a", RateLimit(rate=1, burst=1), now=RL_T0)
+    backend.set_rate_limit("b", RateLimit(rate=1, burst=2), now=RL_T0)
+    assert len(_drain(backend, RL_T0, "a")) == 1
+    assert len(_drain(backend, RL_T0, "b")) == 2
+
+
+def test_clearing_a_limit_lifts_the_cap(backend: Backend) -> None:
+    _enqueue_due(backend, 5)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 1
+    backend.set_rate_limit("default", None, now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 4
+
+
+def test_clearing_then_setting_a_limit_starts_with_a_full_bucket(backend: Backend) -> None:
+    _enqueue_due(backend, 10)
+    limit = RateLimit(rate=1, burst=2)
+    backend.set_rate_limit("default", limit, now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 2
+    backend.set_rate_limit("default", None, now=RL_T0)
+    backend.set_rate_limit("default", limit, now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 2
+
+
+def test_setting_the_same_limit_again_does_not_refill_the_bucket(backend: Backend) -> None:
+    # An application that sets its limits at every start must not hand out a
+    # fresh burst each time it restarts.
+    _enqueue_due(backend, 10)
+    limit = RateLimit(rate=1, burst=3)
+    backend.set_rate_limit("default", limit, now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 3
+    backend.set_rate_limit("default", limit, now=RL_T0)
+    assert backend.claim(now=RL_T0) is None
+    backend.set_rate_limit("default", limit, now=_after(2))  # two tokens accrued
+    assert len(_drain(backend, _after(2))) == 2
+
+
+def test_raising_a_limit_does_not_top_up_the_bucket(backend: Backend) -> None:
+    _enqueue_due(backend, 20)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=2), now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 2
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=10), now=RL_T0)
+    assert backend.claim(now=RL_T0) is None
+    assert len(_drain(backend, _after(3))) == 3  # the new burst fills at the rate
+
+
+def test_time_before_a_change_is_credited_at_the_old_rate(backend: Backend) -> None:
+    _enqueue_due(backend, 30)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=10), now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 10
+    # Five seconds pass at 1 token per second, then the rate goes up 100-fold:
+    # the five seconds are not worth 500 tokens.
+    backend.set_rate_limit("default", RateLimit(rate=100, burst=10), now=_after(5))
+    assert len(_drain(backend, _after(5))) == 5
+
+
+def test_lowering_a_limit_cuts_the_bucket_at_once(backend: Backend) -> None:
+    _enqueue_due(backend, 20)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=10), now=RL_T0)
+    assert len(_drain(backend, RL_T0)) == 10
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=10), now=_after(8))  # 8 tokens
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=3), now=_after(8))
+    assert len(_drain(backend, _after(8))) == 3
+
+
+def test_a_retry_costs_a_token_like_any_other_claim(backend: Backend) -> None:
+    (job,) = _enqueue_due(backend, 1, max_attempts=5)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=2), now=RL_T0)
+    first = _claim(backend, now=RL_T0)
+    backend.fail(first, "boom")  # due again at once
+    second = _claim(backend, now=RL_T0)
+    assert (second.id, second.attempts) == (job.id, 2)
+    backend.fail(second, "boom")
+    assert backend.claim(now=RL_T0) is None  # the bucket is empty, the retry waits
+    assert _claim(backend, now=_after(1)).attempts == 3
+
+
+def test_a_reaped_job_costs_a_token_when_it_is_claimed_again(backend: Backend) -> None:
+    (job,) = _enqueue_due(backend, 1, max_attempts=5)
+    backend.set_rate_limit("default", RateLimit(rate=0.01, burst=1), now=RL_T0)  # one per 100 s
+    timeout = timedelta(seconds=30)
+    claimed = _claim(backend, now=RL_T0, visibility_timeout=timeout)
+    assert backend.reap(now=_after(30)) == 1
+    # Reaping does not hand the token back: the lost run may have used the resource.
+    assert backend.claim(now=_after(30)) is None
+    again = _claim(backend, now=_after(100))
+    assert (again.id, again.attempts) == (claimed.id, 2) == (job.id, 2)
+
+
+def test_a_rate_limit_does_not_change_the_priority_order(backend: Backend) -> None:
+    low = _enqueue_due(backend, 1, priority=-1)[0]
+    high = _enqueue_due(backend, 1, priority=9)[0]
+    mid = _enqueue_due(backend, 1, priority=0)[0]
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=2), now=RL_T0)
+    assert [j.id for j in _drain(backend, RL_T0)] == [high.id, mid.id]
+    assert _claim(backend, now=_after(1)).id == low.id
+
+
+def test_a_clock_that_steps_back_mints_no_tokens(backend: Backend) -> None:
+    _enqueue_due(backend, 10)
+    backend.set_rate_limit("default", RateLimit(rate=2, burst=1), now=RL_T0)
+    assert len(_drain(backend, _after(10))) == 1  # the bucket's time is now 10 s
+    assert backend.claim(now=_after(5)) is None  # a worker whose clock is behind
+    # The stretch between 5 s and 10 s is not counted again: half a token at 10.25 s.
+    assert backend.claim(now=_after(10.25)) is None
+    assert len(_drain(backend, _after(10.5))) == 1
+
+
+def test_a_limit_set_in_the_future_of_a_workers_clock_is_not_topped_up_early(
+    backend: Backend,
+) -> None:
+    _enqueue_due(backend, 10)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=2), now=_after(100))
+    assert len(_drain(backend, _after(100))) == 2
+    assert backend.claim(now=RL_T0) is None  # earlier than the bucket's time: nothing accrues
+
+
+def test_concurrent_claims_never_exceed_the_bucket(backend: Backend) -> None:
+    # 8 threads race for 200 due jobs at one instant. The bucket holds 25 tokens
+    # and nothing refills at a fixed `now`, so exactly 25 jobs may go out, each
+    # to one thread. On Postgres every claim is its own session.
+    n_jobs, burst, n_threads = 200, 25, 8
+    _enqueue_due(backend, n_jobs)
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=burst), now=RL_T0)
+    claimed: list[uuid.UUID] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    start = threading.Barrier(n_threads, timeout=30)
+
+    def worker() -> None:
+        try:
+            start.wait()
+            while (job := backend.claim(now=RL_T0)) is not None:
+                with lock:
+                    claimed.append(job.id)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if failures:
+        raise failures[0]
+    assert len(claimed) == len(set(claimed)) == burst
+    # Spent exactly: the next token arrives after 1 / rate seconds, not before.
+    assert backend.claim(now=_after(0.9)) is None
+    assert _claim(backend, now=_after(1)) is not None
+
+
+def test_changing_and_clearing_a_limit_while_workers_claim_loses_nothing(backend: Backend) -> None:
+    # Setters and claimers on one queue at once: no call fails or deadlocks, and
+    # no job is claimed twice. (How many go out depends on the interleaving, as
+    # clearing a limit lifts it.)
+    n_jobs = 150
+    _enqueue_due(backend, n_jobs)
+    claimed: list[uuid.UUID] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    start = threading.Barrier(6, timeout=30)
+
+    def claimer() -> None:
+        try:
+            start.wait()
+            while True:
+                job = backend.claim(now=RL_T0)
+                if job is not None:
+                    with lock:
+                        claimed.append(job.id)
+                    continue
+                with lock:
+                    if len(claimed) >= n_jobs:
+                        return
+                backend.set_rate_limit("default", None, now=RL_T0)  # lets the rest drain
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    def setter(burst: int) -> None:
+        try:
+            start.wait()
+            for i in range(40):
+                limit = RateLimit(rate=1, burst=burst) if i % 3 else None
+                backend.set_rate_limit("default", limit, now=RL_T0)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    threads = [threading.Thread(target=claimer) for _ in range(4)]
+    threads += [threading.Thread(target=setter, args=(b,)) for b in (2, 7)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    if failures:
+        raise failures[0]
+    assert not any(t.is_alive() for t in threads)
+    assert len(claimed) == len(set(claimed))

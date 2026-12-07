@@ -41,7 +41,7 @@ def postgres_backend(jobs_conninfo: str) -> Iterator[PostgresBackend]:
         # The schema is shared by the whole session, so empty the table after
         # each test to keep tests independent.
         with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
-            conn.execute("TRUNCATE taskq_jobs")
+            conn.execute("TRUNCATE taskq_jobs, taskq_rate_limits")
 
 
 @pytest.fixture(params=["memory", "postgres"])
