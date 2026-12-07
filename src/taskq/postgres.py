@@ -394,8 +394,7 @@ class PostgresBackend:
         }
         with self._connect() as conn:
             if conn.execute(_HAS_LIMIT, (queue,)).fetchone() is None:
-                with conn.cursor(row_factory=dict_row) as cur:
-                    row = cur.execute(_CLAIM, params).fetchone()
+                row = _run_claim(conn, params)
             else:
                 row = _claim_limited(conn, params)
         if row is None:
@@ -574,28 +573,40 @@ def _claim_limited(conn: psycopg.Connection[Any], params: dict[str, Any]) -> dic
     idle poll writes nothing).
     """
     queue, now = params["queue"], params["now"]
-    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+    with conn.transaction():
         bucket = conn.execute(_LOCK_BUCKET, (queue,)).fetchone()
         if bucket is None:
             # The limit was cleared since the caller looked: claim without one.
-            return cur.execute(_CLAIM, params).fetchone()
+            return _run_claim(conn, params)
         rate, burst, tokens, last = bucket
         limit = RateLimit(rate=rate, burst=burst)
         granted, tokens = try_take(refill(tokens, last, now, limit), limit)
         if not granted:
+            logger.debug("queue is rate limited", extra={"queue": queue})
             return None
-        row = cur.execute(_CLAIM, params).fetchone()
+        row = _run_claim(conn, params)
         if row is not None:
-            conn.execute(
-                _STORE_TOKENS, {"queue": queue, "tokens": tokens, "last": advance(last, now)}
-            )
+            stored = {"queue": queue, "tokens": tokens, "last": advance(last, now)}
+            conn.execute(_STORE_TOKENS, stored)
         return row
+
+
+def _run_claim(conn: psycopg.Connection[Any], params: dict[str, Any]) -> dict[str, Any] | None:
+    """Run the claim statement (D009) on `conn`; the job's row, or None."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute(_CLAIM, params).fetchone()
 
 
 def _store_limit(
     conn: psycopg.Connection[Any], queue: str, limit: RateLimit, now: datetime
 ) -> None:
-    """Make `limit` the queue's limit: a full bucket if it had none, else `change_limit`."""
+    """Make `limit` the queue's limit: a full bucket if it had none, else `change_limit`.
+
+    The loop goes round again only when another `set_rate_limit` created the row
+    between our read and our insert; the next pass then finds and locks that row.
+    Each extra pass needs another session to have won such a race, so it ends as
+    soon as the creators stop; a row, once created, is replaced under its lock.
+    """
     while True:
         with conn.transaction():
             params: dict[str, Any] = {

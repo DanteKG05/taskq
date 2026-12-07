@@ -11,7 +11,6 @@ from __future__ import annotations
 import dataclasses
 import threading
 import uuid
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -217,7 +216,7 @@ def _end_failed_attempt(job: Job, error: str) -> None:
     _release_claim(job, JobStatus.DEAD if dead else JobStatus.QUEUED)
 
 
-@dataclass
+@dataclasses.dataclass
 class _Bucket:
     """A queue's limit and its token bucket's state (see taskq.ratelimit)."""
 

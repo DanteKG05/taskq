@@ -780,3 +780,18 @@ def test_set_rate_limit_waits_for_a_claim_on_the_queue_and_then_settles_against_
     assert outcome == [None]
     # 3 tokens, cut to the new burst of 2: the replacement saw the claim's write.
     assert _bucket(jobs_conninfo, "default")[2] == 2.0
+
+
+def test_a_claim_that_finds_no_limit_row_does_not_touch_the_bucket(
+    postgres_backend: PostgresBackend, jobs_conninfo: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The other direction of the claim's check-then-claim race: a limit set after
+    # the claim looked is not applied to that claim, and nothing is spent.
+    postgres_backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    postgres_backend.enqueue(Job(task="a", run_at=RL_T0))
+    postgres_backend.enqueue(Job(task="b", run_at=RL_T0))
+    before = _bucket(jobs_conninfo, "default")
+    monkeypatch.setattr(postgres, "_HAS_LIMIT", "SELECT 1 WHERE %s::text IS NULL AND false")
+    assert postgres_backend.claim(now=RL_T0) is not None
+    assert postgres_backend.claim(now=RL_T0) is not None  # no bucket to run dry
+    assert _bucket(jobs_conninfo, "default") == before
