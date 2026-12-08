@@ -12,8 +12,8 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)).
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
-- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue.
-- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs and re-drive behind a bearer token (see [HTTP API](#http-api)).
+- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
+- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
@@ -203,16 +203,7 @@ backend.get_rate_limit("mail")  # RateLimit(rate=10, burst=20)
 backend.set_rate_limit("mail", None)  # lift the cap
 ```
 
-Without writing code, from the shell or over the [HTTP API](#http-api) ([D027](DECISIONS.md)):
-
-```bash
-python -m taskq rate-limit set mail --rate 10 --burst 20   # {"queue": "mail", "rate": 10.0, "burst": 20}
-python -m taskq rate-limit show mail                       # the same; exits 1 if the queue has no limit
-python -m taskq rate-limit clear mail                      # {"queue": "mail", "rate": null, "burst": null}
-
-curl -X PUT -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/json" \
-    -d '{"rate": 10, "burst": 20}' http://127.0.0.1:8000/queues/mail/rate-limit
-```
+Without writing code: `python -m taskq rate-limit set|show|clear` (see [Command line](#command-line)) and `PUT`, `GET` and `DELETE /queues/{queue}/rate-limit` (see [HTTP API](#http-api)); [D027](DECISIONS.md).
 
 While the bucket is empty, `claim` returns `None` for that queue even though jobs are due; they stay queued and go out as tokens accrue. Details ([D026](DECISIONS.md)):
 
@@ -249,7 +240,7 @@ python -m taskq redrive 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
 Cap how fast a queue's jobs are handed to workers (see [Rate limits](#rate-limits)), look at the cap, and lift it. All three print `{"queue", "rate", "burst"}` as JSON, with `rate` and `burst` null after `clear`:
 
 ```bash
-python -m taskq rate-limit set mail --rate 10 --burst 20
+python -m taskq rate-limit set mail --rate 10 --burst 20   # prints the limit as JSON
 python -m taskq rate-limit show mail | jq .rate
 python -m taskq rate-limit clear mail
 ```

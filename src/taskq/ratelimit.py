@@ -11,6 +11,7 @@ values and the functions compute the next ones.
     last = advance(last, now)                    # store this, never an earlier time
 
 `change_limit` gives the state to keep when a queue's limit is replaced.
+`rate_limit_to_dict` is the JSON shape the command line and the admin API print (D027).
 
 Everything here is pure. Time is passed in, never read, and must be timezone-aware
 (D008). Elapsed time is real time: instants are compared in UTC, never as wall-clock

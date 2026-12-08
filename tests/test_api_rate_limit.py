@@ -198,17 +198,26 @@ def test_nan_and_infinity_in_the_body_are_422(raw: bytes) -> None:
     "kwargs",
     [
         {},  # no body
-        {"content": b"{not json", "headers": {"content-type": "application/json"}},
         {"content": b'{"rate": 1, "burst": 1}'},  # not declared as JSON (D024)
         {"json": [1, 2]},
         {"json": "text"},
     ],
 )
-def test_a_body_that_is_not_a_limit_is_refused(kwargs: dict[str, Any]) -> None:
+def test_a_body_that_is_not_a_limit_is_422(kwargs: dict[str, Any]) -> None:
     backend = _RecordingBackend()
     with _client(backend) as client:
         response = client.put(_url("mail"), **kwargs)
-    assert response.status_code in (400, 422)
+    assert response.status_code == 422
+    assert backend.calls == 0
+
+
+def test_a_body_that_cannot_be_decoded_is_400() -> None:
+    backend = _RecordingBackend()
+    with _client(backend) as client:
+        response = client.put(
+            _url("mail"), content=b"{not json", headers={"content-type": "application/json"}
+        )
+    assert response.status_code == 400
     assert backend.calls == 0
 
 
@@ -234,6 +243,36 @@ def test_the_longest_queue_name_is_accepted_and_a_longer_one_is_422(backend: Bac
     assert too_long.status_code == 422
     assert too_long.json()["detail"][0]["loc"] == ["path", "queue"]
     assert backend.get_rate_limit("q" * (MAX_QUEUE_LENGTH + 1)) is None
+
+
+def test_a_trailing_slash_is_redirected_to_the_route_not_read_as_part_of_the_queue(
+    backend: Backend,
+) -> None:
+    """`{queue:path}` is greedy: pin that "a/" is not taken as the queue name."""
+    backend.set_rate_limit("a", RateLimit(rate=1, burst=1))
+    with _client(backend) as client:
+        response = client.get(_url("a") + "/", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"].endswith(_url("a"))
+        assert client.get(_url("a") + "/").json()["queue"] == "a"
+    assert backend.get_rate_limit("a/") is None
+
+
+def test_a_failing_backend_is_a_500_on_every_route() -> None:
+    class Failing(InMemoryBackend):
+        def set_rate_limit(
+            self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
+        ) -> None:
+            raise RuntimeError("database is down")
+
+        def get_rate_limit(self, queue: str) -> RateLimit | None:
+            raise RuntimeError("database is down")
+
+    app = create_app(Failing(), allow_unauthenticated=True)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.put(_url("q"), json={"rate": 1, "burst": 1}).status_code == 500
+        assert client.get(_url("q")).status_code == 500
+        assert client.delete(_url("q")).status_code == 500
 
 
 # GET

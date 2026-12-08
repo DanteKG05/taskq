@@ -125,7 +125,9 @@ class RateLimitRequest(BaseModel):
     """The body of `PUT /queues/{queue}/rate-limit`: the two fields of a `RateLimit`.
 
     Strict and closed like `EnqueueRequest`. NaN, Infinity and `1e999` are refused
-    here, so the 422 names the field; `RateLimit` still has the last word.
+    here, so the 422 names the field; `RateLimit` still has the last word. Keep the
+    bounds in step with `RateLimit`: `test_a_limit_that_ratelimit_refuses_is_422...`
+    in tests/test_api_rate_limit.py is the guard.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -266,7 +268,7 @@ def create_app(
             limit = RateLimit(rate=body.rate, burst=body.burst)
         except ValueError as exc:  # a rule of `RateLimit`'s that the model does not repeat
             raise _refusal(exc, "body") from None
-        # Setting the limit the queue already has keeps its tokens (D026).
+        # The backend keeps the bucket's tokens when the same limit is set again (D026).
         backend.set_rate_limit(queue, limit)
         return JSONResponse(rate_limit_to_dict(queue, limit))
 
