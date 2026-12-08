@@ -11,6 +11,14 @@
     POST /jobs          enqueue a job: 201 with the new job; 200 with the stored job
                         if its idempotency key is taken (nothing added); 422 if a
                         job cannot be made from the body (nothing stored)
+    PUT /queues/{queue}/rate-limit
+                        body {"rate", "burst"}: cap how fast the queue's jobs are
+                        claimed (D026); 200 with {"queue", "rate", "burst"}; 422 for
+                        a limit `RateLimit` refuses
+    GET /queues/{queue}/rate-limit
+                        the same shape; 404 if the queue has no limit
+    DELETE /queues/{queue}/rate-limit
+                        lift the limit; 204, also if there was none (D027)
 
 Needs the optional `api` extra (from a checkout, `pip install -e ".[api]"`).
 `taskq` itself does not import this module, so the core library works without
@@ -33,8 +41,9 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from starlette.datastructures import Headers
@@ -51,6 +60,7 @@ from taskq.job import (
     _require_storable_text,
     job_to_dict,
 )
+from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
 
 # Longest queue name `POST /jobs` accepts, in characters. Postgres keeps the queue
 # in two btree indexes (claim, and idempotency key), whose entries must stay under
@@ -109,6 +119,21 @@ class EnqueueRequest(BaseModel):
             priority=self.priority,
             idempotency_key=self.idempotency_key,
         )
+
+
+class RateLimitRequest(BaseModel):
+    """The body of `PUT /queues/{queue}/rate-limit`: the two fields of a `RateLimit`.
+
+    Strict and closed like `EnqueueRequest`. NaN, Infinity and `1e999` are refused
+    here, so the 422 names the field; `RateLimit` still has the last word. Keep the
+    bounds in step with `RateLimit`: `test_a_limit_that_ratelimit_refuses_is_422...`
+    in tests/test_api_rate_limit.py is the guard.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    rate: float = Field(gt=0, allow_inf_nan=False)
+    burst: int = Field(ge=1, le=MAX_BURST)
 
 
 def create_app(
@@ -229,6 +254,49 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return JSONResponse(job_to_dict(job))
 
+    # `{queue:path}`: a queue name may contain "/", which a plain `{queue}` would not
+    # match. The suffix is fixed, so the name is whatever lies between the two parts.
+    @app.put(
+        "/queues/{queue:path}/rate-limit",
+        responses={200: {"description": "The limit the queue now has"}},
+    )
+    def set_queue_rate_limit(
+        queue: Annotated[str, PathParam(max_length=MAX_QUEUE_LENGTH)], body: RateLimitRequest
+    ) -> JSONResponse:
+        _require_queue_name(queue)
+        try:
+            limit = RateLimit(rate=body.rate, burst=body.burst)
+        except ValueError as exc:  # a rule of `RateLimit`'s that the model does not repeat
+            raise _refusal(exc, "body") from None
+        # The backend keeps the bucket's tokens when the same limit is set again (D026).
+        backend.set_rate_limit(queue, limit)
+        return JSONResponse(rate_limit_to_dict(queue, limit))
+
+    @app.get(
+        "/queues/{queue:path}/rate-limit",
+        responses={404: {"description": "The queue has no rate limit"}},
+    )
+    def get_queue_rate_limit(
+        queue: Annotated[str, PathParam(max_length=MAX_QUEUE_LENGTH)],
+    ) -> JSONResponse:
+        _require_queue_name(queue)
+        limit = backend.get_rate_limit(queue)
+        if limit is None:
+            raise HTTPException(status_code=404, detail=f"queue {queue!r} has no rate limit")
+        return JSONResponse(rate_limit_to_dict(queue, limit))
+
+    @app.delete(
+        "/queues/{queue:path}/rate-limit",
+        status_code=204,
+        responses={204: {"description": "The queue has no rate limit now"}},
+    )
+    def clear_queue_rate_limit(
+        queue: Annotated[str, PathParam(max_length=MAX_QUEUE_LENGTH)],
+    ) -> Response:
+        _require_queue_name(queue)
+        backend.set_rate_limit(queue, None)
+        return Response(status_code=204)
+
     # FastAPI's own 422 includes the rejected input. NaN or a lone surrogate in it
     # cannot be written as JSON, which would turn the 422 into a 500. This replaces
     # the handler for every route of the app, including ones added later.
@@ -238,6 +306,14 @@ def create_app(
         return JSONResponse({"detail": errors}, status_code=422)
 
     return app
+
+
+def _require_queue_name(queue: str) -> None:
+    """Raise the 422 for a queue name in the path that Postgres cannot store (a NUL, say)."""
+    try:
+        _require_storable_text(queue, "queue")
+    except ValueError as exc:
+        raise _refusal(exc, "path", "queue") from None
 
 
 def _refusal(exc: ValueError, *loc: str) -> RequestValidationError:

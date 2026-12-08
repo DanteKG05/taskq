@@ -5,18 +5,24 @@
     python -m taskq get JOB_ID
     python -m taskq dead [--queue Q] [--limit N]
     python -m taskq redrive JOB_ID
+    python -m taskq rate-limit set QUEUE --rate R --burst B
+    python -m taskq rate-limit show QUEUE
+    python -m taskq rate-limit clear QUEUE
     python -m taskq worker --registry MODULE:ATTR [--queue Q] [--workers N]
                            [--visibility-timeout S] [--reap-interval S]
                            [--shutdown-timeout S]
 
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
-`dead` prints a JSON array of them, newest first. `worker` runs a `WorkerPool`
+`dead` prints a JSON array of them, newest first. `rate-limit` prints
+`{"queue", "rate", "burst"}` (D027): `set` and `show` the limit the queue now
+has, `clear` the same with `rate` and `burst` null. `worker` runs a `WorkerPool`
 until SIGINT or SIGTERM, then lets running jobs finish.
 Exit codes: 0 success (for `worker`: shut down with every job finished); 1 the
-job does not exist (or, for `redrive`, is not dead), the database refused or
-could not be reached, or `worker` gave up on jobs still running at its shutdown
-timeout; 2 the command line or `DATABASE_URL` is wrong.
+job does not exist (or, for `redrive`, is not dead; for `rate-limit show`, the
+queue has no limit), the database refused or could not be reached, or `worker`
+gave up on jobs still running at its shutdown timeout; 2 the command line or
+`DATABASE_URL` is wrong.
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
 from taskq.job import Job, job_to_dict
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
+from taskq.ratelimit import RateLimit, rate_limit_to_dict
 from taskq.registry import TaskRegistry
 
 # The default of `Backend.list_dead(limit=)`, repeated here so that `--help` can show it.
@@ -124,6 +131,41 @@ def _parser() -> argparse.ArgumentParser:
     )
     redrive.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
     redrive.set_defaults(func=_redrive)
+
+    rate_limit = commands.add_parser(
+        "rate-limit", help="set, show or clear how fast a queue's jobs are handed to workers"
+    )
+    rate_limit_commands = rate_limit.add_subparsers(dest="rate_limit_command", required=True)
+
+    limit_set = rate_limit_commands.add_parser(
+        "set", help="cap QUEUE at --rate jobs a second, --burst at once; print the limit as JSON"
+    )
+    limit_set.add_argument("queue", metavar="QUEUE", help="queue name")
+    limit_set.add_argument(
+        "--rate",
+        required=True,
+        type=_positive_rate,
+        help="jobs per second the bucket refills with, e.g. 10 or 0.5",
+    )
+    limit_set.add_argument(
+        "--burst",
+        required=True,
+        type=_positive_int,
+        help="the bucket's size: the most jobs that can go out at once (1 to 2147483647)",
+    )
+    limit_set.set_defaults(func=_rate_limit_set)
+
+    limit_show = rate_limit_commands.add_parser(
+        "show", help="print QUEUE's rate limit as JSON; exit 1 if it has none"
+    )
+    limit_show.add_argument("queue", metavar="QUEUE", help="queue name")
+    limit_show.set_defaults(func=_rate_limit_show)
+
+    limit_clear = rate_limit_commands.add_parser(
+        "clear", help="lift QUEUE's rate limit (nothing to do if it has none)"
+    )
+    limit_clear.add_argument("queue", metavar="QUEUE", help="queue name")
+    limit_clear.set_defaults(func=_rate_limit_clear)
 
     worker = commands.add_parser(
         "worker", help="run a pool of workers until SIGINT or SIGTERM, then finish running jobs"
@@ -219,6 +261,32 @@ def _redrive(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rate_limit_set(args: argparse.Namespace) -> int:
+    try:
+        limit = RateLimit(rate=args.rate, burst=args.burst)
+    except ValueError as exc:  # e.g. a burst above what the column holds, or 1e999 for the rate
+        raise _UsageError(str(exc)) from None
+    # The backend keeps the bucket's tokens when the same limit is set again (D026).
+    _backend().set_rate_limit(args.queue, limit)
+    _print_json(rate_limit_to_dict(args.queue, limit))
+    return 0
+
+
+def _rate_limit_show(args: argparse.Namespace) -> int:
+    limit = _backend().get_rate_limit(args.queue)
+    if limit is None:
+        print(f"error: queue {args.queue!r} has no rate limit", file=sys.stderr)
+        return 1
+    _print_json(rate_limit_to_dict(args.queue, limit))
+    return 0
+
+
+def _rate_limit_clear(args: argparse.Namespace) -> int:
+    _backend().set_rate_limit(args.queue, None)
+    _print_json(rate_limit_to_dict(args.queue, None))
+    return 0
+
+
 def _worker(args: argparse.Namespace) -> int:
     registry = _load_registry(args.registry)
     try:
@@ -303,6 +371,17 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if not 1 <= value <= _MAX_LIMIT:
         raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
+    return value
+
+
+def _positive_rate(text: str) -> float:
+    """argparse `type=` for a rate in jobs per second: a plain decimal number above 0."""
+    # float() alone would also take "1_0", " 5 ", "nan", "inf" and non-ASCII digits.
+    if not re.fullmatch(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number")
+    value = float(text)
+    if not 0 < value < math.inf:  # 0, 0.0e5, or 1e999 (which float() turns into infinity)
+        raise argparse.ArgumentTypeError(f"{text!r} must be greater than 0 and finite")
     return value
 
 
