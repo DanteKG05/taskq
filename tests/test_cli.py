@@ -20,9 +20,23 @@ import pytest
 import worker_app
 from pg_env import fresh_schema
 
-from taskq import InMemoryBackend, Job, JobStatus, PostgresBackend, WorkerPool, cli
+from taskq import (
+    InMemoryBackend,
+    Job,
+    JobStatus,
+    PostgresBackend,
+    RateLimit,
+    WorkerPool,
+    cli,
+)
 from taskq.cli import main
 from taskq.job import job_to_dict
+from taskq.ratelimit import MAX_BURST
+
+# Rates and bursts argparse refuses; a burst of 2**31 it accepts and `RateLimit` refuses (below).
+RATES_REFUSED = ["0", "0.0", "-1", "nan", "inf", "-inf", "1e999", "1e-999", "abc", "", "1_0", " 5",
+                 "5 ", "\uff15", "1,5", "0x10", "+5"]  # fmt: skip
+BURSTS_REFUSED = ["0", "-1", "1.5", "many", "", "1_0", " 5", "\uff15", "1e2", str(2**63)]
 
 
 @pytest.fixture
@@ -79,6 +93,19 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["redrive"],
         ["redrive", "not-a-uuid"],
         ["redrive", str(uuid.uuid4()), "extra"],
+        ["rate-limit"],
+        ["rate-limit", "frobnicate"],
+        ["rate-limit", "set"],
+        ["rate-limit", "set", "q"],
+        ["rate-limit", "set", "q", "--rate", "5"],
+        ["rate-limit", "set", "q", "--burst", "5"],
+        ["rate-limit", "set", "q", "--rate", "5", "--burst", "5", "extra"],
+        *(["rate-limit", "set", "q", "--rate", rate, "--burst", "5"] for rate in RATES_REFUSED),
+        *(["rate-limit", "set", "q", "--rate", "5", "--burst", burst] for burst in BURSTS_REFUSED),
+        ["rate-limit", "show"],
+        ["rate-limit", "show", "q", "extra"],
+        ["rate-limit", "clear"],
+        ["rate-limit", "clear", "q", "--rate", "5"],
     ],
 )
 def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -132,7 +159,15 @@ def test_values_a_job_rejects_exit_2(
 
 @pytest.mark.parametrize(
     "argv",
-    [["enqueue", "t"], ["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]],
+    [
+        ["enqueue", "t"],
+        ["get", str(uuid.uuid4())],
+        ["dead"],
+        ["redrive", str(uuid.uuid4())],
+        ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
+        ["rate-limit", "show", "q"],
+        ["rate-limit", "clear", "q"],
+    ],
 )
 @pytest.mark.parametrize("value", [None, "", "  "])
 def test_a_missing_database_url_exits_2(
@@ -156,6 +191,9 @@ def test_a_missing_database_url_exits_2(
         ["enqueue", "report-\udcff"],
         ["enqueue", "t", "--queue", "\udcff"],
         ["dead", "--queue", "\udcff"],
+        ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
+        ["rate-limit", "show", "\udcff"],
+        ["rate-limit", "clear", "\udcff"],
     ],
 )
 def test_a_lone_surrogate_argument_exits_2(
@@ -170,7 +208,15 @@ def test_a_lone_surrogate_argument_exits_2(
 
 
 @pytest.mark.parametrize(
-    "argv", [["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]]
+    "argv",
+    [
+        ["get", str(uuid.uuid4())],
+        ["dead"],
+        ["redrive", str(uuid.uuid4())],
+        ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
+        ["rate-limit", "show", "q"],
+        ["rate-limit", "clear", "q"],
+    ],
 )
 def test_an_unreachable_database_exits_1(
     argv: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -292,8 +338,24 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
 
 @pytest.mark.parametrize(
     "argv",
-    [["enqueue", "t"], ["get", str(uuid.uuid4())], ["dead"], ["redrive", str(uuid.uuid4())]],
-    ids=["enqueue", "get", "dead", "redrive"],
+    [
+        ["enqueue", "t"],
+        ["get", str(uuid.uuid4())],
+        ["dead"],
+        ["redrive", str(uuid.uuid4())],
+        ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
+        ["rate-limit", "show", "q"],
+        ["rate-limit", "clear", "q"],
+    ],
+    ids=[
+        "enqueue",
+        "get",
+        "dead",
+        "redrive",
+        "rate-limit-set",
+        "rate-limit-show",
+        "rate-limit-clear",
+    ],
 )
 def test_an_unmigrated_database_says_to_run_the_migrations(
     argv: list[str],
@@ -422,6 +484,137 @@ def test_redriving_a_job_twice_fails_the_second_time(
     code, out, err = run(capsys, "redrive", str(dead.id))
     assert (code, out) == (1, "")
     assert "is not dead" in err and "no job" not in err
+
+
+# --- rate limits: `rate-limit set`, `show` and `clear` (D026, D027) ---
+
+
+def test_a_burst_the_column_cannot_hold_exits_2_and_changes_nothing(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "rate-limit", "set", "q", "--rate", "5", "--burst", str(2**31))
+    assert (code, out) == (2, "")
+    assert err.startswith("error: burst must be between 1 and ")
+    assert cli_db.get_rate_limit("q") is None
+
+
+def test_set_stores_the_limit_and_prints_it(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = run_json(capsys, "rate-limit", "set", "mail", "--rate", "10", "--burst", "20")
+    assert data == {"queue": "mail", "rate": 10.0, "burst": 20}
+    assert cli_db.get_rate_limit("mail") == RateLimit(rate=10, burst=20)
+    assert cli_db.get_rate_limit("default") is None  # another queue is not limited
+
+
+def test_set_takes_a_fractional_rate_and_the_largest_burst(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["rate-limit", "set", "slow", "--rate", "0.5", "--burst", str(MAX_BURST)]
+    assert run_json(capsys, *argv) == {"queue": "slow", "rate": 0.5, "burst": MAX_BURST}
+    assert run_json(capsys, "rate-limit", "set", "slow", "--rate", ".25e1", "--burst", "1") == {
+        "queue": "slow",
+        "rate": 2.5,
+        "burst": 1,
+    }
+
+
+def test_set_replaces_a_limit(cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]) -> None:
+    run_json(capsys, "rate-limit", "set", "mail", "--rate", "10", "--burst", "20")
+    run_json(capsys, "rate-limit", "set", "mail", "--rate", "1", "--burst", "2")
+    assert cli_db.get_rate_limit("mail") == RateLimit(rate=1, burst=2)
+
+
+def test_a_limit_set_here_is_enforced_by_claim(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for _ in range(3):
+        cli_db.enqueue(Job(task="t", queue="mail"))
+    run_json(capsys, "rate-limit", "set", "mail", "--rate", "0.001", "--burst", "2")
+    assert cli_db.claim("mail") is not None
+    assert cli_db.claim("mail") is not None
+    assert cli_db.claim("mail") is None  # a token takes 1000 s to come back
+
+
+def test_setting_the_same_limit_again_does_not_refill_the_bucket(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A script that sets its limits at every start must not hand out a burst each time (D026)."""
+    for _ in range(3):
+        cli_db.enqueue(Job(task="t", queue="mail"))
+    argv = ["rate-limit", "set", "mail", "--rate", "0.001", "--burst", "2"]
+    run_json(capsys, *argv)
+    assert cli_db.claim("mail") is not None
+    assert cli_db.claim("mail") is not None
+    run_json(capsys, *argv)
+    assert cli_db.claim("mail") is None
+
+
+def test_raising_a_limit_does_not_top_up_the_bucket_but_clear_then_set_does(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for _ in range(4):
+        cli_db.enqueue(Job(task="t", queue="mail"))
+    run_json(capsys, "rate-limit", "set", "mail", "--rate", "0.001", "--burst", "1")
+    assert cli_db.claim("mail") is not None
+    run_json(capsys, "rate-limit", "set", "mail", "--rate", "0.001", "--burst", "5")
+    assert cli_db.claim("mail") is None  # raised, not refilled
+    run_json(capsys, "rate-limit", "clear", "mail")
+    run_json(capsys, "rate-limit", "set", "mail", "--rate", "0.001", "--burst", "2")
+    assert cli_db.claim("mail") is not None  # a new limit starts full
+    assert cli_db.claim("mail") is not None
+    assert cli_db.claim("mail") is None
+
+
+def test_show_prints_the_limit_in_the_shape_set_printed(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    printed = run_json(capsys, "rate-limit", "set", "mail", "--rate", "10", "--burst", "20")
+    assert run_json(capsys, "rate-limit", "show", "mail") == printed
+
+
+def test_show_exits_1_for_a_queue_without_a_limit(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.set_rate_limit("other", RateLimit(rate=1, burst=1))
+    code, out, err = run(capsys, "rate-limit", "show", "mail")
+    assert (code, out) == (1, "")
+    assert err == "error: queue 'mail' has no rate limit\n"
+
+
+def test_clear_lifts_the_limit(cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]) -> None:
+    for _ in range(3):
+        cli_db.enqueue(Job(task="t", queue="mail"))
+    cli_db.set_rate_limit("mail", RateLimit(rate=0.001, burst=1))
+    cli_db.set_rate_limit("other", RateLimit(rate=1, burst=1))
+    assert cli_db.claim("mail") is not None
+    assert cli_db.claim("mail") is None
+    data = run_json(capsys, "rate-limit", "clear", "mail")
+    assert data == {"queue": "mail", "rate": None, "burst": None}
+    assert cli_db.get_rate_limit("mail") is None
+    assert cli_db.claim("mail") is not None  # no cap now
+    assert cli_db.get_rate_limit("other") == RateLimit(rate=1, burst=1)
+    assert run(capsys, "rate-limit", "show", "mail")[0] == 1
+
+
+def test_clear_on_a_queue_without_a_limit_succeeds(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for _ in range(2):  # a script can run it again and again
+        assert run_json(capsys, "rate-limit", "clear", "mail") == {
+            "queue": "mail",
+            "rate": None,
+            "burst": None,
+        }
+
+
+def test_a_queue_name_with_odd_characters_round_trips(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    queue = "tenant/42 mail—é"
+    run_json(capsys, "rate-limit", "set", queue, "--rate", "3", "--burst", "3")
+    assert run_json(capsys, "rate-limit", "show", queue)["queue"] == queue
+    assert cli_db.get_rate_limit(queue) == RateLimit(rate=3, burst=3)
 
 
 def test_python_dash_m_taskq_runs_main(

@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from taskq.job import _require_aware
 
@@ -56,6 +57,19 @@ class RateLimit:
         # `0 < x < inf` is false for NaN, which a plain `rate <= 0` check lets through.
         if not 0 < _as_float(self.rate, "rate") < math.inf:
             raise ValueError("rate must be a positive, finite number of jobs per second")
+
+
+def rate_limit_to_dict(queue: str, limit: RateLimit | None) -> dict[str, Any]:
+    """`limit` as a dict that `json.dumps` accepts: `{"queue", "rate", "burst"}` (D027).
+
+    `rate` is always a float, so the same limit prints the same on every backend
+    (Postgres stores a `double precision`; the in-memory backend keeps what it was
+    given). `None` gives `rate` and `burst` as `None`: the queue has no limit. The
+    command line and the admin HTTP API both use this shape.
+    """
+    if limit is None:
+        return {"queue": queue, "rate": None, "burst": None}
+    return {"queue": queue, "rate": float(limit.rate), "burst": limit.burst}
 
 
 def refill(tokens: float, last: datetime, now: datetime, limit: RateLimit) -> float:

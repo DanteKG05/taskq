@@ -14,7 +14,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue.
 - **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs and re-drive behind a bearer token (see [HTTP API](#http-api)).
-- **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends (see [Rate limits](#rate-limits)).
+- **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -41,14 +41,14 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.job` | `Job` model and status enum |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
-| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), and `worker`, which runs a pool until SIGINT or SIGTERM |
+| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs, per-queue rate limits |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
-| `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit` |
+| `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay) |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, with bearer-token authentication |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, with bearer-token authentication |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -59,8 +59,8 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
-- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; open: queue statistics in the CLI, #55)
-- [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API, and a worker that waits for the next token, are not yet done)
+- [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; open: queue statistics in the CLI, #55)
+- [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
 
 ## Usage (so far)
@@ -203,6 +203,17 @@ backend.get_rate_limit("mail")  # RateLimit(rate=10, burst=20)
 backend.set_rate_limit("mail", None)  # lift the cap
 ```
 
+Without writing code, from the shell or over the [HTTP API](#http-api) ([D027](DECISIONS.md)):
+
+```bash
+python -m taskq rate-limit set mail --rate 10 --burst 20   # {"queue": "mail", "rate": 10.0, "burst": 20}
+python -m taskq rate-limit show mail                       # the same; exits 1 if the queue has no limit
+python -m taskq rate-limit clear mail                      # {"queue": "mail", "rate": null, "burst": null}
+
+curl -X PUT -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/json" \
+    -d '{"rate": 10, "burst": 20}' http://127.0.0.1:8000/queues/mail/rate-limit
+```
+
 While the bucket is empty, `claim` returns `None` for that queue even though jobs are due; they stay queued and go out as tokens accrue. Details ([D026](DECISIONS.md)):
 
 - A new limit starts with a full bucket: `burst` jobs can go out at once. Setting the same limit again, for instance whenever your application starts, does not refill it, and raising a limit does not top the bucket up; clearing a limit and setting one later does start full.
@@ -210,6 +221,7 @@ While the bucket is empty, `claim` returns `None` for that queue even though job
 - A token is spent only when a job is returned, so polling an empty queue costs nothing.
 - Claims on a limited queue take turns (the bucket is one database row), and a worker that gets `None` waits `idle_wait` (0.5 s by default) before asking again, so give workers of a queue limited to a high rate a smaller `idle_wait`, or run several.
 - Run `python -m taskq.migrate` first: the buckets live in a new table.
+- `set` is the same call as `set_rate_limit`, so a script or deploy step that sets its limits at every start is safe: setting the limit a queue already has keeps its tokens.
 
 ## Command line
 
@@ -234,6 +246,16 @@ python -m taskq redrive 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
 
 `redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything. There is no option to re-drive many jobs at once (#45); loop over `dead` instead, for example `python -m taskq dead --queue mail | jq -r '.[].id' | xargs -n1 python -m taskq redrive`. A usage error exits 2, as for `get`.
 
+Cap how fast a queue's jobs are handed to workers (see [Rate limits](#rate-limits)), look at the cap, and lift it. All three print `{"queue", "rate", "burst"}` as JSON, with `rate` and `burst` null after `clear`:
+
+```bash
+python -m taskq rate-limit set mail --rate 10 --burst 20
+python -m taskq rate-limit show mail | jq .rate
+python -m taskq rate-limit clear mail
+```
+
+`--rate` is jobs per second (a decimal number above 0, such as `0.5` for one job every two seconds) and `--burst` the most jobs that can go out at once (1 to 2147483647). Setting the limit a queue already has does not refill its bucket, and a replaced limit keeps its tokens ([D026](DECISIONS.md)). `show` exits 1 with `queue '…' has no rate limit` if there is none; `clear` succeeds either way, so it can be run again. A usage error, including a rate or burst `RateLimit` refuses, exits 2 and changes nothing.
+
 Run a worker process from the shell. `--registry` names a `TaskRegistry` as `module:attribute`, imported from the current directory or the Python path:
 
 ```bash
@@ -244,7 +266,7 @@ On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to
 
 ## HTTP API
 
-A small admin API over a backend, for looking up, enqueuing and re-driving jobs without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
+A small admin API over a backend, for looking up, enqueuing and re-driving jobs and setting a queue's rate limit without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
 
 ```bash
 pip install -e ".[api]" uvicorn   # from a checkout of this repository
@@ -283,6 +305,8 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/j
 curl -H "Authorization: Bearer $TASKQ_API_TOKEN" "http://127.0.0.1:8000/jobs/dead?queue=mail&limit=20"
 curl -X POST -H "Authorization: Bearer $TASKQ_API_TOKEN" \
     http://127.0.0.1:8000/jobs/3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10/redrive
+curl -X PUT -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/json" \
+    -d '{"rate": 10, "burst": 20}' http://127.0.0.1:8000/queues/mail/rate-limit
 ```
 
 | Request | Response |
@@ -292,8 +316,13 @@ curl -X POST -H "Authorization: Bearer $TASKQ_API_TOKEN" \
 | `POST /jobs` | 201 with the job it added; 200 with the stored job, and nothing added, if the queue already has one with that `idempotency_key`; 422 if the body is not a valid job. |
 | `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; leave it out for every queue, an empty value names the queue `""`) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
 | `POST /jobs/{id}/redrive` | 200 with the job, now `queued`, due at once, `attempts` back to 0 and `last_error` kept; 404 `{"detail": "no job <id>"}` if there is none; 409 `{"detail": "…"}` if the job is not dead; 422 if the id is not a UUID. Takes no body. |
+| `PUT /queues/{queue}/rate-limit` | Body `{"rate": 10, "burst": 20}`. 200 `{"queue": "mail", "rate": 10.0, "burst": 20}`, the limit the queue now has; 422 for a rate or burst `RateLimit` refuses (a rate above 0 and finite, a burst from 1 to 2147483647, both numbers, no other fields). |
+| `GET /queues/{queue}/rate-limit` | 200 in the same shape; 404 `{"detail": "queue 'mail' has no rate limit"}` if there is none. |
+| `DELETE /queues/{queue}/rate-limit` | 204 with no body, also if the queue had no limit. |
 
 `GET /jobs/dead` is the API's `python -m taskq dead`, and `POST /jobs/{id}/redrive` its `redrive`, with the same effect (D015). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
+
+The rate-limit routes are `set_rate_limit`, `get_rate_limit` and `set_rate_limit(queue, None)` with the semantics of [D026](DECISIONS.md): a limit replaced by the same one keeps its tokens, a limit set after a `DELETE` starts full. A queue name may contain `/` or other characters if the client escapes them as for any URL path (`/queues/tenant%2F42/rate-limit` or `/queues/tenant/42/rate-limit`), is at most 255 characters, and may not contain NUL (422). Whoever holds the token can slow a queue to a crawl or lift its limit, so it is as much an operator's power as re-driving.
 
 `POST /jobs` takes a JSON object, sent with `Content-Type: application/json`:
 

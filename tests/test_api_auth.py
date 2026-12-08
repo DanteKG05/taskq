@@ -146,6 +146,12 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
     assert any(path.startswith("/jobs/") for _, path in operations)
     assert ("GET", "/jobs/dead") in operations
     assert any(path.endswith("/redrive") for _, path in operations)
+    limit_methods = {
+        method
+        for method, path in operations
+        if path.startswith("/queues/") and path.endswith("/rate-limit")
+    }
+    assert {"PUT", "GET", "DELETE"} <= limit_methods
     with TestClient(app) as client:
         public = {
             (method, path)
