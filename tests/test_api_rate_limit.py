@@ -201,6 +201,7 @@ def test_nan_and_infinity_in_the_body_are_422(raw: bytes) -> None:
         {"content": b'{"rate": 1, "burst": 1}'},  # not declared as JSON (D024)
         {"json": [1, 2]},
         {"json": "text"},
+        {"content": b"{not json", "headers": {"content-type": "application/json"}},
     ],
 )
 def test_a_body_that_is_not_a_limit_is_422(kwargs: dict[str, Any]) -> None:
@@ -215,7 +216,7 @@ def test_a_body_that_cannot_be_decoded_is_400() -> None:
     backend = _RecordingBackend()
     with _client(backend) as client:
         response = client.put(
-            _url("mail"), content=b"{not json", headers={"content-type": "application/json"}
+            _url("mail"), content=b'{"rate": "\xff"}', headers={"content-type": "application/json"}
         )
     assert response.status_code == 400
     assert backend.calls == 0
