@@ -19,6 +19,7 @@ import psycopg
 import pytest
 import worker_app
 from pg_env import fresh_schema
+from thread_utils import join_taskq_threads
 
 from taskq import (
     InMemoryBackend,
@@ -789,9 +790,7 @@ def test_worker_exits_1_when_jobs_outlive_the_shutdown_timeout(
         assert stored.status is JobStatus.RUNNING
     finally:
         release.set()
-        for thread in threading.enumerate():
-            if thread.name.startswith("taskq-"):
-                thread.join(TIMEOUT)
+        join_taskq_threads(TIMEOUT)
 
 
 def test_worker_runs_jobs_on_postgres(
@@ -834,9 +833,7 @@ def test_a_second_signal_aborts_a_shutdown_that_is_waiting_on_a_stuck_job(
             main(["worker", "--registry", "worker_app:registry", "--workers", "1"])
     finally:
         release.set()
-        for thread in threading.enumerate():
-            if thread.name.startswith("taskq-"):
-                thread.join(TIMEOUT)
+        join_taskq_threads(TIMEOUT)
 
 
 def test_worker_exits_1_when_the_tables_are_missing(
