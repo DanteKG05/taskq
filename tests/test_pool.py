@@ -13,6 +13,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from thread_utils import join_taskq_threads
 
 from taskq import Backend, Backoff, InMemoryBackend, Job, JobStatus, TaskRegistry, WorkerPool
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
@@ -58,10 +59,8 @@ class _Running:
 
 def _join_pool_threads() -> None:
     """Wait for threads a pool abandoned, so they cannot touch the database later."""
-    for thread in threading.enumerate():
-        if thread.name.startswith("taskq-"):
-            thread.join(TIMEOUT)
-            assert not thread.is_alive()
+    for thread in join_taskq_threads(TIMEOUT):
+        assert not thread.is_alive()
 
 
 # --- concurrency ---
