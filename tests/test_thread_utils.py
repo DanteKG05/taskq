@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 
 import pytest
@@ -30,13 +31,17 @@ def fake_enumerate(monkeypatch: pytest.MonkeyPatch, *threads: FakeThread) -> Non
 
 
 def test_a_thread_that_is_still_starting_is_retried_until_it_can_be_joined(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     starting = FakeThread("taskq-worker-0", not_started_joins=3)
     fake_enumerate(monkeypatch, starting)
 
-    assert join_taskq_threads(5.0) == [starting]
+    with caplog.at_level(logging.WARNING, logger="thread_utils"):
+        assert join_taskq_threads(5.0) == [starting]
     assert starting.joins == 4  # three refusals, then the join
+    # One record per thread, naming it, so a flaky CI run says which thread was caught.
+    assert [r.getMessage() for r in caplog.records if "taskq-worker-0" in r.getMessage()]
+    assert len(caplog.records) == 1
 
 
 def test_only_taskq_threads_are_joined(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,6 +72,7 @@ def test_other_join_errors_are_not_retried(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_a_real_thread_is_joined() -> None:
+    """Smoke test only: the half-started window cannot be produced on demand (see the fakes)."""
     release = threading.Event()
     thread = threading.Thread(target=release.wait, name="taskq-real", daemon=True)
     thread.start()
