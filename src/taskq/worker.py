@@ -11,6 +11,9 @@ handler its `TaskRegistry` has for the job's task name:
   delay: the task's own `Backoff` from the registry, else the worker's default
   (DECISIONS.md D018).
 
+When nothing was claimed the loop waits `idle_wait`, or less if a rate limit
+refused and its next token arrives sooner (DECISIONS.md D028).
+
 Handler exceptions never escape the loop. Errors from the backend itself
 (e.g. the database is unreachable) do, so a misconfigured worker stops
 instead of spinning; the one exception is a job whose claim was lost while it
@@ -28,7 +31,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError, ClaimResult
 from taskq.job import Job, JobStatus
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
@@ -96,7 +99,10 @@ class Worker:
     is available *right now*, not that the queue is empty (on Postgres, due
     jobs row-locked by another session are skipped, D009). After a job is
     processed the next claim happens at once, so a backlog drains without
-    waiting.
+    waiting. On a rate-limited queue whose bucket is empty, the worker waits
+    only until the next token arrives if that is sooner than `idle_wait`, so it
+    keeps up with the limit without a small `idle_wait`. It never waits longer
+    than `idle_wait`, so a limit that is raised or cleared is noticed (D028).
 
     `visibility_timeout` is how long each claim lasts before `reap()` may take
     the job back (D013); it must exceed the longest normal handler run time.
@@ -153,14 +159,24 @@ class Worker:
         """Claim and run jobs until `stop()` is called."""
         logger.info("worker started", extra={"queue": self.queue})
         while not self._stopping.is_set():
-            if not self.run_once():
-                self._wait(self.idle_wait)
+            result = self._claim_and_run()
+            if result.job is None:
+                self._wait(self._pause(result.next_token_at))
         logger.info("worker stopped", extra={"queue": self.queue})
 
     def _policy_for(self, job: Job) -> Backoff:
         """The task's own retry policy, else the worker's default (also for unknown tasks)."""
         policy = self.registry.backoff_for(job.task)
         return policy if policy is not None else self.backoff
+
+    def _pause(self, next_token_at: datetime | None) -> float:
+        """Seconds to wait after a claim that returned no job."""
+        if next_token_at is None:
+            return self.idle_wait
+        # The clock is read again: the claim itself took some of the time. Both
+        # ends are converted to UTC so a DST change cannot skew the difference.
+        until_token = (next_token_at - self._clock().astimezone(UTC)).total_seconds()
+        return min(max(until_token, 0.0), self.idle_wait)
 
     def run_once(self) -> bool:
         """Claim one due job and run it to completion. Returns False if none was claimed.
@@ -175,11 +191,16 @@ class Worker:
         for a job that no longer exists, propagates. `BaseException`s that are not `Exception`s
         (KeyboardInterrupt, SystemExit) propagate and leave the job RUNNING.
         """
-        job = self.backend.claim(
+        return self._claim_and_run().job is not None
+
+    def _claim_and_run(self) -> ClaimResult:
+        """`run_once`, keeping what the claim said about the rate limit."""
+        claim = self.backend.claim_or_next_token(
             self.queue, now=self._clock(), visibility_timeout=self.visibility_timeout
         )
+        job = claim.job
         if job is None:
-            return False
+            return claim
 
         handler = self.registry.get(job.task)
         exc: Exception | None = None
@@ -246,4 +267,4 @@ class Worker:
             exc_info=exc,
             extra=extra,
         )
-        return True
+        return claim

@@ -15,7 +15,17 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from thread_utils import join_taskq_threads
 
-from taskq import Backend, Backoff, InMemoryBackend, Job, JobStatus, TaskRegistry, WorkerPool
+from taskq import (
+    Backend,
+    Backoff,
+    ClaimResult,
+    InMemoryBackend,
+    Job,
+    JobStatus,
+    RateLimit,
+    TaskRegistry,
+    WorkerPool,
+)
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 
 TIMEOUT = 10.0
@@ -199,7 +209,9 @@ class _FailingReap(InMemoryBackend):
 
 
 class _FailingClaim(InMemoryBackend):
-    def claim(self, *args: object, **kwargs: object) -> Job | None:  # type: ignore[override]
+    def claim_or_next_token(  # type: ignore[override]
+        self, *args: object, **kwargs: object
+    ) -> ClaimResult:
         raise RuntimeError("database is down")
 
 
@@ -240,12 +252,14 @@ def test_a_backend_error_still_lets_jobs_in_flight_finish() -> None:
             self.claims = 0
             self._claims_lock = threading.Lock()
 
-        def claim(self, *args: object, **kwargs: object) -> Job | None:  # type: ignore[override]
+        def claim_or_next_token(  # type: ignore[override]
+            self, *args: object, **kwargs: object
+        ) -> ClaimResult:
             with self._claims_lock:
                 self.claims += 1
                 if self.claims == 2:
                     raise RuntimeError("database is down")
-            return super().claim(*args, **kwargs)  # type: ignore[arg-type]
+            return super().claim_or_next_token(*args, **kwargs)  # type: ignore[arg-type]
 
     backend = ClaimFailsOnSecondCall()
     registry = TaskRegistry()
@@ -414,3 +428,37 @@ def test_the_reaper_log_does_not_claim_a_queue(caplog: pytest.LogCaptureFixture)
 def test_invalid_settings_are_rejected(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         WorkerPool(InMemoryBackend(), TaskRegistry(), **kwargs)  # type: ignore[arg-type]
+
+
+# --- rate limits (D028) ---
+
+
+def test_a_pools_workers_wait_for_the_next_token(backend: Backend) -> None:
+    # One worker, so the virtual time its waits add up to is the time that passed.
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    now = t0
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=t0)
+    for _ in range(5):
+        backend.enqueue(Job(task="t", run_at=t0))
+    ran: list[datetime] = []
+    registry = TaskRegistry()
+
+    def wait(seconds: float) -> None:
+        nonlocal now
+        now += timedelta(seconds=seconds)
+        if now > t0 + timedelta(seconds=30):  # a regression fails instead of hanging
+            pool.stop()
+
+    @registry.task("t")
+    def handle(job: Job) -> None:
+        ran.append(now)
+        if len(ran) == 5:
+            pool.stop()
+
+    pool = WorkerPool(backend, registry, workers=1, clock=lambda: now, wait=wait)
+
+    assert _Running(pool).finish() is True
+
+    assert len(ran) == 5
+    assert timedelta(seconds=0.4) <= ran[-1] - t0 < timedelta(seconds=0.401)
+    _join_pool_threads()

@@ -1,6 +1,6 @@
 """taskq: a durable background job queue backed by Postgres."""
 
-from taskq.backend import Backend, ClaimLostError, InMemoryBackend, NotDeadError
+from taskq.backend import Backend, ClaimLostError, ClaimResult, InMemoryBackend, NotDeadError
 from taskq.job import Job, JobStatus
 from taskq.pool import WorkerPool
 from taskq.postgres import PostgresBackend
@@ -13,6 +13,7 @@ __all__ = [
     "Backend",
     "Backoff",
     "ClaimLostError",
+    "ClaimResult",
     "Handler",
     "InMemoryBackend",
     "Job",
