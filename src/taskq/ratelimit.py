@@ -19,7 +19,8 @@ Everything here is pure. Time is passed in, never read, and must be timezone-awa
 readings. Python subtracts and compares two datetimes that share one `tzinfo` (what
 psycopg returns for `timestamptz`) as naive values, which is an hour off across a DST
 change. Nothing here touches a backend: the backends keep the state and call these
-functions from `claim` and `set_rate_limit` (D026).
+functions from `claim_or_next_token` (which `claim` goes through) and
+`set_rate_limit` (D026, D028).
 """
 
 from __future__ import annotations

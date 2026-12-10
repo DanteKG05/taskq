@@ -678,10 +678,11 @@ _T0 = datetime(2030, 1, 1, 12, 0, 0, tzinfo=UTC)
 class _VirtualTime:
     """A clock that only moves when the worker waits (or a test moves it)."""
 
-    def __init__(self) -> None:
+    def __init__(self, stop_after: int | None = None) -> None:
         self.now = _T0
         self.waits: list[float] = []
         self.worker: Worker | None = None
+        self.stop_after = stop_after
 
     def clock(self) -> datetime:
         return self.now
@@ -689,7 +690,8 @@ class _VirtualTime:
     def wait(self, seconds: float) -> None:
         self.waits.append(seconds)
         self.now += timedelta(seconds=seconds)
-        if len(self.waits) > 200:  # a regression fails instead of spinning
+        # The cap of 200 makes a regression fail instead of spinning.
+        if len(self.waits) == self.stop_after or len(self.waits) > 200:
             assert self.worker is not None
             self.worker.stop()
 
@@ -742,19 +744,13 @@ def test_an_empty_limited_queue_is_polled_at_idle_wait_once_a_token_is_back(
 ) -> None:
     backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=_T0)
     backend.enqueue(Job(task="t", run_at=_T0))
-    time = _VirtualTime()
+    time = _VirtualTime(stop_after=3)
     registry = TaskRegistry()
     registry.register("t", lambda job: None)
     worker = Worker(backend, registry, clock=time.clock, wait=time.wait)
     time.worker = worker
     assert worker.run_once() is True  # empties the bucket, and the queue
 
-    def stop_after_three(seconds: float) -> None:
-        time.wait(seconds)
-        if len(time.waits) == 3:
-            worker.stop()
-
-    worker._wait = stop_after_three
     worker.run()
 
     # One short wait for the token, then the usual idle polling: no busy loop.

@@ -56,6 +56,9 @@ class WorkerPool:
     `shutdown_timeout` bounds how long `run()` waits for running jobs after
     `stop()`.
 
+    On a rate-limited queue the workers take turns waiting for the next token,
+    so adding workers does not add claims while the bucket is empty (D028).
+
     Handlers run on several threads at once, so they must be thread-safe. The
     backend must be too (both bundled backends are, D007).
 
@@ -102,6 +105,8 @@ class WorkerPool:
         self._clock = clock
         self._stopping = threading.Event()
         self._reap_wait = reap_wait if reap_wait is not None else self._stopping.wait
+        # On a rate-limited queue, one worker at a time waits for the next token (D028).
+        token_turn = threading.Lock()
         # Built here so that `stop()` before `run()` stops them too.
         self._workers = [
             Worker(
@@ -114,6 +119,7 @@ class WorkerPool:
                 rng=rng,
                 clock=clock,
                 wait=wait,
+                token_turn=token_turn,
             )
             for _ in range(workers)
         ]

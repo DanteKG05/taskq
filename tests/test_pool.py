@@ -11,6 +11,7 @@ import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 import pytest
 from thread_utils import join_taskq_threads
@@ -461,4 +462,122 @@ def test_a_pools_workers_wait_for_the_next_token(backend: Backend) -> None:
 
     assert len(ran) == 5
     assert timedelta(seconds=0.4) <= ran[-1] - t0 < timedelta(seconds=0.401)
+    _join_pool_threads()
+
+
+def test_only_one_worker_of_a_pool_waits_for_the_next_token(backend: Backend) -> None:
+    # The clock stands still, so once the burst is spent every claim is refused.
+    workers = 4
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    refused = threading.Semaphore(0)
+
+    class _CountingRefusals:
+        def __getattr__(self, name: str) -> object:
+            return getattr(backend, name)
+
+        def claim_or_next_token(self, *args: Any, **kwargs: Any) -> ClaimResult:
+            result = backend.claim_or_next_token(*args, **kwargs)
+            if result.next_token_at is not None:
+                refused.release()
+            return result
+
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=3), now=t0)
+    for _ in range(10):
+        backend.enqueue(Job(task="t", run_at=t0))
+    ran: list[uuid.UUID] = []
+    waits: list[float] = []
+    stopped = threading.Event()
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        assert stopped.wait(TIMEOUT)
+
+    registry = TaskRegistry()
+    registry.register("t", lambda job: ran.append(job.id))
+    pool = WorkerPool(
+        cast(Backend, _CountingRefusals()),
+        registry,
+        workers=workers,
+        clock=lambda: t0,
+        wait=wait,
+    )
+    running = _Running(pool)
+    for _ in range(workers):
+        assert refused.acquire(timeout=TIMEOUT)
+    pool.stop()
+    stopped.set()
+
+    assert running.finish() is True
+    assert len(ran) == 3
+    assert waits == [0.1]  # the other three queued for their turn, not for a timer
+    _join_pool_threads()
+
+
+def test_a_worker_gives_up_its_turn_before_it_runs_the_job(backend: Backend) -> None:
+    # Each handler waits for the other, so the second token has to be claimed
+    # while the first job is still running.
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    now = t0
+    clock_lock = threading.Lock()
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=t0)
+    # Claimed in this order: the bucket hands out one job at a time.
+    for n in range(3):
+        backend.enqueue(Job(task="t", payload={"n": n}, run_at=t0 + timedelta(seconds=n - 3)))
+    meeting = threading.Barrier(2, timeout=TIMEOUT)
+    met = threading.Semaphore(0)
+
+    stopped = threading.Event()
+
+    def wait(seconds: float) -> None:
+        nonlocal now
+        if seconds < 0.5:  # a wait for a token: let that much time pass
+            with clock_lock:
+                now += timedelta(seconds=seconds)
+        else:  # idle: time must not run on, or the claims in flight would expire
+            assert stopped.wait(TIMEOUT)
+
+    def handle(job: Job) -> None:
+        if job.payload["n"] > 0:  # the first job returns at once; the other two must overlap
+            meeting.wait()
+            met.release()
+
+    registry = TaskRegistry()
+    registry.register("t", handle)
+    pool = WorkerPool(backend, registry, workers=2, clock=lambda: now, wait=wait)
+    running = _Running(pool)
+
+    assert met.acquire(timeout=TIMEOUT)
+    assert met.acquire(timeout=TIMEOUT)
+    pool.stop()
+    stopped.set()
+    assert running.finish() is True
+    _join_pool_threads()
+
+
+def test_stop_ends_the_wait_for_a_token_and_for_a_turn() -> None:
+    # Real waits: a token every 1000 s and an hour-long idle_wait, so run() can
+    # only return in time if stop() ends both kinds of waiting.
+    workers = 4
+    refused = threading.Semaphore(0)
+
+    class _CountingRefusals(InMemoryBackend):
+        def claim_or_next_token(self, *args: Any, **kwargs: Any) -> ClaimResult:
+            result = super().claim_or_next_token(*args, **kwargs)
+            if result.next_token_at is not None:
+                refused.release()
+            return result
+
+    backend = _CountingRefusals()
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1))
+    first = backend.enqueue(Job(task="t"))
+    second = backend.enqueue(Job(task="t"))
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    running = _Running(WorkerPool(backend, registry, workers=workers, idle_wait=3600))
+    for _ in range(workers):
+        assert refused.acquire(timeout=TIMEOUT)
+
+    assert running.stop() is True
+    assert _stored(backend, first.id).status is JobStatus.SUCCEEDED
+    assert _stored(backend, second.id).status is JobStatus.QUEUED
     _join_pool_threads()
