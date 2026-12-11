@@ -42,7 +42,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs, per-queue rate limits |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs, per-queue rate limits, job counts per queue and status |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
@@ -188,6 +188,19 @@ for dead in dead_jobs:  # after fixing the cause; the list is a snapshot
     except NotDeadError:
         pass  # someone else re-drove it since the list was read
 ```
+
+### Queue statistics
+
+`stats()` counts jobs by status, per queue, for a health check or a dashboard:
+
+```python
+from taskq import JobStatus
+
+for queue, counts in backend.stats().items():  # backend.stats("mail") for one queue
+    print(queue, counts[JobStatus.QUEUED], counts[JobStatus.DEAD])
+```
+
+Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so call it every minute rather than in a request path ([D029](DECISIONS.md)).
 
 ### Rate limits
 

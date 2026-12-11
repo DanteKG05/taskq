@@ -1162,6 +1162,119 @@ def test_concurrent_redrive_and_claim_never_lose_or_double_a_job(backend: Backen
     assert sorted(claimed) == sorted(job.id for job in jobs)
 
 
+# --- queue statistics (D029) ---------------------------------------------------------
+
+
+def _counts(
+    queued: int = 0, running: int = 0, succeeded: int = 0, dead: int = 0
+) -> dict[JobStatus, int]:
+    return {
+        JobStatus.QUEUED: queued,
+        JobStatus.RUNNING: running,
+        JobStatus.SUCCEEDED: succeeded,
+        JobStatus.DEAD: dead,
+    }
+
+
+def test_stats_of_an_empty_backend_is_empty(backend: Backend) -> None:
+    assert backend.stats() == {}
+    assert backend.stats("default") == {}
+
+
+def test_stats_follow_a_job_through_its_lifecycle(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = backend.enqueue(Job(task="t", max_attempts=2, run_at=t0))
+    assert backend.stats() == {"default": _counts(queued=1)}
+
+    claimed = _claim(backend, now=t0)
+    assert backend.stats() == {"default": _counts(running=1)}
+
+    # Waiting out a backoff is still QUEUED, though not due.
+    backend.fail(claimed, "boom", retry_at=t0 + timedelta(hours=1))
+    assert backend.claim(now=t0) is None
+    assert backend.stats() == {"default": _counts(queued=1)}
+
+    claimed = _claim(backend, now=t0 + timedelta(hours=1))
+    backend.fail(claimed, "boom again")
+    assert backend.stats() == {"default": _counts(dead=1)}
+
+    backend.redrive(job.id, now=t0)
+    assert backend.stats() == {"default": _counts(queued=1)}
+
+    backend.ack(_claim(backend, now=t0))
+    assert backend.stats() == {"default": _counts(succeeded=1)}
+
+
+def test_stats_count_an_expired_claim_as_running_until_it_is_reaped(backend: Backend) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    backend.enqueue(Job(task="t", run_at=t0))
+    _claim(backend, now=t0, visibility_timeout=timedelta(seconds=1))
+    # Long past the claim's expiry on any clock stats could use: only reap moves it.
+    assert backend.stats() == {"default": _counts(running=1)}
+    assert backend.reap(now=t0 + timedelta(seconds=1)) == 1
+    assert backend.stats() == {"default": _counts(queued=1)}
+
+
+def test_stats_count_each_queue_separately(backend: Backend) -> None:
+    for queue, n in (("mail", 3), ("images", 2), ("", 1)):
+        for _ in range(n):
+            backend.enqueue(Job(task="t", queue=queue))
+    backend.ack(_claim(backend, "mail"))
+    _claim(backend, "images")
+    _kill(backend, queue="reports")
+
+    stats = backend.stats()
+    assert stats == {
+        "": _counts(queued=1),
+        "images": _counts(queued=1, running=1),
+        "mail": _counts(queued=2, succeeded=1),
+        "reports": _counts(dead=1),
+    }
+    assert list(stats) == ["", "images", "mail", "reports"]
+    for queue, counts in stats.items():
+        assert backend.stats(queue) == {queue: counts}  # "" is a queue, not "all queues"
+        assert list(counts) == list(JobStatus)
+        assert all(isinstance(status, JobStatus) for status in counts)
+    assert backend.stats("no-such-queue") == {}
+
+
+def test_stats_leave_out_a_queue_with_a_rate_limit_and_no_jobs(backend: Backend) -> None:
+    backend.set_rate_limit("mail", RateLimit(rate=1, burst=1))
+    assert backend.stats() == {}
+    assert backend.stats("mail") == {}
+
+
+def test_stats_count_every_job_once_while_workers_move_them(backend: Backend) -> None:
+    # Workers take jobs from queued to running to succeeded while another thread
+    # reads statistics. Each reading is one snapshot, so it adds up to every job:
+    # counting status by status would miss or double-count the ones that moved.
+    n_jobs, n_workers = 120, 4
+    for _ in range(n_jobs):
+        backend.enqueue(Job(task="t"))
+    failures: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            while (job := backend.claim()) is not None:
+                backend.ack(job)
+        except BaseException as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(n_workers)]
+    for t in threads:
+        t.start()
+    totals = []
+    while any(t.is_alive() for t in threads):
+        totals.append(sum(backend.stats()["default"].values()))
+    for t in threads:
+        t.join()
+
+    if failures:
+        raise failures[0]
+    assert totals == [n_jobs] * len(totals)
+    assert backend.stats() == {"default": _counts(succeeded=n_jobs)}
+
+
 # --- priorities (D020) ---------------------------------------------------------------
 
 

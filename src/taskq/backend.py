@@ -11,6 +11,8 @@ from __future__ import annotations
 import dataclasses
 import threading
 import uuid
+from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -188,12 +190,38 @@ class Backend(Protocol):
         """The queue's rate limit, or None if it has none."""
         ...
 
+    def stats(self, queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
+        """Count jobs by status for each queue: `{queue: {status: count}}`.
+
+        With `queue`, only that queue's jobs are counted; without, every
+        queue's, listed in name order. Each queue in the result has every
+        JobStatus, with 0 for a status none of its jobs has. A queue with no
+        jobs is absent (the result is `{}` if nothing is counted), whether or
+        not it has a rate limit.
+
+        Statuses are as stored: QUEUED includes jobs that are not due yet, and
+        RUNNING includes jobs whose claim has expired but that `reap` has not
+        returned yet. The counts are one snapshot, so a job that changes status
+        during the call is counted exactly once (DECISIONS.md D029).
+        """
+        ...
+
     def get(self, job_id: uuid.UUID) -> Job | None: ...
 
 
 def _require_limit(limit: int) -> None:
     if limit < 1:
         raise ValueError("limit must be at least 1")
+
+
+def _stats_from_counts(
+    counts: Iterable[tuple[str, str, int]],
+) -> dict[str, dict[JobStatus, int]]:
+    """`Backend.stats`'s result from (queue, status, count) triples, one per pair with jobs."""
+    stats: dict[str, dict[JobStatus, int]] = {}
+    for queue, status, count in sorted(counts):
+        stats.setdefault(queue, dict.fromkeys(JobStatus, 0))[JobStatus(status)] = count
+    return stats
 
 
 def _claim_expiry(now: datetime, visibility_timeout: timedelta) -> datetime:
@@ -367,6 +395,15 @@ class InMemoryBackend:
         with self._lock:
             bucket = self._buckets.get(queue)
             return None if bucket is None else bucket.limit
+
+    def stats(self, queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
+        with self._lock:
+            counts = Counter(
+                (j.queue, j.status)
+                for j in self._jobs.values()
+                if queue is None or j.queue == queue
+            )
+        return _stats_from_counts((name, status, n) for (name, status), n in counts.items())
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:
