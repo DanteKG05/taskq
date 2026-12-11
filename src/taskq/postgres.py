@@ -42,6 +42,7 @@ from taskq.backend import (
     NotDeadError,
     _claim_expiry,
     _require_limit,
+    _stats_from_counts,
 )
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
 from taskq.ratelimit import RateLimit, advance, change_limit, refill, try_take
@@ -228,6 +229,16 @@ _REDRIVE = f"""
     SET status = 'queued', attempts = 0, run_at = %(now)s, updated_at = now()
     WHERE id = %(id)s AND status = 'dead'
     RETURNING {_JOB_COLUMNS}
+"""
+
+# stats (D029): one statement, so one snapshot, and a job that changes status
+# meanwhile is counted once. No index serves it (the partial indexes on status
+# hold only queued, running or dead rows), so it reads the whole table.
+_STATS = """
+    SELECT queue, status, count(*)
+    FROM taskq_jobs
+    WHERE %(queue)s::text IS NULL OR queue = %(queue)s::text
+    GROUP BY queue, status
 """
 
 _SELECT_STATUS = """
@@ -533,6 +544,16 @@ class PostgresBackend:
         with self._connect() as conn:
             row = conn.execute(_SELECT_LIMIT, (queue,)).fetchone()
         return None if row is None else RateLimit(rate=row[0], burst=row[1])
+
+    def stats(self, queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
+        """See `Backend.stats`. Reads committed state.
+
+        The cost grows with the number of jobs in the table, finished ones
+        included, also when `queue` is given (D029).
+        """
+        with self._connect() as conn:
+            rows = conn.execute(_STATS, {"queue": queue}).fetchall()
+        return _stats_from_counts(rows)
 
     @staticmethod
     def _claim_lost_error(

@@ -451,3 +451,27 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Return the bucket's tokens from `GET` and `show`:* useful for debugging, but the number is out of date when it arrives, and it would put the bucket's representation (D021, D026) into a public contract. The debug log of `claim` (D026) is the place to look for now.
 
 **Consequences:** An operator, or a deploy script, can set a limit without writing code, and whoever holds the API token can now slow a queue or lift its limit, as they can already re-drive dead jobs (D025). There is no listing of limits, so an operator has to know the queue's name (the backend has none, and a queue without jobs or a limit is not visible anywhere). The worker still does not know when the next token arrives and polls at `idle_wait` (D026; #78), so after setting a high rate its `idle_wait` may still need to be small. A queue name that Postgres cannot store (#38) is refused by each front end in the way it can be sent: the API answers 422 for a NUL (a lone surrogate cannot arrive in a URL), and the command line exits 2 for a lone surrogate (a NUL cannot be passed in an argument). Covered by `tests/test_cli.py` against Postgres (every exit code; the three commands' output; that setting the same limit again, raising a limit, and clearing then setting behave as D026 says through the command line; that a limit set there is enforced by `claim`) and `tests/test_api_rate_limit.py` on both backends (the same, plus slashes and escapes in the queue, every refusal, and authentication). (PR #82)
+
+## D029: Queue statistics: counted on demand, without an index
+
+**Context:** M7 metrics and the CLI (#55) need to know how many jobs each queue has in each status. The partial indexes (D006, D013, D015) hold only queued, running and dead rows, and succeeded jobs, which nothing deletes, are the bulk of the table, so a plain `GROUP BY` reads all of it.
+**Decision:**
+- `Backend.stats(queue=None) -> dict[str, dict[JobStatus, int]]`. Every status is present for a listed queue, zeros included, so a caller can index it without defaults. A queue with no jobs is absent rather than all zeros: the backends keep no list of queues, and `stats(q)` follows the same rule as `stats()`.
+- `PostgresBackend` runs one `SELECT queue, status, count(*) … GROUP BY queue, status`. One statement reads one snapshot, so a job that changes status while workers run is counted exactly once.
+- **No new index.** Measured with `EXPLAIN (ANALYZE, BUFFERS)` on Postgres 16 (2 cores, `shared_buffers` 128 MB, about 230 bytes a row, 5 queues, 98% succeeded, vacuumed), median execution time:
+
+| jobs | heap | all queues | one queue | all queues, with `(queue, status)` | one queue, with `(queue, status)` | index size |
+|---|---|---|---|---|---|---|
+| 100,000 | 22 MB | 19 ms | 15 ms | 11 ms | 2 ms | 0.7 MB |
+| 1,000,000 | 223 MB | 115 ms | 62 ms | 63 ms | 24 ms | 7 MB |
+| 5,000,000 | 1.1 GB | 555 ms | 291 ms | 309 ms | 65 ms | 34 MB |
+
+  This is an occasional read by an operator or a monitor, not part of claiming or finishing a job, and it blocks neither. The index would only halve the all-queues case (its time stays linear), and it would be one more index that holds every job ever, as the primary key does, with a new entry written on every enqueue, claim and finish. The index-only times are also the best case, on a freshly vacuumed table.
+
+**Alternatives:**
+- *Index on `(queue, status)`:* worth adding if one-queue statistics are read often on a large table; it is a later migration with no API change.
+- *A counter table kept by triggers or by the backend:* constant-time reads, but every transition updates a shared row, so workers of a queue would serialize on it, and rows written by the application's own SQL (D006) would need the trigger.
+- *Count only the unfinished statuses, from the partial indexes:* cheap, but succeeded counts were asked for.
+- *Planner estimates (`pg_class.reltuples`, `pg_stats`):* free, but approximate and not per queue.
+
+**Consequences:** The cost of `stats` on Postgres grows with the table, with or without `queue`, until finished jobs are deleted. Something that reads it on a short interval, such as a metrics exporter on every scrape, should cache the result; the index mainly helps one-queue reads. Every `Backend` implementation gains a method. Covered by contract tests on both backends, including counting while jobs are claimed and requeued concurrently. (PR #87)
