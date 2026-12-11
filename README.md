@@ -61,7 +61,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [ ] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; open: queue statistics in the CLI, #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43)
 
 ## Usage (so far)
 
@@ -191,7 +191,7 @@ for dead in dead_jobs:  # after fixing the cause; the list is a snapshot
 
 ### Queue statistics
 
-`stats()` counts jobs by status, per queue, for a health check or a dashboard:
+`stats()` counts jobs by status, per queue, for an operator or a dashboard:
 
 ```python
 from taskq import JobStatus
@@ -200,7 +200,7 @@ for queue, counts in backend.stats().items():  # backend.stats("mail") for one q
     print(queue, counts[JobStatus.QUEUED], counts[JobStatus.DEAD])
 ```
 
-Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so call it every minute rather than in a request path ([D029](DECISIONS.md)).
+Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)).
 
 ### Rate limits
 

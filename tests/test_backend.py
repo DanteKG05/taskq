@@ -1245,34 +1245,43 @@ def test_stats_leave_out_a_queue_with_a_rate_limit_and_no_jobs(backend: Backend)
 
 
 def test_stats_count_every_job_once_while_workers_move_them(backend: Backend) -> None:
-    # Workers take jobs from queued to running to succeeded while another thread
-    # reads statistics. Each reading is one snapshot, so it adds up to every job:
+    # Workers keep moving jobs between queued and running while this thread reads
+    # statistics. Each reading is one snapshot, so it adds up to every job:
     # counting status by status would miss or double-count the ones that moved.
-    n_jobs, n_workers = 120, 4
+    n_jobs, n_workers, min_readings, min_moves = 120, 4, 50, 200
     for _ in range(n_jobs):
-        backend.enqueue(Job(task="t"))
+        backend.enqueue(Job(task="t", max_attempts=1_000_000))
+    moves: list[None] = []
     failures: list[BaseException] = []
+    stop = threading.Event()
 
     def worker() -> None:
         try:
-            while (job := backend.claim()) is not None:
-                backend.ack(job)
+            while not stop.is_set():
+                if (job := backend.claim()) is not None:
+                    backend.fail(job, "again")  # queued again, so work never runs out
+                    moves.append(None)
         except BaseException as exc:
             failures.append(exc)
+            stop.set()
 
     threads = [threading.Thread(target=worker) for _ in range(n_workers)]
     for t in threads:
         t.start()
-    totals = []
-    while any(t.is_alive() for t in threads):
-        totals.append(sum(backend.stats()["default"].values()))
-    for t in threads:
-        t.join()
+    totals: list[int] = []
+    try:
+        # Read until the workers have moved jobs, however late they get going.
+        while not stop.is_set() and (len(totals) < min_readings or len(moves) < min_moves):
+            totals.append(sum(backend.stats()["default"].values()))
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
 
     if failures:
         raise failures[0]
+    assert len(totals) >= min_readings
     assert totals == [n_jobs] * len(totals)
-    assert backend.stats() == {"default": _counts(succeeded=n_jobs)}
 
 
 # --- priorities (D020) ---------------------------------------------------------------

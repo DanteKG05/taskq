@@ -466,7 +466,7 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 | 1,000,000 | 223 MB | 115 ms | 62 ms | 63 ms | 24 ms | 7 MB |
 | 5,000,000 | 1.1 GB | 555 ms | 291 ms | 309 ms | 65 ms | 34 MB |
 
-  This is an occasional read by an operator or a monitor, not part of claiming or finishing a job, and it blocks neither. The index would only halve the all-queues case (its time stays linear), and it would be the one index that holds every job ever, written by every enqueue, claim and finish. The index-only times are also the best case, on a freshly vacuumed table.
+  This is an occasional read by an operator or a monitor, not part of claiming or finishing a job, and it blocks neither. The index would only halve the all-queues case (its time stays linear), and it would be one more index that holds every job ever, as the primary key does, with a new entry written on every enqueue, claim and finish. The index-only times are also the best case, on a freshly vacuumed table.
 
 **Alternatives:**
 - *Index on `(queue, status)`:* worth adding if one-queue statistics are read often on a large table; it is a later migration with no API change.
@@ -474,4 +474,4 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Count only the unfinished statuses, from the partial indexes:* cheap, but succeeded counts were asked for.
 - *Planner estimates (`pg_class.reltuples`, `pg_stats`):* free, but approximate and not per queue.
 
-**Consequences:** The cost of `stats` on Postgres grows with the table, with or without `queue`, until finished jobs are deleted. Something that reads it on a short interval, such as a metrics exporter on every scrape, should cache the result or add the index. Every `Backend` implementation gains a method. Covered by contract tests on both backends, including counting while jobs are claimed and finished concurrently. (PR for #43)
+**Consequences:** The cost of `stats` on Postgres grows with the table, with or without `queue`, until finished jobs are deleted. Something that reads it on a short interval, such as a metrics exporter on every scrape, should cache the result; the index mainly helps one-queue reads. Every `Backend` implementation gains a method. Covered by contract tests on both backends, including counting while jobs are claimed and requeued concurrently. (PR #87)

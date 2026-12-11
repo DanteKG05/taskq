@@ -232,8 +232,8 @@ _REDRIVE = f"""
 """
 
 # stats (D029): one statement, so one snapshot, and a job that changes status
-# meanwhile is counted once. The partial indexes hold only queued, running or
-# dead rows, so counting every status reads the whole table.
+# meanwhile is counted once. No index serves it (the partial indexes on status
+# hold only queued, running or dead rows), so it reads the whole table.
 _STATS = """
     SELECT queue, status, count(*)
     FROM taskq_jobs
