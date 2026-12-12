@@ -1,10 +1,11 @@
-"""Command line: enqueue, inspect and re-drive jobs, and run workers (`python -m taskq`).
+"""Command line: enqueue, inspect, count and re-drive jobs, and run workers (`python -m taskq`).
 
     python -m taskq enqueue TASK [--queue Q] [--payload JSON] [--max-attempts N]
                                  [--idempotency-key K]
     python -m taskq get JOB_ID
     python -m taskq dead [--queue Q] [--limit N]
     python -m taskq redrive JOB_ID
+    python -m taskq stats [--queue Q]
     python -m taskq rate-limit set QUEUE --rate R --burst B
     python -m taskq rate-limit show QUEUE
     python -m taskq rate-limit clear QUEUE
@@ -14,10 +15,11 @@
 
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
-`dead` prints a JSON array of them, newest first. `rate-limit` prints
-`{"queue", "rate", "burst"}` (D027): `set` and `show` the limit the queue now
-has, `clear` the same with `rate` and `burst` null. `worker` runs a `WorkerPool`
-until SIGINT or SIGTERM, then lets running jobs finish.
+`dead` prints a JSON array of them, newest first. `stats` prints one object of
+job counts by status, for one queue or summed over all of them (D030).
+`rate-limit` prints `{"queue", "rate", "burst"}` (D027): `set` and `show` the
+limit the queue now has, `clear` the same with `rate` and `burst` null. `worker`
+runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish.
 Exit codes: 0 success (for `worker`: shut down with every job finished); 1 the
 job does not exist (or, for `redrive`, is not dead; for `rate-limit show`, the
 queue has no limit), the database refused or could not be reached, or `worker`
@@ -47,7 +49,7 @@ from typing import Any
 import psycopg
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
-from taskq.job import Job, job_to_dict
+from taskq.job import Job, JobStatus, job_to_dict
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
 from taskq.ratelimit import RateLimit, rate_limit_to_dict
@@ -131,6 +133,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     redrive.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
     redrive.set_defaults(func=_redrive)
+
+    stats = commands.add_parser("stats", help="print job counts by status as a JSON object")
+    stats.add_argument("--queue", help="only this queue (default: the total over every queue)")
+    stats.set_defaults(func=_stats)
 
     rate_limit = commands.add_parser(
         "rate-limit", help="set, show or clear how fast a queue's jobs are handed to workers"
@@ -258,6 +264,14 @@ def _redrive(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     _print_job(job)
+    return 0
+
+
+def _stats(args: argparse.Namespace) -> int:
+    # `Backend.stats` is keyed by queue and leaves out a queue with no jobs (D029), so the
+    # sum also gives the zeros for an unknown queue or an empty table.
+    per_queue = _backend().stats(args.queue).values()
+    _print_json({status.value: sum(counts[status] for counts in per_queue) for status in JobStatus})
     return 0
 
 

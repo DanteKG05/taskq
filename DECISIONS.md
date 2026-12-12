@@ -475,3 +475,16 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Planner estimates (`pg_class.reltuples`, `pg_stats`):* free, but approximate and not per queue.
 
 **Consequences:** The cost of `stats` on Postgres grows with the table, with or without `queue`, until finished jobs are deleted. Something that reads it on a short interval, such as a metrics exporter on every scrape, should cache the result; the index mainly helps one-queue reads. Every `Backend` implementation gains a method. Covered by contract tests on both backends, including counting while jobs are claimed and requeued concurrently. (PR #87)
+
+## D030: Queue statistics on the command line: one flat object
+
+**Context:** #55 puts D029's `Backend.stats` on the command line. The method returns counts per queue and leaves out a queue with no jobs, while the command is to print one JSON object with a key for every status.
+**Decision:**
+- `python -m taskq stats [--queue Q]` prints `{"queued", "running", "succeeded", "dead"}`, every key always present. With `--queue` the counts are that queue's; without, they are summed over all queues. The queue name is not echoed, so the shape is the same either way.
+- A queue with no jobs prints all zeros and exits 0. taskq keeps no list of queues (D029), so a queue that was never used and one that is merely empty look the same, and "no such queue" is not an error it can report.
+
+**Alternatives:**
+- *The backend's shape, `{queue: {status: count}}`:* keeps the breakdown, but a script must then know whether it asked for one queue or all, and handle a missing key for an empty one. A per-queue listing can be added as its own flag if an operator needs it.
+- *Exit 1 for a queue with no jobs*, as `rate-limit show` does for a queue without a limit: would catch typos, but a monitoring script would then fail on a new or purged queue whose correct answer is zero.
+
+**Consequences:** `stats | jq .dead` works with or without `--queue`. A misspelled queue name reads as an empty queue. Without `--queue` the output does not say which queue the jobs are in; `dead` does for the dead ones. The key names are the `JobStatus` values, so adding a status adds a key.
