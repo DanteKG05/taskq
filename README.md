@@ -4,7 +4,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 
 ## Status
 
-🚧 **Milestone 2 (workers) is done:** `python -m taskq worker` runs a pool of concurrent workers that requeues the jobs of crashed workers and shuts down gracefully. Done so far:
+🚧 **Milestones 0 to 5 are done**, and parts of 6 and 7. `python -m taskq worker` runs a pool of concurrent workers that requeues the jobs of crashed workers and shuts down gracefully. Done so far:
 
 - **M0:** job lifecycle, in-memory reference backend, contract test suite.
 - **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
@@ -202,6 +202,8 @@ for queue, counts in backend.stats().items():  # backend.stats("mail") for one q
 
 Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)).
 
+From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one (see [Command line](#command-line)).
+
 ### Rate limits
 
 A queue can cap how fast its jobs are handed to workers, for example because the service the handlers call allows 10 requests a second. The limit is a token bucket (`RateLimit`, [D021](DECISIONS.md)) kept with the queue, so it holds across all workers in all processes:
@@ -257,7 +259,7 @@ python -m taskq stats --queue mail   # {"queued": 3, "running": 1, "succeeded": 
 python -m taskq stats | jq .dead     # dead jobs across all queues
 ```
 
-A queue with no jobs, including a misspelled name, prints all zeros and exits 0. Each call reads the whole jobs table, so do not run it in a tight loop (see [Queue statistics](#queue-statistics); [D030](DECISIONS.md)).
+As for `stats()`, `queued` includes jobs that are not due yet, such as retries waiting out their backoff, and `running` includes jobs whose claim has expired but that have not been reaped. A queue with no jobs, including a misspelled name, prints all zeros and exits 0. Each call reads the whole jobs table, so do not run it in a tight loop (see [Queue statistics](#queue-statistics); [D030](DECISIONS.md)).
 
 Cap how fast a queue's jobs are handed to workers (see [Rate limits](#rate-limits)), look at the cap, and lift it. All three print `{"queue", "rate", "burst"}` as JSON, with `rate` and `burst` null after `clear`:
 

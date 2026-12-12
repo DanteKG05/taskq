@@ -497,14 +497,16 @@ def test_redriving_a_job_twice_fails_the_second_time(
 # --- queue statistics: `stats` (D029, D030) ---
 
 
-def counts(*, queued: int = 0, running: int = 0, succeeded: int = 0, dead: int = 0) -> Any:
+def status_counts(
+    *, queued: int = 0, running: int = 0, succeeded: int = 0, dead: int = 0
+) -> dict[str, int]:
     return {"queued": queued, "running": running, "succeeded": succeeded, "dead": dead}
 
 
 def test_stats_on_an_empty_database_prints_every_status_as_zero(
     cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert run_json(capsys, "stats") == counts()
+    assert run_json(capsys, "stats") == status_counts()
 
 
 def test_stats_sums_every_queue_unless_one_is_named(
@@ -522,11 +524,11 @@ def test_stats_sums_every_queue_unless_one_is_named(
     for task in ("m1", "m2"):
         cli_db.enqueue(Job(task=task, queue="mail"))
 
-    assert run_json(capsys, "stats") == counts(queued=3, running=1, succeeded=1, dead=2)
-    assert run_json(capsys, "stats", "--queue", "default") == counts(
+    assert run_json(capsys, "stats") == status_counts(queued=3, running=1, succeeded=1, dead=2)
+    assert run_json(capsys, "stats", "--queue", "default") == status_counts(
         queued=1, running=1, succeeded=1, dead=1
     )
-    assert run_json(capsys, "stats", "--queue", "mail") == counts(queued=2, dead=1)
+    assert run_json(capsys, "stats", "--queue", "mail") == status_counts(queued=2, dead=1)
 
 
 def test_stats_for_a_queue_with_no_jobs_prints_zeros_and_succeeds(
@@ -535,7 +537,7 @@ def test_stats_for_a_queue_with_no_jobs_prints_zeros_and_succeeds(
     cli_db.enqueue(Job(task="t"))
     code, out, err = run(capsys, "stats", "--queue", "nothing-here")
     assert (code, err) == (0, "")
-    assert json.loads(out) == counts()
+    assert json.loads(out) == status_counts()
 
 
 def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
@@ -544,7 +546,7 @@ def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
     cli_db.enqueue(Job(task="t"))
     cli_db.enqueue(Job(task="t", queue=""))
     cli_db.enqueue(Job(task="t", queue=""))
-    assert run_json(capsys, "stats", "--queue", "") == counts(queued=2)
+    assert run_json(capsys, "stats", "--queue", "") == status_counts(queued=2)
 
 
 # --- rate limits: `rate-limit set`, `show` and `clear` (D026, D027) ---
