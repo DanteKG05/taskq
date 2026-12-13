@@ -371,19 +371,23 @@ export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
 python benchmarks/throughput.py --jobs 3000 --workers 4
 ```
 
-The script works in scratch schemas that it drops afterwards, prints one JSON object (throughput and p50/p95/p99 latency of enqueue, claim and ack; the cost of a claim behind higher-priority jobs that are not due yet) and exits non-zero unless every job succeeded after exactly one claim.
+The script prints one JSON object: throughput and p50/p95/p99 latency of enqueue, claim and ack, and the cost of a claim behind higher-priority jobs that are not due yet (`--future-jobs`, 200,000 by default; 0 skips it). It exits non-zero unless every job succeeded after exactly one claim.
+
+It works in scratch schemas named `taskq_bench_*` that it creates (the role needs `CREATE` on the database) and drops afterwards. A run killed by SIGTERM or SIGKILL leaves its schema behind; remove it with `DROP SCHEMA <name> CASCADE`.
 
 One run with `--jobs 3000 --workers 4`, on a 2-vCPU Intel Xeon (2.3 GHz) cloud VM with Postgres 16.15 on the same machine, over TCP with SCRAM password authentication:
 
 | | jobs/s | p50 | p95 | p99 |
 |---|---|---|---|---|
-| enqueue (one thread) | 114 | 8.4 ms | 11.5 ms | 12.7 ms |
-| claim (4 threads) | 80 | 25 ms | 40 ms | 48 ms |
-| ack (the same 4 threads) | 80 | 23 ms | 37 ms | 43 ms |
+| enqueue (one thread) | 114 | 8.4 ms | 12.1 ms | 13.6 ms |
+| claim (4 threads) | 89 | 23 ms | 34 ms | 41 ms |
+| ack (the same 4 threads) | 89 | 21 ms | 31 ms | 38 ms |
 
-These numbers are indicative only: a small shared machine, no-op jobs, and repeated runs differed by about 20%. Opening a connection alone took 6.2 ms (p50), most of an enqueue: `PostgresBackend` connects for every operation, and measuring what a pool would save is [#21](https://github.com/DanteKG05/taskq/issues/21).
+Each thread claims and acks in one loop, so both of those jobs/s figures are the rate at which the queue drained. These numbers are indicative only: a small shared machine and no-op jobs, and other runs with the same settings drained 74 to 96 jobs/s.
 
-In the same run, a claim on a queue with 200,000 jobs of priority 10 due tomorrow and 10 due jobs of priority 0 read 990 shared buffers to find its job and took 5.0 ms in the database, against 5 buffers and 0.07 ms when all the jobs have one priority.
+Connecting is most of the cost. With `--workers 1` a claim took 12 ms (p50) and opening a connection alone took 8 ms: `PostgresBackend` connects for every operation. Measuring what a pool would save is [#21](https://github.com/DanteKG05/taskq/issues/21).
+
+In the 4-worker run, a claim on a queue with 200,000 jobs of priority 10 due tomorrow and 10 due jobs of priority 0 read 1,210 shared buffers to find its job and took 5.4 ms in the database, against 5 buffers and 0.06 ms when all the jobs have one priority.
 
 ## Development
 

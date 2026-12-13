@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -33,7 +34,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -98,7 +99,7 @@ def run_benchmark(
 @contextmanager
 def _scratch_schema(database_url: str) -> Iterator[str]:
     """Create and migrate a new schema, yield a conninfo that uses it, then drop it."""
-    schema = f"taskq_bench_{uuid.uuid4().hex[:12]}"
+    schema = _scratch_name()
     name = sql.Identifier(schema)
     with psycopg.connect(database_url, autocommit=True) as conn:
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(name))
@@ -107,11 +108,22 @@ def _scratch_schema(database_url: str) -> Iterator[str]:
         options = conninfo_to_dict(database_url).get("options") or ""
         conninfo = make_conninfo(database_url, options=f"{options} -c search_path={schema}".strip())
         with psycopg.connect(conninfo) as conn:
+            # A pooler can be set to ignore `options`. Everything after this
+            # would then go to the application's own tables, so check first.
+            row = conn.execute("SELECT current_schema()").fetchone()
+            if row is None or row[0] != schema:
+                raise BenchmarkError(
+                    "the connection ignored search_path; connect to Postgres directly"
+                )
             migrate(conn)
         yield conninfo
     finally:
         with psycopg.connect(database_url, autocommit=True) as conn:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(name))
+
+
+def _scratch_name() -> str:
+    return f"taskq_bench_{uuid.uuid4().hex[:12]}"
 
 
 def _time_connects(conninfo: str) -> list[float]:
@@ -144,57 +156,70 @@ def _measure_throughput(conninfo: str, jobs: int, workers: int) -> dict[str, Any
     with psycopg.connect(conninfo, autocommit=True) as conn:
         conn.execute("ANALYZE taskq_jobs")
 
-    claimed: list[uuid.UUID] = []
-    claim_times: list[float] = []
-    ack_times: list[float] = []
-    drain_started = drain_finished = 0.0
-    lock = threading.Lock()
-    stop = threading.Event()
-
-    def start_clock() -> None:
-        nonlocal drain_started
-        drain_started = time.perf_counter()
-
-    # Times the drain from the moment every thread is ready to claim.
-    ready = threading.Barrier(workers, action=start_clock, timeout=60)
-
-    def drain() -> None:
-        nonlocal drain_finished
-        ready.wait()
-        while not stop.is_set():
-            started = time.perf_counter()
-            job = backend.claim(QUEUE)
-            claim_done = time.perf_counter()
-            # None: every job left is being claimed by another thread, or none is.
-            if job is None:
-                return
-            backend.ack(job)
-            ack_done = time.perf_counter()
-            with lock:
-                claimed.append(job.id)
-                claim_times.append(claim_done - started)
-                ack_times.append(ack_done - claim_done)
-                drain_finished = max(drain_finished, ack_done)
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        try:
-            for future in [pool.submit(drain) for _ in range(workers)]:
-                future.result()
-        finally:
-            # On an error or Ctrl-C, the other threads stop after their current job.
-            stop.set()
+    drain_seconds, attempts = _drain(backend, workers)
+    claimed = [job_id for job_id, _, _ in attempts]
+    claim_times = [claim for _, claim, _ in attempts]
+    ack_times = [ack for _, _, ack in attempts]
 
     _verify(conninfo, enqueued, claimed)
 
     def summary(seconds: float, samples: list[float]) -> dict[str, float]:
         return {"jobs_per_second": round(jobs / seconds, 1), **_percentiles(samples)}
 
-    drain_seconds = drain_finished - drain_started
     return {
         "enqueue": summary(enqueue_seconds, enqueue_times),
         "claim": summary(drain_seconds, claim_times),
         "ack": summary(drain_seconds, ack_times),
     }
+
+
+def _drain(
+    backend: PostgresBackend, workers: int
+) -> tuple[float, list[tuple[uuid.UUID, float, float]]]:
+    """Claim and ack from `workers` threads until a claim finds nothing.
+
+    Returns the seconds from the moment every thread was ready until the last
+    ack, and (job id, claim seconds, ack seconds) for each job.
+    """
+    started_at = 0.0
+    stop = threading.Event()
+
+    def start_clock() -> None:
+        nonlocal started_at
+        started_at = time.perf_counter()
+
+    ready = threading.Barrier(workers, action=start_clock, timeout=60)
+
+    def work() -> tuple[float, list[tuple[uuid.UUID, float, float]]]:
+        attempts: list[tuple[uuid.UUID, float, float]] = []
+        finished_at = 0.0
+        ready.wait()
+        try:
+            while not stop.is_set():
+                before = time.perf_counter()
+                job = backend.claim(QUEUE)
+                claimed_at = time.perf_counter()
+                # None: every job left is being claimed by another thread, or none is.
+                if job is None:
+                    break
+                backend.ack(job)
+                finished_at = time.perf_counter()
+                attempts.append((job.id, claimed_at - before, finished_at - claimed_at))
+        except BaseException:
+            # Stop the others here: the caller may still be waiting on another thread.
+            stop.set()
+            raise
+        return finished_at, attempts
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            results = [future.result() for future in [pool.submit(work) for _ in range(workers)]]
+        finally:
+            # Ctrl-C arrives here, in the waiting thread.
+            stop.set()
+
+    finished_at = max(finished for finished, _ in results)
+    return finished_at - started_at, [attempt for _, attempts in results for attempt in attempts]
 
 
 def _verify(conninfo: str, enqueued: list[uuid.UUID], claimed: list[uuid.UUID]) -> None:
@@ -224,7 +249,7 @@ def _measure_priority_claim(conninfo: str, future_jobs: int) -> dict[str, Any]:
     now = datetime.now(UTC)
     # Result key: (queue, the future jobs' priority). The queue names are equally
     # long, because the name is part of every entry in the claim index.
-    shapes = {"one_priority": ("one", 0), "behind_higher_priority": ("two", 10)}
+    shapes = {"one_priority": ("flat", 0), "behind_higher_priority": ("skew", 10)}
     with psycopg.connect(conninfo, autocommit=True, prepare_threshold=None) as conn:
         for queue, future_priority in shapes.values():
             for count, priority, run_at in (
@@ -277,13 +302,12 @@ def _percentiles(seconds: Sequence[float]) -> dict[str, float]:
     """p50, p95 and p99 of `seconds` in milliseconds, by the nearest-rank method."""
     ordered = sorted(seconds)
     return {
-        # -(-a // b) is a / b rounded up, in integers.
-        f"p{p}_ms": round(ordered[-(-p * len(ordered) // 100) - 1] * 1000, 3)
+        f"p{p}_ms": round(ordered[math.ceil(p * len(ordered) / 100) - 1] * 1000, 3)
         for p in (50, 95, 99)
     }
 
 
-def _at_least(minimum: int) -> Any:
+def _at_least(minimum: int) -> Callable[[str], int]:
     def parse(text: str) -> int:
         value = int(text)
         if value < minimum:

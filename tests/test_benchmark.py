@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 
@@ -18,16 +19,29 @@ from taskq import ClaimLostError, Job, PostgresBackend
 SCRIPT = Path(__file__).parent.parent / "benchmarks" / "throughput.py"
 
 
-def _scratch_schemas(database_url: str) -> set[str]:
+@pytest.fixture
+def created_schemas(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Names of the scratch schemas this test creates, and no one else's."""
+    names: list[str] = []
+    new_name = throughput._scratch_name
+
+    def recording() -> str:
+        names.append(new_name())
+        return names[-1]
+
+    monkeypatch.setattr(throughput, "_scratch_name", recording)
+    return names
+
+
+def _existing(database_url: str, schemas: list[str]) -> list[str]:
     with psycopg.connect(database_url, autocommit=True) as conn:
-        query = r"SELECT nspname FROM pg_namespace WHERE nspname LIKE 'taskq\_bench\_%'"
-        rows = conn.execute(query)
-        return {name for (name,) in rows}
+        query = "SELECT nspname FROM pg_namespace WHERE nspname = ANY(%s)"
+        return [name for (name,) in conn.execute(query, (schemas,))]
 
 
-def test_run_benchmark_measures_every_operation(database_url: str) -> None:
-    before = _scratch_schemas(database_url)
-
+def test_run_benchmark_measures_every_operation(
+    database_url: str, created_schemas: list[str]
+) -> None:
     result = throughput.run_benchmark(database_url, jobs=20, workers=3, future_jobs=3000)
 
     assert (result["jobs"], result["workers"]) == (20, 3)
@@ -44,7 +58,8 @@ def test_run_benchmark_measures_every_operation(database_url: str) -> None:
         priority["behind_higher_priority"]["search_buffers"]
         > 2 * priority["one_priority"]["search_buffers"]
     )
-    assert _scratch_schemas(database_url) <= before
+    assert len(created_schemas) == 2
+    assert _existing(database_url, created_schemas) == []
 
 
 def test_script_prints_one_json_object(database_url: str) -> None:
@@ -81,10 +96,10 @@ def test_main_fails_and_cleans_up_when_jobs_do_not_succeed(
     database_url: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    created_schemas: list[str],
     ack: object,
     message: str,
 ) -> None:
-    before = _scratch_schemas(database_url)
     monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setattr(PostgresBackend, "ack", ack)
 
@@ -93,7 +108,48 @@ def test_main_fails_and_cleans_up_when_jobs_do_not_succeed(
     out, err = capsys.readouterr()
     assert out == ""
     assert message in err
-    assert _scratch_schemas(database_url) <= before
+    assert len(created_schemas) == 1
+    assert _existing(database_url, created_schemas) == []
+
+
+def test_an_error_in_one_thread_stops_the_others(
+    database_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claim = PostgresBackend.claim
+    claimed: list[Job] = []
+
+    def claim_failing_in_one_thread(backend: PostgresBackend, queue: str) -> Job | None:
+        # The pool's second thread: its result is not the one awaited first.
+        if threading.current_thread().name.endswith("_1"):
+            raise psycopg.OperationalError("connection lost")
+        job = claim(backend, queue)
+        if job is not None:
+            claimed.append(job)
+        return job
+
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setattr(PostgresBackend, "claim", claim_failing_in_one_thread)
+
+    assert throughput.main(["--jobs", "200", "--workers", "2", "--future-jobs", "0"]) == 1
+
+    assert "connection lost" in capsys.readouterr().err
+    # The healthy thread gave up too, long before it had drained the queue.
+    assert len(claimed) < 100
+
+
+def test_nothing_is_written_if_the_connection_ignores_search_path(
+    database_url: str, monkeypatch: pytest.MonkeyPatch, created_schemas: list[str]
+) -> None:
+    def never_migrate(conn: object) -> None:
+        raise AssertionError("migrated outside the scratch schema")
+
+    monkeypatch.setattr(throughput, "make_conninfo", lambda url, **ignored: url)
+    monkeypatch.setattr(throughput, "migrate", never_migrate)
+
+    with pytest.raises(throughput.BenchmarkError, match="ignored search_path"):
+        throughput.run_benchmark(database_url, jobs=1, workers=1, future_jobs=0)
+
+    assert _existing(database_url, created_schemas) == []
 
 
 def test_a_job_claimed_twice_fails_the_check() -> None:
