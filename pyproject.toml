@@ -23,8 +23,9 @@ packages = ["src/taskq"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q -rs"
-# Lets tests import shared helpers (tests/pg_env.py) regardless of import mode.
-pythonpath = ["tests"]
+# Lets tests import shared helpers (tests/pg_env.py) regardless of import mode,
+# and the benchmark script (benchmarks/throughput.py), which is not installed.
+pythonpath = ["tests", "benchmarks"]
 
 [tool.ruff]
 line-length = 100
@@ -35,4 +36,4 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
 strict = true
-files = ["src"]
+files = ["src", "benchmarks"]

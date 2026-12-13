@@ -61,7 +61,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; a throughput benchmark, see [Benchmarks](#benchmarks), in #44)
 
 ## Usage (so far)
 
@@ -363,6 +363,27 @@ Every request except `GET /healthz` must send `Authorization: Bearer <token>` wi
 `create_app` needs exactly one of `token=` (printable ASCII, no spaces; use a long random one) and `allow_unauthenticated=True`, and raises `ValueError` otherwise, so a forgotten setting stops the application instead of opening it. Use `allow_unauthenticated=True` only when something in front of the app authenticates, such as a reverse proxy, and nothing can reach the app around it: anyone who does can read every job, including its payload and last error, enqueue any task with any payload for your workers to run, and make dead jobs run again. If that proxy authenticates browsers with cookies, it is also responsible for cross-site request protection; the API itself only refuses a body that is not declared as JSON, which covers `POST /jobs` but not `POST /jobs/{id}/redrive`, which takes no body.
 
 The one token grants everything the API can do. It is sent with each request, so use HTTPS (for example from a reverse proxy) whenever traffic leaves the machine. To change it, restart the application with the new value. taskq does not limit or log failed attempts; your ASGI server's access log, if on, shows the 401s.
+
+## Benchmarks
+
+```bash
+export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+python benchmarks/throughput.py --jobs 3000 --workers 4
+```
+
+The script works in scratch schemas that it drops afterwards, prints one JSON object (throughput and p50/p95/p99 latency of enqueue, claim and ack; the cost of a claim behind higher-priority jobs that are not due yet) and exits non-zero unless every job succeeded after exactly one claim.
+
+One run with `--jobs 3000 --workers 4`, on a 2-vCPU Intel Xeon (2.3 GHz) cloud VM with Postgres 16.15 on the same machine, over TCP with SCRAM password authentication:
+
+| | jobs/s | p50 | p95 | p99 |
+|---|---|---|---|---|
+| enqueue (one thread) | 114 | 8.4 ms | 11.5 ms | 12.7 ms |
+| claim (4 threads) | 80 | 25 ms | 40 ms | 48 ms |
+| ack (the same 4 threads) | 80 | 23 ms | 37 ms | 43 ms |
+
+These numbers are indicative only: a small shared machine, no-op jobs, and repeated runs differed by about 20%. Opening a connection alone took 6.2 ms (p50), most of an enqueue: `PostgresBackend` connects for every operation, and measuring what a pool would save is [#21](https://github.com/DanteKG05/taskq/issues/21).
+
+In the same run, a claim on a queue with 200,000 jobs of priority 10 due tomorrow and 10 due jobs of priority 0 read 990 shared buffers to find its job and took 5.0 ms in the database, against 5 buffers and 0.07 ms when all the jobs have one priority.
 
 ## Development
 

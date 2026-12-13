@@ -488,3 +488,15 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Exit 1 for a queue with no jobs*, as `rate-limit show` does for a queue without a limit: would catch typos, but a monitoring script would then fail on a new or purged queue whose correct answer is zero.
 
 **Consequences:** `stats | jq .dead` works with or without `--queue`. A misspelled queue name reads as an empty queue. Without `--queue` there is no per-queue breakdown, so a large count does not say which queue to look at. For dead jobs, `python -m taskq dead` shows each one's queue, up to `--limit` of them (100 by default). The key names are the `JobStatus` values, so adding a status adds a key. Covered by `tests/test_cli.py` against Postgres: the sum across queues, one queue, a queue with no jobs, the empty queue name and every exit code. (PR #89)
+
+## D031: What the throughput benchmark measures
+
+**Context:** M7 (#44) asks how fast jobs go through `PostgresBackend` (D001), and what a claim costs when higher-priority jobs that are not due yet sit ahead of the due ones (D020).
+**Decision:**
+- `benchmarks/throughput.py` drives the public backend calls, connection per operation included (D007), because that is what a worker pays. It is not installed and CI does not time anything; a small test runs it so it cannot rot.
+- Every job is claimed once and acked once in the same loop, so claim and ack throughput are one figure, jobs divided by drain time. Their latencies are reported separately.
+- The priority cost is the claim statement alone, from `EXPLAIN (ANALYZE, BUFFERS)` in a rolled-back transaction: connecting takes milliseconds and would hide it. Buffers are counted for the subquery that finds the job; the update's writes are the same for both queues and vary from run to run. The baseline has the same rows with one priority, so only the order in the index differs.
+
+**Alternatives:** Draining all claims first and then all acks (separate throughput figures, but no worker works that way); `pytest-benchmark` or `pgbench` (a new dependency, or the SQL written a second time).
+**Consequences:** Results depend on the machine, the authentication method and the network, so they are compared between runs on one setup, not quoted as capacity. The script imports the private claim statement from `taskq.postgres`; its test fails if that moves. (PR for #44)
+
