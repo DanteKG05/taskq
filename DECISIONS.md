@@ -498,5 +498,5 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - The priority cost is the claim statement alone, from `EXPLAIN (ANALYZE, BUFFERS)` in a rolled-back transaction: connecting takes milliseconds and would hide it. Buffers are counted for the subquery that finds the job; the update's writes are the same for both queues and vary from run to run. The baseline has the same rows with one priority, so only the order in the index differs.
 
 **Alternatives:** Draining all claims first and then all acks (separate throughput figures, but no worker works that way); `pytest-benchmark` or `pgbench` (a new dependency, or the SQL written a second time).
-**Consequences:** Results depend on the machine, the authentication method and the network, so they are compared between runs on one setup, not quoted as capacity. The script imports the private claim statement from `taskq.postgres`; its test fails if that moves. (PR for #44)
+**Consequences:** Results depend on the machine, the authentication method and the network, so they are compared between runs on one setup, not quoted as capacity. The script imports the private claim statement from `taskq.postgres`; its test fails if that moves. (PR #92)
 
