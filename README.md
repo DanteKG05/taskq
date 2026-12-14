@@ -46,7 +46,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
-| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay) |
+| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, with bearer-token authentication |
 
@@ -61,7 +61,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; a throughput benchmark, see [Benchmarks](#benchmarks), in #44)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48)
 
 ## Usage (so far)
 
@@ -125,6 +125,30 @@ from taskq import WorkerPool
 pool = WorkerPool(backend, registry, queue="default", workers=4)
 pool.run()  # blocks; pool.stop() (e.g. from a signal handler) shuts it down gracefully
 ```
+
+### Observing attempts
+
+To count or time attempts without parsing log records, give the worker or the pool an observer. It is called once per finished attempt with an `AttemptResult`: `job_id`, `queue`, `task`, `attempt`, `outcome`, `duration_ms` and `error`, the fields of the attempt's log record.
+
+```python
+import threading
+from collections import Counter
+
+from taskq import AttemptResult
+
+outcomes: Counter[str] = Counter()
+lock = threading.Lock()  # a pool calls the observer from all of its worker threads
+
+
+def count(attempt: AttemptResult) -> None:
+    with lock:
+        outcomes[attempt.outcome] += 1
+
+
+pool = WorkerPool(backend, registry, observer=count)
+```
+
+The observer runs on the worker's thread after the job has been acked or failed, so keep it quick. If it raises an `Exception`, that is logged and the worker carries on; the job is unaffected. It reports what workers saw: a job that the reaper marks dead because its worker crashed is not reported ([D032](DECISIONS.md)).
 
 ### Retries
 

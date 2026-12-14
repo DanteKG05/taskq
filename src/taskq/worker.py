@@ -15,6 +15,10 @@ Handler exceptions never escape the loop. Errors from the backend itself
 (e.g. the database is unreachable) do, so a misconfigured worker stops
 instead of spinning; the one exception is a job whose claim was lost while it
 ran (see `Worker.run_once`). Design notes are in DECISIONS.md D011.
+
+Each finished attempt is reported twice from one `AttemptResult`: as a log
+record, and to the worker's `observer` if it has one (D032), which is where
+metrics code plugs in.
 """
 
 from __future__ import annotations
@@ -24,7 +28,9 @@ import logging
 import random
 import threading
 import time
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -36,6 +42,32 @@ from taskq.retry import Backoff
 logger = logging.getLogger(__name__)
 
 Outcome = Literal["succeeded", "retrying", "dead", "claim_lost"]
+
+
+@dataclass(frozen=True)
+class AttemptResult:
+    """How one finished attempt at a job went (D032).
+
+    The `job attempt finished` log record carries these same fields, under these
+    names, with `job_id` as a string and no `error` field when `error` is None.
+    """
+
+    job_id: uuid.UUID
+    queue: str
+    task: str
+    #: 1 for a job's first run; the claim that started this attempt is counted.
+    attempt: int
+    outcome: Outcome
+    #: The handler's run time only, without the claim or the ack/fail round trip.
+    duration_ms: float
+    #: The one-line summary of why the handler failed, or None if it did not.
+    #: Set for a `claim_lost` attempt too if the handler failed.
+    error: str | None
+
+
+#: Called by a `Worker` with each finished attempt; its return value is ignored.
+#: It must be a regular (synchronous) function.
+AttemptObserver = Callable[[AttemptResult], object]
 
 # Log level of the one record written per job attempt, by outcome.
 _OUTCOME_LEVELS: dict[Outcome, int] = {
@@ -110,6 +142,11 @@ class Worker:
     base of every retry delay, and `wait` performs the idle wait. Both are
     injectable so tests are deterministic; by default `wait` waits on the
     worker's stop event, so `stop()` ends an idle wait immediately.
+
+    `observer` is called once per finished attempt, after the ack or fail and
+    the log record, on the thread running the job, so a slow one delays the next
+    claim. An `Exception` it raises is logged and otherwise ignored. An
+    `async def` observer is a TypeError: it would never run.
     """
 
     def __init__(
@@ -124,7 +161,10 @@ class Worker:
         rng: random.Random | None = None,
         clock: Callable[[], datetime] = _utc_now,
         wait: Callable[[float], object] | None = None,
+        observer: AttemptObserver | None = None,
     ) -> None:
+        if inspect.iscoroutinefunction(observer):
+            raise TypeError("async observers are not supported; pass a regular function")
         if idle_wait <= 0:
             # Zero would turn an empty queue into a busy loop of claims.
             raise ValueError("idle_wait must be > 0")
@@ -140,6 +180,7 @@ class Worker:
         self._clock = clock
         self._stopping = threading.Event()
         self._wait = wait if wait is not None else self._stopping.wait
+        self._observer = observer
 
     def stop(self) -> None:
         """Ask `run()` to return after the job in progress, if any, is finished.
@@ -225,16 +266,18 @@ class Worker:
             outcome = "claim_lost"
             lost_reason = str(e)
 
-        extra: dict[str, object] = {
-            "job_id": str(job.id),
-            "queue": job.queue,
-            "task": job.task,
-            "attempt": job.attempts,
-            "outcome": outcome,
-            "duration_ms": duration_ms,
-        }
-        if error is not None:
-            extra["error"] = error
+        attempt = AttemptResult(
+            job_id=job.id,
+            queue=job.queue,
+            task=job.task,
+            attempt=job.attempts,
+            outcome=outcome,
+            duration_ms=duration_ms,
+            error=error,
+        )
+        # The record's fields come from the result, so the two cannot disagree.
+        extra = {name: value for name, value in vars(attempt).items() if value is not None}
+        extra["job_id"] = str(job.id)
         if outcome == "retrying" and retry_at is not None:
             extra["retry_at"] = retry_at.isoformat()
         if lost_reason is not None:
@@ -246,4 +289,23 @@ class Worker:
             exc_info=exc,
             extra=extra,
         )
+        self._observe(attempt)
         return True
+
+    def _observe(self, attempt: AttemptResult) -> None:
+        if self._observer is None:
+            return
+        try:
+            self._observer(attempt)
+        except Exception:
+            # The job is already acked or failed; losing one observation must not
+            # take the worker down with it.
+            logger.exception(
+                "attempt observer failed",
+                extra={
+                    "job_id": str(attempt.job_id),
+                    "queue": attempt.queue,
+                    "task": attempt.task,
+                    "attempt": attempt.attempt,
+                },
+            )

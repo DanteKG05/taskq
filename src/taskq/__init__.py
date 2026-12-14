@@ -7,9 +7,11 @@ from taskq.postgres import PostgresBackend
 from taskq.ratelimit import RateLimit
 from taskq.registry import Handler, TaskRegistry
 from taskq.retry import Backoff
-from taskq.worker import Worker
+from taskq.worker import AttemptObserver, AttemptResult, Outcome, Worker
 
 __all__ = [
+    "AttemptObserver",
+    "AttemptResult",
     "Backend",
     "Backoff",
     "ClaimLostError",
@@ -18,6 +20,7 @@ __all__ = [
     "Job",
     "JobStatus",
     "NotDeadError",
+    "Outcome",
     "PostgresBackend",
     "RateLimit",
     "TaskRegistry",

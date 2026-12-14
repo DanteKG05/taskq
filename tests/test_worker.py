@@ -15,7 +15,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from taskq import Backend, Backoff, InMemoryBackend, Job, JobStatus, TaskRegistry, Worker
+from taskq import (
+    AttemptResult,
+    Backend,
+    Backoff,
+    InMemoryBackend,
+    Job,
+    JobStatus,
+    TaskRegistry,
+    Worker,
+)
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT
 from taskq.worker import DEFAULT_BACKOFF, MAX_ERROR_LENGTH
 
@@ -452,6 +461,155 @@ def test_each_attempt_logs_one_structured_record(
     else:
         assert fields["error"] == "no handler registered for task 'missing'"
         assert record.exc_info is None
+
+
+# --- attempt observer (D032) ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("task", "max_attempts", "outcome", "status", "error"),
+    [
+        ("ok", 3, "succeeded", JobStatus.SUCCEEDED, None),
+        ("boom", 3, "retrying", JobStatus.QUEUED, "ValueError: bad input"),
+        ("boom", 1, "dead", JobStatus.DEAD, "ValueError: bad input"),
+        # The handler acks its own job, so the worker's ack or fail finds the claim gone.
+        ("lost", 3, "claim_lost", JobStatus.SUCCEEDED, None),
+        ("lost_and_boom", 3, "claim_lost", JobStatus.SUCCEEDED, "ValueError: bad input"),
+    ],
+)
+def test_the_observer_gets_each_attempt_with_the_log_records_fields(
+    backend: Backend,
+    caplog: pytest.LogCaptureFixture,
+    task: str,
+    max_attempts: int,
+    outcome: str,
+    status: JobStatus,
+    error: str | None,
+) -> None:
+    registry = TaskRegistry()
+    registry.register("ok", lambda job: None)
+    registry.register("lost", backend.ack)
+
+    @registry.task("boom")
+    def boom(job: Job) -> None:
+        raise ValueError("bad input")
+
+    @registry.task("lost_and_boom")
+    def lost_and_boom(job: Job) -> None:
+        backend.ack(job)
+        raise ValueError("bad input")
+
+    job = backend.enqueue(Job(task=task, queue="q1", max_attempts=max_attempts))
+    caplog.set_level(logging.DEBUG, logger="taskq.worker")
+    seen: list[tuple[AttemptResult, JobStatus]] = []
+    worker = Worker(
+        backend,
+        registry,
+        queue="q1",
+        observer=lambda attempt: seen.append((attempt, _stored(backend, attempt.job_id).status)),
+    )
+
+    assert worker.run_once() is True
+
+    [(attempt, status_when_observed)] = seen
+    assert attempt == AttemptResult(
+        job_id=job.id,
+        queue="q1",
+        task=task,
+        attempt=1,
+        outcome=attempt.outcome,
+        duration_ms=attempt.duration_ms,
+        error=error,
+    )
+    assert attempt.outcome == outcome
+    assert attempt.duration_ms >= 0
+    # Called after the ack or fail, so the job is already where it will stay.
+    assert status_when_observed is status
+    [record] = _attempt_records(caplog)
+    fields = record.__dict__
+    assert fields["job_id"] == str(attempt.job_id)
+    for name in ("queue", "task", "attempt", "outcome", "duration_ms"):
+        assert fields[name] == getattr(attempt, name)
+    assert fields.get("error") == error
+
+
+def test_an_observer_that_raises_is_logged_and_changes_nothing(
+    backend: Backend, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = TaskRegistry()
+    registry.register("ok", lambda job: None)
+    registry.register("boom", lambda job: 1 / 0)
+    due = datetime.now(UTC) - timedelta(minutes=1)
+    ok = backend.enqueue(Job(task="ok", run_at=due))
+    boom = backend.enqueue(Job(task="boom", run_at=due + timedelta(seconds=1), max_attempts=1))
+    observed: list[uuid.UUID] = []
+
+    def observer(attempt: AttemptResult) -> None:
+        observed.append(attempt.job_id)
+        raise RuntimeError("metrics are down")
+
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        worker.stop()
+
+    worker = Worker(backend, registry, wait=wait, observer=observer)
+
+    worker.run()
+
+    # The loop went on past the first failure, to the second job and then idle.
+    assert observed == [ok.id, boom.id]
+    assert len(waits) == 1
+    assert _stored(backend, ok.id).status is JobStatus.SUCCEEDED
+    assert _stored(backend, ok.id).last_error is None
+    assert _stored(backend, boom.id).status is JobStatus.DEAD
+    assert _stored(backend, boom.id).last_error == "ZeroDivisionError: division by zero"
+    failures = [r for r in caplog.records if r.getMessage() == "attempt observer failed"]
+    assert [r.__dict__["job_id"] for r in failures] == [str(ok.id), str(boom.id)]
+    assert all(r.levelno == logging.ERROR for r in failures)
+    assert all(r.exc_info is not None and r.exc_info[0] is RuntimeError for r in failures)
+
+
+def test_the_observer_is_not_called_without_a_finished_attempt() -> None:
+    class UnreachableBackend(InMemoryBackend):
+        def ack(self, job: Job) -> None:
+            raise ConnectionError("database unreachable")
+
+    backend = UnreachableBackend()
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    seen: list[AttemptResult] = []
+    worker = Worker(backend, registry, observer=seen.append)
+
+    assert worker.run_once() is False  # nothing to claim
+    backend.enqueue(Job(task="t"))
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+
+    assert seen == []
+
+
+def test_keyboard_interrupt_in_the_observer_propagates(backend: Backend) -> None:
+    def observer(attempt: AttemptResult) -> None:
+        raise KeyboardInterrupt
+
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    job = backend.enqueue(Job(task="t"))
+
+    with pytest.raises(KeyboardInterrupt):
+        Worker(backend, registry, observer=observer).run_once()
+
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+
+
+def test_an_async_observer_is_refused() -> None:
+    async def observer(attempt: AttemptResult) -> None:
+        pass
+
+    with pytest.raises(TypeError, match="async observers"):
+        Worker(InMemoryBackend(), TaskRegistry(), observer=observer)
 
 
 @pytest.mark.parametrize("visibility_timeout", [timedelta(0), timedelta(seconds=-1)])
