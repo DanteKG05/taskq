@@ -195,11 +195,21 @@ class Worker:
         stopped first, the last refusal.
         """
         claim = ClaimResult(next_token_at=next_token_at)
-        with self._token_turn:
+        queued = not self._token_turn.acquire(blocking=False)
+        if queued:
+            # In slices, so that stop() is noticed while another worker has the turn.
+            while not self._token_turn.acquire(timeout=min(self.idle_wait, 0.5)):
+                if self._stopping.is_set():
+                    return claim
+        try:
+            if queued and not self._stopping.is_set():
+                claim = self._claim()  # the refusal from before queueing is stale
             while claim.next_token_at is not None and not self._stopping.is_set():
                 self._wait(self._until(claim.next_token_at))
                 if not self._stopping.is_set():
                     claim = self._claim()
+        finally:
+            self._token_turn.release()
         return claim
 
     def _until(self, next_token_at: datetime) -> float:

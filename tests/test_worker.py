@@ -12,6 +12,7 @@ import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
 
@@ -782,3 +783,99 @@ def test_a_token_that_arrived_during_the_claim_is_taken_without_waiting() -> Non
 
     assert time.waits == [0.0]
     assert ran == pytest.approx([0, 0.2], abs=0.001)
+
+
+class _ObservedLock:
+    """A lock that says when a caller has found it taken."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.found_taken = threading.Semaphore(0)
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = self._lock.acquire(blocking, timeout)
+        if not blocking and not acquired:
+            self.found_taken.release()
+        return acquired
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+def test_workers_queued_for_the_turn_claim_afresh_when_the_limit_is_lifted(
+    backend: Backend,
+) -> None:
+    # One job goes out on the full bucket, one worker waits for the next token
+    # and two queue behind it. Lifting the limit must start them all, without
+    # the queued ones first sleeping on what they were told before they queued.
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1), now=_T0)
+    for _ in range(4):
+        backend.enqueue(Job(task="t", run_at=_T0))
+    turn = _ObservedLock()
+    lifted = threading.Event()
+    waits: list[float] = []
+    waits_when_all_started: list[float] = []
+    all_started = threading.Event()
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        assert lifted.wait(10)
+
+    def snapshot() -> None:
+        waits_when_all_started.extend(waits)
+        all_started.set()
+
+    meeting = threading.Barrier(4, action=snapshot, timeout=10)
+    registry = TaskRegistry()
+    registry.register("t", lambda job: meeting.wait())
+    workers = [
+        Worker(
+            backend,
+            registry,
+            clock=lambda: _T0,
+            wait=wait,
+            token_turn=cast(threading.Lock, turn),
+        )
+        for _ in range(4)
+    ]
+    threads = [threading.Thread(target=w.run, daemon=True) for w in workers]
+    for thread in threads:
+        thread.start()
+    for _ in range(2):
+        assert turn.found_taken.acquire(timeout=10)
+
+    backend.set_rate_limit("default", None, now=_T0)
+    lifted.set()
+
+    assert all_started.wait(10)
+    for w in workers:
+        w.stop()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert waits_when_all_started == [0.5]
+
+
+def test_stop_ends_a_wait_for_a_turn_that_another_worker_holds() -> None:
+    backend = InMemoryBackend()
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1), now=_T0)
+    backend.enqueue(Job(task="t", run_at=_T0))
+    assert backend.claim(now=_T0) is not None  # the bucket is now empty
+    turn = threading.Lock()
+    turn.acquire()  # held by someone else throughout
+    asked = threading.Event()
+    worker = Worker(
+        backend,
+        TaskRegistry(),
+        clock=lambda: asked.set() or _T0,
+        idle_wait=0.01,
+        token_turn=turn,
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert asked.wait(10)
+
+    worker.stop()
+    thread.join(10)
+
+    assert not thread.is_alive()
