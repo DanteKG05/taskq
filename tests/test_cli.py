@@ -94,6 +94,8 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["redrive"],
         ["redrive", "not-a-uuid"],
         ["redrive", str(uuid.uuid4()), "extra"],
+        ["stats", "extra"],
+        ["stats", "--queue"],
         ["rate-limit"],
         ["rate-limit", "frobnicate"],
         ["rate-limit", "set"],
@@ -165,6 +167,7 @@ def test_values_a_job_rejects_exit_2(
         ["get", str(uuid.uuid4())],
         ["dead"],
         ["redrive", str(uuid.uuid4())],
+        ["stats"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -192,6 +195,7 @@ def test_a_missing_database_url_exits_2(
         ["enqueue", "report-\udcff"],
         ["enqueue", "t", "--queue", "\udcff"],
         ["dead", "--queue", "\udcff"],
+        ["stats", "--queue", "\udcff"],
         ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "\udcff"],
         ["rate-limit", "clear", "\udcff"],
@@ -214,6 +218,7 @@ def test_a_lone_surrogate_argument_exits_2(
         ["get", str(uuid.uuid4())],
         ["dead"],
         ["redrive", str(uuid.uuid4())],
+        ["stats"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -344,6 +349,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         ["get", str(uuid.uuid4())],
         ["dead"],
         ["redrive", str(uuid.uuid4())],
+        ["stats"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -353,6 +359,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         "get",
         "dead",
         "redrive",
+        "stats",
         "rate-limit-set",
         "rate-limit-show",
         "rate-limit-clear",
@@ -485,6 +492,61 @@ def test_redriving_a_job_twice_fails_the_second_time(
     code, out, err = run(capsys, "redrive", str(dead.id))
     assert (code, out) == (1, "")
     assert "is not dead" in err and "no job" not in err
+
+
+# --- queue statistics: `stats` (D029, D030) ---
+
+
+def status_counts(
+    *, queued: int = 0, running: int = 0, succeeded: int = 0, dead: int = 0
+) -> dict[str, int]:
+    return {"queued": queued, "running": running, "succeeded": succeeded, "dead": dead}
+
+
+def test_stats_on_an_empty_database_prints_every_status_as_zero(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_json(capsys, "stats") == status_counts()
+
+
+def test_stats_sums_every_queue_unless_one_is_named(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # "default": one succeeded, one running, one queued and one dead. "mail": two queued, one dead.
+    kill(cli_db, "dead-default")
+    kill(cli_db, "dead-mail", queue="mail")
+    for task in ("succeeds", "stays-running", "stays-queued"):
+        cli_db.enqueue(Job(task=task))
+    done = cli_db.claim("default")
+    assert done is not None
+    cli_db.ack(done)
+    assert cli_db.claim("default") is not None
+    for task in ("m1", "m2"):
+        cli_db.enqueue(Job(task=task, queue="mail"))
+
+    assert run_json(capsys, "stats") == status_counts(queued=3, running=1, succeeded=1, dead=2)
+    assert run_json(capsys, "stats", "--queue", "default") == status_counts(
+        queued=1, running=1, succeeded=1, dead=1
+    )
+    assert run_json(capsys, "stats", "--queue", "mail") == status_counts(queued=2, dead=1)
+
+
+def test_stats_for_a_queue_with_no_jobs_prints_zeros_and_succeeds(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.enqueue(Job(task="t"))
+    code, out, err = run(capsys, "stats", "--queue", "nothing-here")
+    assert (code, err) == (0, "")
+    assert json.loads(out) == status_counts()
+
+
+def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.enqueue(Job(task="t"))
+    cli_db.enqueue(Job(task="t", queue=""))
+    cli_db.enqueue(Job(task="t", queue=""))
+    assert run_json(capsys, "stats", "--queue", "") == status_counts(queued=2)
 
 
 # --- rate limits: `rate-limit set`, `show` and `clear` (D026, D027) ---

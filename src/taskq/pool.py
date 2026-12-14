@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
-from taskq.worker import DEFAULT_BACKOFF, Worker
+from taskq.worker import DEFAULT_BACKOFF, AttemptObserver, Worker
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,9 @@ class WorkerPool:
     D009). `wait` is each worker's idle wait and `reap_wait` the reaper's wait
     between reaps; both are injectable so tests never sleep, and by default
     wait on a stop event so `stop()` ends them immediately.
+
+    `observer` is every worker's attempt observer (D032). The workers share it
+    and call it from their own threads, so it must be thread-safe.
     """
 
     def __init__(
@@ -84,6 +87,7 @@ class WorkerPool:
         clock: Callable[[], datetime] = _utc_now,
         wait: Callable[[float], object] | None = None,
         reap_wait: Callable[[float], object] | None = None,
+        observer: AttemptObserver | None = None,
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be >= 1")
@@ -120,6 +124,7 @@ class WorkerPool:
                 clock=clock,
                 wait=wait,
                 token_turn=token_turn,
+                observer=observer,
             )
             for _ in range(workers)
         ]

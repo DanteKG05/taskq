@@ -17,6 +17,7 @@ import pytest
 from thread_utils import join_taskq_threads
 
 from taskq import (
+    AttemptResult,
     Backend,
     Backoff,
     ClaimResult,
@@ -120,6 +121,31 @@ def test_a_backlog_is_shared_between_workers_and_each_job_runs_once(backend: Bac
     assert running.stop() is True
     assert sorted(seen) == sorted(job.id for job in jobs)
     assert all(_stored(backend, job.id).status is JobStatus.SUCCEEDED for job in jobs)
+
+
+def test_the_pools_observer_gets_every_workers_attempts(backend: Backend) -> None:
+    n = 3
+    # The barrier makes every worker run one of the jobs.
+    meeting = threading.Barrier(n, timeout=TIMEOUT)
+    registry = TaskRegistry()
+    registry.register("meet", lambda job: meeting.wait())
+    lock = threading.Lock()
+    seen: list[tuple[str, uuid.UUID]] = []
+    all_seen = threading.Event()
+
+    def observer(attempt: AttemptResult) -> None:
+        with lock:
+            seen.append((threading.current_thread().name, attempt.job_id))
+            if len(seen) == n:
+                all_seen.set()
+
+    jobs = [backend.enqueue(Job(task="meet")) for _ in range(n)]
+    running = _Running(WorkerPool(backend, registry, workers=n, observer=observer))
+    assert all_seen.wait(TIMEOUT)
+
+    assert running.stop() is True
+    assert sorted(job_id for _, job_id in seen) == sorted(job.id for job in jobs)
+    assert len({thread for thread, _ in seen}) == n
 
 
 # --- graceful shutdown ---

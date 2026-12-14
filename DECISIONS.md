@@ -474,3 +474,72 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *A backlogged limited queue costs about three claims per job per pool,* whatever the number of workers (32 a second for 8 workers at 10/s, 150 for 4 at 50/s). The turn is per pool: several processes, or `Worker`s built without a shared `token_turn`, each ask for every token. With a burst of at least rate × `idle_wait` the old code already reached the limit, and this one asks somewhat more often (29 → 36 claims a second at 10/s, `burst=20`, 8 workers) in exchange for starting each job when its token arrives. #80 covers benchmarking this once #44 exists.
 - *Every `Backend` implementation gains a method.* A third-party backend without it fails type checking, and a `Worker` on it fails at its first claim. A wrapper that overrides only `claim` (for metrics, say) no longer sees the worker's claims; override `claim_or_next_token`, which `claim` goes through.
 - *Tests.* Contract tests on both backends for what the result holds and the instant it names; unit and seeded property tests of `token_due_at` (granted at the instant, not 2 µs before); worker and pool tests on a virtual clock that `wait` advances, so throughput is checked without sleeping; pool tests that one worker waits at a time, that the turn is released before the handler runs, and that `stop()` ends both kinds of waiting. (PR #85)
+
+## D029: Queue statistics: counted on demand, without an index
+
+**Context:** M7 metrics and the CLI (#55) need to know how many jobs each queue has in each status. The partial indexes (D006, D013, D015) hold only queued, running and dead rows, and succeeded jobs, which nothing deletes, are the bulk of the table, so a plain `GROUP BY` reads all of it.
+**Decision:**
+- `Backend.stats(queue=None) -> dict[str, dict[JobStatus, int]]`. Every status is present for a listed queue, zeros included, so a caller can index it without defaults. A queue with no jobs is absent rather than all zeros: the backends keep no list of queues, and `stats(q)` follows the same rule as `stats()`.
+- `PostgresBackend` runs one `SELECT queue, status, count(*) … GROUP BY queue, status`. One statement reads one snapshot, so a job that changes status while workers run is counted exactly once.
+- **No new index.** Measured with `EXPLAIN (ANALYZE, BUFFERS)` on Postgres 16 (2 cores, `shared_buffers` 128 MB, about 230 bytes a row, 5 queues, 98% succeeded, vacuumed), median execution time:
+
+| jobs | heap | all queues | one queue | all queues, with `(queue, status)` | one queue, with `(queue, status)` | index size |
+|---|---|---|---|---|---|---|
+| 100,000 | 22 MB | 19 ms | 15 ms | 11 ms | 2 ms | 0.7 MB |
+| 1,000,000 | 223 MB | 115 ms | 62 ms | 63 ms | 24 ms | 7 MB |
+| 5,000,000 | 1.1 GB | 555 ms | 291 ms | 309 ms | 65 ms | 34 MB |
+
+  This is an occasional read by an operator or a monitor, not part of claiming or finishing a job, and it blocks neither. The index would only halve the all-queues case (its time stays linear), and it would be one more index that holds every job ever, as the primary key does, with a new entry written on every enqueue, claim and finish. The index-only times are also the best case, on a freshly vacuumed table.
+
+**Alternatives:**
+- *Index on `(queue, status)`:* worth adding if one-queue statistics are read often on a large table; it is a later migration with no API change.
+- *A counter table kept by triggers or by the backend:* constant-time reads, but every transition updates a shared row, so workers of a queue would serialize on it, and rows written by the application's own SQL (D006) would need the trigger.
+- *Count only the unfinished statuses, from the partial indexes:* cheap, but succeeded counts were asked for.
+- *Planner estimates (`pg_class.reltuples`, `pg_stats`):* free, but approximate and not per queue.
+
+**Consequences:** The cost of `stats` on Postgres grows with the table, with or without `queue`, until finished jobs are deleted. Something that reads it on a short interval, such as a metrics exporter on every scrape, should cache the result; the index mainly helps one-queue reads. Every `Backend` implementation gains a method. Covered by contract tests on both backends, including counting while jobs are claimed and requeued concurrently. (PR #87)
+
+## D030: Queue statistics on the command line: one flat object
+
+**Context:** #55 puts D029's `Backend.stats` on the command line. The method returns counts per queue and leaves out a queue with no jobs, while the command is to print one JSON object with a key for every status.
+**Decision:**
+- `python -m taskq stats [--queue Q]` prints `{"queued", "running", "succeeded", "dead"}`, every key always present. With `--queue` the counts are that queue's; without, they are summed over all queues. The queue name is not echoed, so the shape is the same either way.
+- A queue with no jobs prints all zeros and exits 0. taskq keeps no list of queues (D029), so a queue that was never used and one that is merely empty look the same, and "no such queue" is not an error it can report.
+
+**Alternatives:**
+- *The backend's shape, `{queue: {status: count}}`:* keeps the breakdown, but a script must then know whether it asked for one queue or all, and handle a missing key for an empty one. A per-queue listing can be added as its own flag if an operator needs it.
+- *Exit 1 for a queue with no jobs*, as `rate-limit show` does for a queue without a limit: would catch typos, but a monitoring script would then fail on a new or purged queue whose correct answer is zero.
+
+**Consequences:** `stats | jq .dead` works with or without `--queue`. A misspelled queue name reads as an empty queue. Without `--queue` there is no per-queue breakdown, so a large count does not say which queue to look at. For dead jobs, `python -m taskq dead` shows each one's queue, up to `--limit` of them (100 by default). The key names are the `JobStatus` values, so adding a status adds a key. Covered by `tests/test_cli.py` against Postgres: the sum across queues, one queue, a queue with no jobs, the empty queue name and every exit code. (PR #89)
+
+## D031: What the throughput benchmark measures
+
+**Context:** M7 (#44) asks how fast jobs go through `PostgresBackend` (D001), and what a claim costs when higher-priority jobs that are not due yet sit ahead of the due ones (D020).
+**Decision:**
+- `benchmarks/throughput.py` drives the public backend calls, connection per operation included (D007), because that is what a worker pays. It is not installed and CI does not time anything; a small test runs it so it cannot rot.
+- Every job is claimed once and acked once in the same loop, so claim and ack throughput are one figure, jobs divided by drain time. Their latencies are reported separately.
+- The priority cost is the claim statement alone, from `EXPLAIN (ANALYZE, BUFFERS)` in a rolled-back transaction: connecting takes milliseconds and would hide it. Buffers are counted for the subquery that finds the job; the update's writes are the same for both queues and vary from run to run. The baseline has the same rows with one priority, so only the order in the index differs.
+
+**Alternatives:** Draining all claims first and then all acks (separate throughput figures, but no worker works that way); `pytest-benchmark` or `pgbench` (a new dependency, or the SQL written a second time).
+**Consequences:** Results depend on the machine, the authentication method and the network, so they are compared between runs on one setup, not quoted as capacity. The script imports the private claim statement from `taskq.postgres`; its test fails if that moves. First reading of the priority shape: 200,000 delayed higher-priority jobs add about 5 ms to a claim, less than opening its connection, so D020's second index or skip-scan is not worth it yet. The cost grows with the number of such jobs and will weigh more once connections are reused (#21). (PR #92)
+
+## D032: Attempts are reported to an observer callback
+
+(D028 is taken by the rate-limit wait, PR #85.)
+
+**Context:** M7 wants counters and histograms of attempts. D011 made the per-attempt log record the hook for them, but code that counts would have to parse log records, and whether it sees them at all depends on the application's logging configuration (#48).
+**Decision:**
+- This replaces D011's "the per-attempt log record is the hook for M7 metrics". The record itself is unchanged.
+- `Worker(..., observer=)` takes an `AttemptObserver`, any callable taking an `AttemptResult`: a frozen dataclass with `job_id`, `queue`, `task`, `attempt`, `outcome`, `duration_ms` and `error`. `WorkerPool(observer=)` gives the same one to all its workers. The default is none.
+- The worker builds the `AttemptResult` once and takes the log record's fields from it. The values differ only where a log record needs it: `job_id` is a string there (a `uuid.UUID` in the result, as `Job.id` is), and a None `error` is left out. `retry_at` and `claim_lost_reason` stay log-only: they explain one attempt to a person and are not something to count.
+- The observer is called exactly when the record is written, after `ack`/`fail`, so it cannot change what happens to the job. A backend error from `ack`/`fail` other than `ClaimLostError`, or a `BaseException` from the handler, ends the attempt with neither.
+- An `Exception` from the observer is logged (`attempt observer failed`, with its traceback) and dropped. As for handlers (D011), other `BaseException`s propagate.
+- Calling an async observer only creates a coroutine, so the observation would be lost without a word from taskq. An `async def` function is refused with `TypeError` when the worker is built. A callable object with an async `__call__`, or a lambda around a coroutine function, is only recognisable by what it returns: an awaitable is closed (if a coroutine) and logged as a failed observer, on every attempt.
+
+**Alternatives:**
+- *A metrics library in the worker* (`prometheus_client` counters): a new dependency for everyone (D004), metric names and labels fixed by taskq, and process-wide global registries in tests. The Prometheus exporter can be an observer behind an optional extra, as the HTTP API is (D022).
+- *A `logging.Handler` that reads the record:* needs no new argument, but ties metrics to the logger's level and configuration, and the fields are untyped entries in `record.__dict__`.
+- *A list of observers, or `on_success`/`on_failure` hooks:* nothing needs them; one callable can fan out to others.
+- *Calling the observer on its own thread from a queue:* a slow observer would not delay claims, but it adds a thread, a bound on the queue and a drain at shutdown. An observer that does slow I/O can do that itself.
+
+**Consequences:** A slow observer slows its worker, and one shared by a pool must be thread-safe. Observations are what workers saw, not a ledger of jobs: an attempt whose process died is never reported, including when `reap()` then marks the job dead, and a `claim_lost` attempt is reported although its result was discarded. How many jobs are dead now is a question for `Backend.stats` (D029). Covered on both backends by tests of all four outcomes against the log record, an observer that raises, and a pool. (PR #94)

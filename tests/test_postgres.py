@@ -635,6 +635,16 @@ def test_redrive_is_logged_with_the_job_fields(
     assert record.attempt == 0  # type: ignore[attr-defined]
 
 
+def test_stats_count_only_committed_jobs(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    with psycopg.connect(jobs_conninfo) as conn:
+        postgres_backend.enqueue(Job(task="t"), conn=conn)
+        assert postgres_backend.stats() == {}
+        conn.commit()
+    assert postgres_backend.stats()["default"][JobStatus.QUEUED] == 1
+
+
 # --- rate limits (D026) --------------------------------------------------------
 
 RL_T0 = datetime(2030, 1, 1, tzinfo=UTC)
