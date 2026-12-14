@@ -500,3 +500,23 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 **Alternatives:** Draining all claims first and then all acks (separate throughput figures, but no worker works that way); `pytest-benchmark` or `pgbench` (a new dependency, or the SQL written a second time).
 **Consequences:** Results depend on the machine, the authentication method and the network, so they are compared between runs on one setup, not quoted as capacity. The script imports the private claim statement from `taskq.postgres`; its test fails if that moves. First reading of the priority shape: 200,000 delayed higher-priority jobs add about 5 ms to a claim, less than opening its connection, so D020's second index or skip-scan is not worth it yet. The cost grows with the number of such jobs and will weigh more once connections are reused (#21). (PR #92)
 
+## D032: Attempts are reported to an observer callback
+
+(D028 is taken by the rate-limit wait, PR #85.)
+
+**Context:** M7 wants counters and histograms of attempts. D011 made the per-attempt log record the hook for them, but code that counts would have to parse log records, and whether it sees them at all depends on the application's logging configuration (#48).
+**Decision:**
+- This replaces D011's "the per-attempt log record is the hook for M7 metrics". The record itself is unchanged.
+- `Worker(..., observer=)` takes an `AttemptObserver`, any callable taking an `AttemptResult`: a frozen dataclass with `job_id`, `queue`, `task`, `attempt`, `outcome`, `duration_ms` and `error`. `WorkerPool(observer=)` gives the same one to all its workers. The default is none.
+- The worker builds the `AttemptResult` once and takes the log record's fields from it. The values differ only where a log record needs it: `job_id` is a string there (a `uuid.UUID` in the result, as `Job.id` is), and a None `error` is left out. `retry_at` and `claim_lost_reason` stay log-only: they explain one attempt to a person and are not something to count.
+- The observer is called exactly when the record is written, after `ack`/`fail`, so it cannot change what happens to the job. A backend error from `ack`/`fail` other than `ClaimLostError`, or a `BaseException` from the handler, ends the attempt with neither.
+- An `Exception` from the observer is logged (`attempt observer failed`, with its traceback) and dropped. As for handlers (D011), other `BaseException`s propagate.
+- Calling an async observer only creates a coroutine, so the observation would be lost without a word from taskq. An `async def` function is refused with `TypeError` when the worker is built. A callable object with an async `__call__`, or a lambda around a coroutine function, is only recognisable by what it returns: an awaitable is closed (if a coroutine) and logged as a failed observer, on every attempt.
+
+**Alternatives:**
+- *A metrics library in the worker* (`prometheus_client` counters): a new dependency for everyone (D004), metric names and labels fixed by taskq, and process-wide global registries in tests. The Prometheus exporter can be an observer behind an optional extra, as the HTTP API is (D022).
+- *A `logging.Handler` that reads the record:* needs no new argument, but ties metrics to the logger's level and configuration, and the fields are untyped entries in `record.__dict__`.
+- *A list of observers, or `on_success`/`on_failure` hooks:* nothing needs them; one callable can fan out to others.
+- *Calling the observer on its own thread from a queue:* a slow observer would not delay claims, but it adds a thread, a bound on the queue and a drain at shutdown. An observer that does slow I/O can do that itself.
+
+**Consequences:** A slow observer slows its worker, and one shared by a pool must be thread-safe. Observations are what workers saw, not a ledger of jobs: an attempt whose process died is never reported, including when `reap()` then marks the job dead, and a `claim_lost` attempt is reported although its result was discarded. How many jobs are dead now is a question for `Backend.stats` (D029). Covered on both backends by tests of all four outcomes against the log record, an observer that raises, and a pool. (PR #94)
