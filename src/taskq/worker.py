@@ -30,7 +30,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -65,8 +65,8 @@ class AttemptResult:
     error: str | None
 
 
-#: Called by a `Worker` with each finished attempt; its return value is ignored.
-#: It must be a regular (synchronous) function.
+#: Called by a `Worker` with each finished attempt. It must be synchronous: its
+#: return value is ignored, except that an awaitable is logged as a failure.
 AttemptObserver = Callable[[AttemptResult], object]
 
 # Log level of the one record written per job attempt, by outcome.
@@ -146,7 +146,8 @@ class Worker:
     `observer` is called once per finished attempt, after the ack or fail and
     the log record, on the thread running the job, so a slow one delays the next
     claim. An `Exception` it raises is logged and otherwise ignored. An
-    `async def` observer is a TypeError: it would never run.
+    `async def` function is a TypeError here; any other observer that returns an
+    awaitable is logged as failed, because nothing would ever run it.
     """
 
     def __init__(
@@ -276,8 +277,10 @@ class Worker:
             error=error,
         )
         # The record's fields come from the result, so the two cannot disagree.
-        extra = {name: value for name, value in vars(attempt).items() if value is not None}
-        extra["job_id"] = str(job.id)
+        extra = asdict(attempt)
+        extra["job_id"] = str(attempt.job_id)
+        if attempt.error is None:
+            del extra["error"]
         if outcome == "retrying" and retry_at is not None:
             extra["retry_at"] = retry_at.isoformat()
         if lost_reason is not None:
@@ -296,7 +299,12 @@ class Worker:
         if self._observer is None:
             return
         try:
-            self._observer(attempt)
+            result = self._observer(attempt)
+            if inspect.isawaitable(result):
+                # A callable object or lambda that __init__ could not recognise.
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError("observer returned an awaitable; async observers are not supported")
         except Exception:
             # The job is already acked or failed; losing one observation must not
             # take the worker down with it.

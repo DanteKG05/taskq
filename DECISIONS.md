@@ -506,10 +506,12 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 
 **Context:** M7 wants counters and histograms of attempts. D011 made the per-attempt log record the hook for them, but code that counts would have to parse log records, and whether it sees them at all depends on the application's logging configuration (#48).
 **Decision:**
+- This replaces D011's "the per-attempt log record is the hook for M7 metrics". The record itself is unchanged.
 - `Worker(..., observer=)` takes an `AttemptObserver`, any callable taking an `AttemptResult`: a frozen dataclass with `job_id`, `queue`, `task`, `attempt`, `outcome`, `duration_ms` and `error`. `WorkerPool(observer=)` gives the same one to all its workers. The default is none.
 - The worker builds the `AttemptResult` once and takes the log record's fields from it. The values differ only where a log record needs it: `job_id` is a string there (a `uuid.UUID` in the result, as `Job.id` is), and a None `error` is left out. `retry_at` and `claim_lost_reason` stay log-only: they explain one attempt to a person and are not something to count.
 - The observer is called exactly when the record is written, after `ack`/`fail`, so it cannot change what happens to the job. A backend error from `ack`/`fail` other than `ClaimLostError`, or a `BaseException` from the handler, ends the attempt with neither.
-- An `Exception` from the observer is logged (`attempt observer failed`, with its traceback) and dropped. As for handlers (D011), other `BaseException`s propagate. An `async def` observer is refused with `TypeError`: calling it would only create a coroutine.
+- An `Exception` from the observer is logged (`attempt observer failed`, with its traceback) and dropped. As for handlers (D011), other `BaseException`s propagate.
+- Calling an async observer only creates a coroutine, so the observation would be lost without a word from taskq. An `async def` function is refused with `TypeError` when the worker is built. A callable object with an async `__call__`, or a lambda around a coroutine function, is only recognisable by what it returns: an awaitable is closed (if a coroutine) and logged as a failed observer, on every attempt.
 
 **Alternatives:**
 - *A metrics library in the worker* (`prometheus_client` counters): a new dependency for everyone (D004), metric names and labels fixed by taskq, and process-wide global registries in tests. The Prometheus exporter can be an observer behind an optional extra, as the HTTP API is (D022).

@@ -22,6 +22,7 @@ from taskq import (
     InMemoryBackend,
     Job,
     JobStatus,
+    Outcome,
     TaskRegistry,
     Worker,
 )
@@ -472,6 +473,8 @@ def test_each_attempt_logs_one_structured_record(
         ("ok", 3, "succeeded", JobStatus.SUCCEEDED, None),
         ("boom", 3, "retrying", JobStatus.QUEUED, "ValueError: bad input"),
         ("boom", 1, "dead", JobStatus.DEAD, "ValueError: bad input"),
+        # No handler: an error with no exception behind it.
+        ("missing", 3, "retrying", JobStatus.QUEUED, "no handler registered for task 'missing'"),
         # The handler acks its own job, so the worker's ack or fail finds the claim gone.
         ("lost", 3, "claim_lost", JobStatus.SUCCEEDED, None),
         ("lost_and_boom", 3, "claim_lost", JobStatus.SUCCEEDED, "ValueError: bad input"),
@@ -482,7 +485,7 @@ def test_the_observer_gets_each_attempt_with_the_log_records_fields(
     caplog: pytest.LogCaptureFixture,
     task: str,
     max_attempts: int,
-    outcome: str,
+    outcome: Outcome,
     status: JobStatus,
     error: str | None,
 ) -> None:
@@ -517,11 +520,10 @@ def test_the_observer_gets_each_attempt_with_the_log_records_fields(
         queue="q1",
         task=task,
         attempt=1,
-        outcome=attempt.outcome,
+        outcome=outcome,
         duration_ms=attempt.duration_ms,
         error=error,
     )
-    assert attempt.outcome == outcome
     assert attempt.duration_ms >= 0
     # Called after the ack or fail, so the job is already where it will stay.
     assert status_when_observed is status
@@ -577,14 +579,22 @@ def test_the_observer_is_not_called_without_a_finished_attempt() -> None:
             raise ConnectionError("database unreachable")
 
     backend = UnreachableBackend()
+
+    def interrupted(job: Job) -> None:
+        raise KeyboardInterrupt
+
     registry = TaskRegistry()
     registry.register("t", lambda job: None)
+    registry.register("interrupted", interrupted)
     seen: list[AttemptResult] = []
     worker = Worker(backend, registry, observer=seen.append)
 
     assert worker.run_once() is False  # nothing to claim
     backend.enqueue(Job(task="t"))
     with pytest.raises(ConnectionError):
+        worker.run_once()
+    backend.enqueue(Job(task="interrupted"))
+    with pytest.raises(KeyboardInterrupt):
         worker.run_once()
 
     assert seen == []
@@ -610,6 +620,35 @@ def test_an_async_observer_is_refused() -> None:
 
     with pytest.raises(TypeError, match="async observers"):
         Worker(InMemoryBackend(), TaskRegistry(), observer=observer)
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("shape", ["callable object", "lambda"])
+def test_an_observer_that_returns_an_awaitable_is_logged_as_failed(
+    backend: Backend, caplog: pytest.LogCaptureFixture, shape: str
+) -> None:
+    ran: list[str] = []
+
+    async def record(attempt: AttemptResult) -> None:
+        ran.append("body")
+
+    class AsyncCallable:
+        async def __call__(self, attempt: AttemptResult) -> None:
+            ran.append("body")
+
+    # Neither is a coroutine function, so the constructor cannot refuse them.
+    observer = AsyncCallable() if shape == "callable object" else lambda attempt: record(attempt)
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    job = backend.enqueue(Job(task="t"))
+
+    assert Worker(backend, registry, observer=observer).run_once() is True
+
+    assert ran == []
+    assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
+    [failure] = [r for r in caplog.records if r.getMessage() == "attempt observer failed"]
+    assert failure.__dict__["job_id"] == str(job.id)
+    assert failure.exc_info is not None and isinstance(failure.exc_info[1], TypeError)
 
 
 @pytest.mark.parametrize("visibility_timeout", [timedelta(0), timedelta(seconds=-1)])
