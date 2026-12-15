@@ -520,3 +520,20 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Calling the observer on its own thread from a queue:* a slow observer would not delay claims, but it adds a thread, a bound on the queue and a drain at shutdown. An observer that does slow I/O can do that itself.
 
 **Consequences:** A slow observer slows its worker, and one shared by a pool must be thread-safe. Observations are what workers saw, not a ledger of jobs: an attempt whose process died is never reported, including when `reap()` then marks the job dead, and a `claim_lost` attempt is reported although its result was discarded. How many jobs are dead now is a question for `Backend.stats` (D029). Covered on both backends by tests of all four outcomes against the log record, an observer that raises, and a pool. (PR #94)
+
+## D033: In-process attempt metrics: totals per queue, task and outcome
+
+**Context:** M7 wants Prometheus metrics. D032 gives the worker an observer to report each attempt to, but nothing yet keeps the numbers a metrics endpoint will serve (#56).
+**Decision:**
+- `taskq.metrics.AttemptMetrics` is an `AttemptObserver` that keeps, for each (queue, task, outcome), the number of attempts and the sum of their `duration_ms`. All four outcomes are counted, `claim_lost` too, as D032 reports them.
+- `snapshot()` returns a list of frozen `AttemptTotals(queue, task, outcome, attempts, duration_ms)`, sorted by (queue, task, outcome), with an entry only for a combination that has happened. It is a copy: later attempts do not change it, and it is taken under the lock that updates take, so it shows one moment.
+- Durations stay in milliseconds, as in `AttemptResult`. Converting to seconds is the job of whatever renders Prometheus text.
+- No new dependency (D004). The class does not render text or serve HTTP; those are #96 and later.
+
+**Alternatives:**
+- *A mapping from key to counts as the snapshot:* a renderer would build the same rows from it, and a mapping with tuple keys is not JSON.
+- *Histogram buckets:* the sum and the count give a mean, not a percentile. Buckets need boundaries chosen once and then kept, which is a choice for the exporter to make with the Prometheus format in front of it; the observer can be extended or replaced then.
+- *`prometheus_client` counters in the observer:* see D032 (a dependency, global registries).
+- *A lock per key, or atomics:* the critical section is a dictionary read and write, so one lock is enough at the rate attempts finish.
+
+**Consequences:** The label values are the queue and task names the application uses (task names come from its registry, not from each job's data), so the number of entries is the number of distinct (queue, task, outcome) combinations. Names are not escaped here: a renderer must do that for its format. The duration totals are float sums, so they are not exact after very many attempts. `AttemptMetrics` relies on the worker for sensible durations and does not check them. Totals are per process, and a counter that resets on restart is what Prometheus expects (`rate()` copes). Attempts that never reached an observer (D032: a worker that died mid-attempt) are not in it. Covered by `tests/test_metrics.py`: the grouping and sums, a snapshot that stays unchanged, two updates forced to overlap inside the read-modify-write (it fails every time if the lock is removed from `__call__`), eight threads reporting while another takes snapshots, a worker on both backends, and a pool. (PR #98)
