@@ -7,6 +7,7 @@ hanging.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import uuid
@@ -108,6 +109,48 @@ def test_the_returned_list_can_be_changed_without_changing_the_metrics() -> None
     assert len(metrics.snapshot()) == 1
 
 
+class _PausingDuration(float):
+    """A duration that stops the update it is added in until a second thread is also adding one.
+
+    `AttemptMetrics.__call__` adds the duration to the stored total between reading the
+    total and writing it back. Pausing there makes the unlucky interleaving certain:
+    without a lock both threads read the same old total. With the lock the second
+    thread cannot get in, the rendezvous times out and each update goes ahead alone.
+    """
+
+    def __init__(self, value: float) -> None:
+        super().__init__()
+        self.rendezvous: threading.Barrier | None = None
+
+    def __radd__(self, other: float) -> float:
+        assert self.rendezvous is not None
+        with contextlib.suppress(threading.BrokenBarrierError):
+            self.rendezvous.wait()
+        return float(other) + float(self)
+
+
+def test_two_updates_to_the_same_total_cannot_overlap() -> None:
+    metrics = AttemptMetrics()
+    # Only reached on the correct path, where the first thread waits in vain for the second.
+    rendezvous = threading.Barrier(2, timeout=0.5)
+    start = threading.Barrier(2, timeout=TIMEOUT)
+
+    def report() -> None:
+        duration = _PausingDuration(1.0)
+        duration.rendezvous = rendezvous
+        start.wait()
+        metrics(_attempt(duration_ms=duration))
+
+    threads = [threading.Thread(target=report) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(TIMEOUT)
+        assert not thread.is_alive()
+
+    assert metrics.snapshot() == [AttemptTotals("default", "send", "succeeded", 2, 2.0)]
+
+
 @pytest.fixture
 def frequent_thread_switches() -> Iterator[None]:
     """Make the interpreter switch threads about every microsecond, to give a race a chance."""
@@ -120,7 +163,8 @@ def frequent_thread_switches() -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("frequent_thread_switches")
-def test_concurrent_updates_and_snapshots_lose_nothing() -> None:
+def test_snapshots_taken_while_threads_report_are_consistent_and_the_totals_exact() -> None:
+    # A probe, not a proof: the overlap of two updates is forced by the test above.
     threads_n, per_thread = 8, 2000
     keys = [("q1", "a"), ("q1", "b"), ("q2", "a")]
     metrics = AttemptMetrics()

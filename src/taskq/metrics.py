@@ -46,7 +46,8 @@ class AttemptMetrics:
             self._totals[key] = (attempts + 1, duration_ms + attempt.duration_ms)
 
     def snapshot(self) -> list[AttemptTotals]:
-        """The totals so far, one entry per (queue, task, outcome) seen, in sorted order.
+        """The totals so far, one entry per (queue, task, outcome) seen, sorted by queue, then task,
+        then outcome (alphabetically: `claim_lost`, `dead`, `retrying`, `succeeded`).
 
         The entries are taken together, so they describe one moment, and a later
         attempt does not change a snapshot already returned. A combination that
