@@ -537,3 +537,27 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *A lock per key, or atomics:* the critical section is a dictionary read and write, so one lock is enough at the rate attempts finish.
 
 **Consequences:** The label values are the queue and task names the application uses (task names come from its registry, not from each job's data), so the number of entries is the number of distinct (queue, task, outcome) combinations. Names are not escaped here: a renderer must do that for its format. The duration totals are float sums, so they are not exact after very many attempts. `AttemptMetrics` relies on the worker for sensible durations and does not check them. Totals are per process, and a counter that resets on restart is what Prometheus expects (`rate()` copes). Attempts that never reached an observer (D032: a worker that died mid-attempt) are not in it. Covered by `tests/test_metrics.py`: the grouping and sums, a snapshot that stays unchanged, two updates forced to overlap inside the read-modify-write (it fails every time if the lock is removed from `__call__`), eight threads reporting while another takes snapshots, a worker on both backends, and a pool. (PR #98)
+
+## D034: Age of the oldest due job: one index probe per priority
+
+**Context:** M7 (#81). Job counts (D029) say how much is waiting; how long the oldest due job has been due says whether workers keep up. The claim index is `(queue, priority DESC, run_at, created_at) WHERE status = 'queued'` (D020), so the oldest due job by `run_at` is not at any fixed place in it: it can sit behind any number of newer jobs of higher priority.
+**Decision:**
+- `Backend.oldest_due_age(queue, now=None) -> timedelta | None` is `now - run_at` for the earliest `run_at` among the queue's QUEUED jobs that are due at `now` (the workers' clock, D009), whatever their priority; None if no job is due. A rate limit does not change it (D026). The difference is taken in UTC, so it is elapsed time across a daylight saving change.
+- **The age counts from `run_at`, as stored.** A retry with a delay counts from `retry_at` and a re-driven job from its re-drive. `reap`, and `fail` without `retry_at`, keep `run_at` (D012, D013), so such a job's age includes the time it spent running: after a worker crash it is at least the visibility timeout.
+- `PostgresBackend` runs one recursive query that reads the first index entry of each priority, which is that priority's oldest job, and takes the minimum of those that are due. No migration and no new index.
+- Measured on Postgres 16 (2 cores, vacuumed, jobs spread over three priorities, 2,000,000 succeeded rows beside them), execution time:
+
+| queued jobs | plain `min(run_at)` | one probe per priority |
+|---|---|---|
+| 1,000 | 0.4 ms | 0.14 ms |
+| 100,000 | 20 ms | 0.12 ms |
+| 1,000,000 | 119 ms | 0.12 ms |
+
+**Alternatives:**
+- *`SELECT min(run_at) … WHERE queue = $1 AND status = 'queued' AND run_at <= $2`:* the obvious query, served by the same index, but it reads every queued job of the queue, so it is slowest exactly when workers are behind and the number matters.
+- *A new partial index `(queue, run_at) WHERE status = 'queued'`:* one probe whatever the priorities, with simpler SQL. It costs a migration that locks `taskq_jobs` while it builds, and one more entry to maintain on every enqueue and retry (about as large as the claim index: 7 MB at a million queued jobs), all for a read made by a monitor. It is the fallback if queues come to use very many priorities.
+
+**Consequences:**
+- The cost grows with the number of different priorities among a queue's queued jobs (1,000 priorities over a million jobs: 11 ms). If nearly every job has its own priority (say, one derived from a deadline), it is one probe per job and much worse than the plain query: 0.6 s against 21 ms at 100,000 jobs. Priorities are meant as a few levels (D020).
+- Like `claim`, the query steps over index entries of rows that are no longer queued until vacuum removes them.
+- Every `Backend` implementation gains a method. Covered by contract tests on both backends, including a seeded comparison with a scan over all jobs, and a Postgres test that the plan seeks through the claim index. (PR #PRNUM)
