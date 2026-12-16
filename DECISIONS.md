@@ -560,4 +560,4 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 **Consequences:**
 - The cost grows with the number of different priorities among a queue's queued jobs (1,000 priorities over a million jobs: 11 ms). If nearly every job has its own priority (say, one derived from a deadline), it is one probe per job and much worse than the plain query: 0.6 s against 21 ms at 100,000 jobs. Priorities are meant as a few levels (D020).
 - Like `claim`, the query steps over index entries of rows that are no longer queued until vacuum removes them.
-- Every `Backend` implementation gains a method. Covered by contract tests on both backends, including a seeded comparison with a scan over all jobs, and a Postgres test that the plan seeks through the claim index. (PR #PRNUM)
+- Every `Backend` implementation gains a method. Covered by contract tests on both backends, including a seeded comparison with a scan over all jobs, and a Postgres test that the plan seeks through the claim index. (PR #101)
