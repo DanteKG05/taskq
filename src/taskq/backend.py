@@ -13,7 +13,7 @@ import threading
 import uuid
 from collections import Counter
 from collections.abc import Iterable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
@@ -27,6 +27,8 @@ DEFAULT_VISIBILITY_TIMEOUT = timedelta(minutes=5)
 
 # `last_error` of a job whose claim expired, the same in every backend.
 CLAIM_EXPIRED_ERROR = "claim expired: the job was not acked or failed before its visibility timeout"
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class ClaimLostError(ValueError):
@@ -206,6 +208,24 @@ class Backend(Protocol):
         """
         ...
 
+    def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+        """How long the oldest due job in `queue` has been due, or None if none is due.
+
+        That is `now - run_at` for the earliest `run_at` among the queue's
+        QUEUED jobs with `run_at <= now`, whatever their priority, so it need
+        not be the job `claim` would take next. A rate limit does not change
+        the answer: it limits how fast jobs are handed out, not which are
+        waiting. `now` defaults to the current time on the workers' clock and
+        must be timezone-aware (ValueError otherwise). Changes nothing.
+
+        The age counts from `run_at`, not from when the job was enqueued: a
+        retry delayed by `fail(retry_at=...)` counts from `retry_at`, and a
+        re-driven job from its re-drive. A job requeued by `reap`, or by `fail`
+        without `retry_at`, keeps its `run_at`, so its age includes the time it
+        spent running (DECISIONS.md D034).
+        """
+        ...
+
     def get(self, job_id: uuid.UUID) -> Job | None: ...
 
 
@@ -222,6 +242,17 @@ def _stats_from_counts(
     for queue, status, count in sorted(counts):
         stats.setdefault(queue, dict.fromkeys(JobStatus, 0))[JobStatus(status)] = count
     return stats
+
+
+def _due_age(run_at: datetime, now: datetime) -> timedelta:
+    """`now - run_at` as elapsed time; negative if `run_at` is after `now`.
+
+    Each is measured from one instant in UTC, because Python subtracts two
+    datetimes that share a tzinfo by their wall clocks, which is wrong across a
+    daylight saving change. Converting both to UTC first would overflow for a
+    `run_at` near `datetime.max`.
+    """
+    return (now - _EPOCH) - (run_at - _EPOCH)
 
 
 def _claim_expiry(now: datetime, visibility_timeout: timedelta) -> datetime:
@@ -404,6 +435,21 @@ class InMemoryBackend:
                 if queue is None or j.queue == queue
             )
         return _stats_from_counts((name, status, n) for (name, status), n in counts.items())
+
+    def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+        now = _require_aware_now(now)
+        with self._lock:
+            # Due is an age of zero or more: _due_age compares instants, not wall clocks.
+            return max(
+                (
+                    age
+                    for j in self._jobs.values()
+                    if j.queue == queue
+                    and j.status is JobStatus.QUEUED
+                    and (age := _due_age(j.run_at, now)) >= timedelta(0)
+                ),
+                default=None,
+            )
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:
