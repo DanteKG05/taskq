@@ -28,6 +28,8 @@ DEFAULT_VISIBILITY_TIMEOUT = timedelta(minutes=5)
 # `last_error` of a job whose claim expired, the same in every backend.
 CLAIM_EXPIRED_ERROR = "claim expired: the job was not acked or failed before its visibility timeout"
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
 
 class ClaimLostError(ValueError):
     """`ack`/`fail` was called with a claim that is no longer current.
@@ -243,12 +245,14 @@ def _stats_from_counts(
 
 
 def _due_age(run_at: datetime, now: datetime) -> timedelta:
-    """`now - run_at` as elapsed time.
+    """`now - run_at` as elapsed time; negative if `run_at` is after `now`.
 
-    In UTC, because Python subtracts two datetimes that share a tzinfo by their
-    wall clocks, which is wrong across a daylight saving change.
+    Each is measured from one instant in UTC, because Python subtracts two
+    datetimes that share a tzinfo by their wall clocks, which is wrong across a
+    daylight saving change. Converting both to UTC first would overflow for a
+    `run_at` near `datetime.max`.
     """
-    return now.astimezone(UTC) - run_at.astimezone(UTC)
+    return (now - _EPOCH) - (run_at - _EPOCH)
 
 
 def _claim_expiry(now: datetime, visibility_timeout: timedelta) -> datetime:
@@ -433,20 +437,19 @@ class InMemoryBackend:
         return _stats_from_counts((name, status, n) for (name, status), n in counts.items())
 
     def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
-        # UTC for the comparison and the minimum, for the reason in _due_age.
-        now = _require_aware_now(now).astimezone(UTC)
+        now = _require_aware_now(now)
         with self._lock:
-            oldest = min(
+            # Due is an age of zero or more: _due_age compares instants, not wall clocks.
+            return max(
                 (
-                    run_at
+                    age
                     for j in self._jobs.values()
                     if j.queue == queue
                     and j.status is JobStatus.QUEUED
-                    and (run_at := j.run_at.astimezone(UTC)) <= now
+                    and (age := _due_age(j.run_at, now)) >= timedelta(0)
                 ),
                 default=None,
             )
-        return None if oldest is None else _due_age(oldest, now)
 
     def get(self, job_id: uuid.UUID) -> Job | None:
         with self._lock:

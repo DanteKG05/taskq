@@ -591,7 +591,9 @@ class PostgresBackend:
         """See `Backend.oldest_due_age`. Reads committed state.
 
         Takes no row locks and reads one entry of the claim index for each
-        priority among the queue's queued jobs (D034).
+        priority among the queue's queued jobs, so it is cheap for a queue that
+        uses a handful of priorities and not for one that uses a different one
+        for every job (D034).
         """
         now = _require_aware_now(now)
         with self._connect() as conn:

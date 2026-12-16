@@ -241,7 +241,7 @@ for queue, counts in backend.stats().items():  # backend.stats("mail") for one q
 
 Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)).
 
-Counts say how much is waiting; `oldest_due_age()` says whether workers keep up, which makes it the number to alert on:
+Counts say how much is waiting; `oldest_due_age()` says whether workers keep up, which makes it the number to alert on. For now it is available from Python only, not from the command line or the admin API:
 
 ```python
 age = backend.oldest_due_age("mail")  # a timedelta, or None if no job is due
@@ -249,7 +249,7 @@ if age is not None and age > timedelta(minutes=5):
     print(f"mail is falling behind: a job has been due for {age}")
 ```
 
-It is how long the queued job that has been due longest has been due, whatever its priority. Jobs scheduled for later do not count, so a retry's age starts at the end of its backoff. A job requeued by `reap` (or by `fail` without `retry_at`) keeps its old `run_at`, so after a worker dies the age includes the time the job sat with it, at least the visibility timeout: a threshold below that timeout can fire after a single crash. On a rate-limited queue the age grows while jobs wait for tokens. With `PostgresBackend` the cost grows with the number of different priorities among the queue's queued jobs, not with the number of jobs ([D034](DECISIONS.md)).
+It is `now - run_at` for the due, queued job with the earliest `run_at`, whatever its priority. Jobs scheduled for later do not count, so a retry's age starts at the end of its backoff. A job requeued by `reap` (or by `fail` without `retry_at`) keeps its old `run_at`, so after a worker dies the age includes the time the job sat with it, at least the visibility timeout: a threshold below that timeout can fire after a single crash. On a rate-limited queue the age grows while jobs wait for tokens. With `PostgresBackend` the cost grows with the number of different priorities among the queue's queued jobs, not with the number of jobs, so keep a queue to a handful of priority levels if you read this often: with a different priority on every job, it grows with the number of jobs ([D034](DECISIONS.md)).
 
 From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one (see [Command line](#command-line)).
 
