@@ -562,3 +562,23 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - `queue` is required, and listing the queues costs a `stats()`, which reads the whole table (D029). An exporter should be given its queue names, or refresh them from `stats()` rarely.
 - Like `claim`, the query steps over index entries of rows that are no longer queued until vacuum removes them.
 - Every `Backend` implementation gains a method. Covered by contract tests on both backends, including a seeded comparison with a scan over all jobs, and a Postgres test that the plan seeks through the claim index. (PR #101)
+
+## D035: Worker log output: every record's fields, as text or JSON lines
+
+**Context:** M7 (#91). The library logs with `extra=` fields, but `python -m taskq worker` used a `%`-style format string, which prints only the fields it names, so a finished attempt did not say which job it was.
+**Decision:**
+- `taskq.logformat` has two `logging.Formatter`s, and the command installs one on the root logger: `--log-format text` (default) keeps the old line and appends `key=value`; `json` writes one object per record. No new dependency (D004), and the library still installs no handlers.
+- **The fields are whatever is on the record** beyond the attributes every `LogRecord` has, so a new field, or one from a user's handler, needs no change to the formatters.
+- **These names are an interface.** JSON's own keys: `timestamp` (UTC, ISO 8601, milliseconds), `level`, `logger`, `message`, and `exception` and `stack` when present. Fields of a worker process's records: `job_id`, `queue`, `task`, `attempt`, `outcome`, `duration_ms`, `error`, `retry_at`, `claim_lost_reason` (attempts, D032), `status` (a reaped job), `workers`, `threads` and `reaped` (the pool). The text format uses the same field names. A field with the name of one of JSON's own keys is written as `field_<name>`.
+- **Nothing a job controls can begin a record.** JSON escapes every line break. Text quotes and escapes a value that has spaces, quotes, `=` or non-printing characters, escapes the same characters in the message, and indents every line of a traceback, which quotes the exception's own message.
+- **Formatting does not fail on a value.** Dates and times are ISO 8601; a UUID, or anything else JSON cannot hold (NaN, a dict with non-string keys, a cycle), is written as its `str()`.
+- **An application's logging setup wins.** If the root logger already has a handler once the `--registry` module is imported, the command adds none; an explicit `--log-format` is then reported as ignored on stderr.
+
+**Alternatives:**
+- *`python-json-logger` or `structlog`:* more options than this needs, and a dependency for two short classes (D004).
+- *Name the fields in the format string, with defaults for the missing ones:* every new field means editing the string, and a line about the pool would carry empty job fields.
+- *`basicConfig(force=True)` so the flag always applies:* it removes and closes the application's handlers, which may be its error reporting or its log file.
+- *A nested `"fields"` object in JSON:* no name clashes, but every query in a log system would need the prefix.
+- *Escape a text traceback onto one line:* then `text`, the format for reading by eye, is unreadable exactly when something broke.
+
+**Consequences:** Renaming or removing a field breaks whoever parses the logs. In `text` a record with a traceback spans several physical lines, so a collector that treats each line as an event should use `json`. Values are written in full: `error` and `idempotency_key` come from job data and can be long or sensitive, as they already could in the `extra=` fields that an application's own handler receives.

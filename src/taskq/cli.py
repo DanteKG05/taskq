@@ -11,7 +11,7 @@
     python -m taskq rate-limit clear QUEUE
     python -m taskq worker --registry MODULE:ATTR [--queue Q] [--workers N]
                            [--visibility-timeout S] [--reap-interval S]
-                           [--shutdown-timeout S]
+                           [--shutdown-timeout S] [--log-format text|json]
 
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
@@ -19,7 +19,9 @@ All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 job counts by status, for one queue or summed over all of them (D030).
 `rate-limit` prints `{"queue", "rate", "burst"}` (D027): `set` and `show` the
 limit the queue now has, `clear` the same with `rate` and `burst` null. `worker`
-runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish.
+runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish. It
+logs to stderr with each record's fields, as text or one JSON object per line
+(D035).
 Exit codes: 0 success (for `worker`: shut down with every job finished); 1 the
 job does not exist (or, for `redrive`, is not dead; for `rate-limit show`, the
 queue has no limit), the database refused or could not be reached, or `worker`
@@ -50,6 +52,7 @@ import psycopg
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
 from taskq.job import Job, JobStatus, job_to_dict
+from taskq.logformat import JsonFormatter, TextFormatter
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
 from taskq.ratelimit import RateLimit, rate_limit_to_dict
@@ -211,6 +214,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="after a signal, how long to wait for running jobs (default: %(default)s)",
     )
+    worker.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        help="how log records and their fields are written to stderr: text, or one JSON "
+        "object per line (default: text)",
+    )
     worker.set_defaults(func=_worker)
     return parser
 
@@ -316,10 +325,7 @@ def _worker(args: argparse.Namespace) -> int:
     except (ValueError, OverflowError) as exc:
         # OverflowError: timedelta cannot hold an absurdly large --visibility-timeout.
         raise _UsageError(str(exc) or "a setting is out of range") from None
-    # Without a handler on the root logger the pool's records would go nowhere.
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    _configure_logging(args.log_format)
     with _stop_on_signals(pool):
         drained = pool.run()
     if not drained:
@@ -330,6 +336,26 @@ def _worker(args: argparse.Namespace) -> int:
         )
         return 1
     return 0
+
+
+def _configure_logging(log_format: str | None) -> None:
+    """Send INFO and above to stderr with each record's fields (D035).
+
+    A root logger that already has a handler (the `--registry` module set up
+    logging when it was imported) is left alone; `--log-format`, if it was
+    given, is then reported as ignored.
+    """
+    if logging.getLogger().handlers:
+        if log_format is not None:
+            print(
+                "warning: --log-format is ignored: logging was already configured, "
+                "for example by the --registry module",
+                file=sys.stderr,
+            )
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter() if log_format == "json" else TextFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
 
 
 @contextlib.contextmanager

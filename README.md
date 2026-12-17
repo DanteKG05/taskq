@@ -62,7 +62,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; rendering and serving the numbers for Prometheus, #96, is not yet done)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering and serving the numbers for Prometheus, #96, is not yet done)
 
 ## Usage (so far)
 
@@ -327,6 +327,18 @@ python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
 ```
 
 On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
+
+The worker logs INFO and above to stderr, with each record's fields. By default they follow the message as `key=value`, and a value is quoted if it has spaces or control characters. `--log-format json` writes one JSON object per line instead, for a log collector (both shown for a job that succeeded):
+
+```
+2026-12-12 04:17:17,651 INFO taskq.worker: job attempt finished: succeeded job_id=3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 queue=mail task=send_email attempt=1 outcome=succeeded duration_ms=12.5
+```
+
+```json
+{"timestamp": "2026-12-12T04:17:17.651+00:00", "level": "INFO", "logger": "taskq.worker", "message": "job attempt finished: succeeded", "job_id": "3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10", "queue": "mail", "task": "send_email", "attempt": 1, "outcome": "succeeded", "duration_ms": 12.5}
+```
+
+A traceback is the JSON object's `exception` string; in the text format its lines are indented under the record. Fields your handlers pass with `extra=` are printed the same way. The command's own `warning:` and `error:` messages, also on stderr, stay plain text. If importing the `--registry` module configures the root logger, that configuration is used instead and `--log-format` is reported as ignored. The library itself installs no handlers ([D035](DECISIONS.md)).
 
 ## HTTP API
 

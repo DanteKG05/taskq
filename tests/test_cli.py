@@ -6,13 +6,17 @@ Postgres test schema, which `DATABASE_URL` points at for the duration of a test.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import logging
 import os
 import runpy
 import signal
 import sys
 import threading
 import uuid
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import psycopg
@@ -22,6 +26,7 @@ from pg_env import fresh_schema
 from thread_utils import join_taskq_threads
 
 from taskq import (
+    AttemptResult,
     InMemoryBackend,
     Job,
     JobStatus,
@@ -908,3 +913,140 @@ def test_worker_exits_1_when_the_tables_are_missing(
 
     assert code == 1
     assert "taskq tables are missing" in err
+
+
+# --- worker logging ---
+
+
+@contextlib.contextmanager
+def root_logging(*handlers: logging.Handler) -> Iterator[None]:
+    """Give the root logger only `handlers`, as in a new process, then restore it.
+
+    pytest hangs handlers of its own on the root logger, which would otherwise
+    look like an application that had configured logging. Entered inside the
+    test body so that they are back before pytest removes them.
+    """
+    root = logging.getLogger()
+    saved, level = root.handlers, root.level
+    root.handlers = list(handlers)
+    try:
+        yield
+    finally:
+        root.handlers = saved
+        root.setLevel(level)
+
+
+def run_one_job(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    backend: InMemoryBackend,
+    job: Job,
+    *argv: str,
+    handlers: Sequence[logging.Handler] = (),
+) -> str:
+    """Run `taskq worker` until it has finished `job`; return its stderr."""
+    finished = threading.Event()
+    original = WorkerPool.__init__
+
+    def init(self: WorkerPool, *args: Any, **kwargs: Any) -> None:
+        def stop_after_the_attempt(attempt: AttemptResult) -> None:
+            finished.set()
+            self.stop()
+
+        original(self, *args, **kwargs, observer=stop_after_the_attempt)
+
+    monkeypatch.setattr(WorkerPool, "__init__", init)
+    backend.enqueue(job)
+    with root_logging(*handlers):
+        code, _, err = run(
+            capsys,
+            "worker",
+            "--registry",
+            "worker_app:registry",
+            "--workers",
+            "1",
+            *argv,
+        )
+    assert code == 0, err
+    assert finished.is_set()
+    return err
+
+
+def test_worker_logs_fields_as_text_by_default(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+) -> None:
+    job = Job(task="work")
+
+    err = run_one_job(capsys, monkeypatch, memory_backend, job)
+
+    (line,) = [line for line in err.splitlines() if "job attempt finished" in line]
+    assert (
+        f" INFO taskq.worker: job attempt finished: succeeded job_id={job.id} "
+        "queue=default task=work attempt=1 outcome=succeeded duration_ms="
+    ) in line
+
+
+def test_worker_logs_one_json_object_per_line(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+) -> None:
+    # No handler has this name, so it reaches the record's `task` and `error`.
+    task = 'no\n{"level": "forged"}'
+    job = Job(task=task, max_attempts=1)
+
+    err = run_one_job(capsys, monkeypatch, memory_backend, job, "--log-format", "json")
+
+    entries = [json.loads(line) for line in err.splitlines()]
+    assert {entry["logger"] for entry in entries} == {"taskq.pool", "taskq.worker"}
+    (entry,) = [e for e in entries if e["message"].startswith("job attempt finished")]
+    # These names are an interface (D035).
+    assert set(entry) == {
+        "timestamp",
+        "level",
+        "logger",
+        "message",
+        "job_id",
+        "queue",
+        "task",
+        "attempt",
+        "outcome",
+        "duration_ms",
+        "error",
+    }
+    assert entry["level"] == "ERROR"
+    assert entry["job_id"] == str(job.id)
+    assert entry["task"] == task
+    assert entry["outcome"] == "dead"
+
+
+@pytest.mark.parametrize(
+    ("argv", "warned"), [([], False), (["--log-format", "json"], True)], ids=["default", "asked"]
+)
+def test_worker_leaves_logging_the_application_configured(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+    argv: list[str],
+    warned: bool,
+) -> None:
+    written = io.StringIO()
+    theirs = logging.StreamHandler(written)
+    theirs.setFormatter(logging.Formatter("theirs: %(message)s"))
+    job = Job(task="unknown", max_attempts=1)  # dead at once, logged at ERROR
+
+    err = run_one_job(capsys, monkeypatch, memory_backend, job, *argv, handlers=[theirs])
+
+    assert "theirs: job attempt finished: dead" in written.getvalue().splitlines()
+    assert "job attempt finished" not in err
+    assert ("warning: --log-format is ignored" in err) is warned
+
+
+def test_worker_rejects_an_unknown_log_format(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["worker", "--registry", "worker_app:registry", "--log-format", "yaml"])
+
+    assert exc_info.value.code == 2
+    assert "invalid choice: 'yaml'" in capsys.readouterr().err
