@@ -328,7 +328,7 @@ python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
 
 On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
 
-The worker logs INFO and above to stderr, with each record's fields. By default they follow the message as `key=value`, and a value is quoted if it has spaces or control characters. `--log-format json` writes one JSON object per line instead, for a log collector (both shown for a job that succeeded):
+The worker logs INFO and above to stderr, with each record's fields. By default they follow the message as `key=value`, for reading by eye: a value is quoted, as a JSON string, if it is empty or has spaces, double quotes, `=` or non-printing characters. `--log-format json` writes one JSON object per line instead, for anything that parses the logs (both shown for a job that succeeded; `text` times are local, `json` times are UTC):
 
 ```
 2026-12-12 04:17:17,651 INFO taskq.worker: job attempt finished: succeeded job_id=3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 queue=mail task=send_email attempt=1 outcome=succeeded duration_ms=12.5

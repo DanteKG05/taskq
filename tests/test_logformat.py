@@ -220,6 +220,20 @@ def test_text_indents_every_line_of_a_traceback_and_a_stack() -> None:
     assert "\x1b" not in output
 
 
+@pytest.mark.parametrize("formatter", [TextFormatter(), JsonFormatter()], ids=["text", "json"])
+def test_a_traceback_that_arrives_already_formatted_is_kept(formatter: logging.Formatter) -> None:
+    made = record("failed")
+    made.exc_text = "Traceback (most recent call last):\nValueError: boom"
+
+    output = formatter.format(made)
+
+    assert "ValueError: boom" in output
+    if isinstance(formatter, JsonFormatter):
+        assert json.loads(output)["exception"] == made.exc_text
+    else:
+        assert output.split("\n")[1:] == [f"    {line}" for line in made.exc_text.split("\n")]
+
+
 # --- the library ---
 
 

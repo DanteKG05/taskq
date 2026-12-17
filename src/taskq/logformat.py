@@ -36,8 +36,7 @@ class TextFormatter(logging.Formatter):
             f" {_token(name)}={_token(value)}" for name, value in _fields(record).items()
         )
         lines = [_printable(head) + fields]
-        traceback = self.formatException(record.exc_info) if record.exc_info else ""
-        for block in (traceback, record.stack_info or ""):
+        for block in (_traceback(self, record), record.stack_info or ""):
             lines += [f"    {_printable(line)}" for line in block.splitlines()]
         return "\n".join(lines)
 
@@ -53,8 +52,9 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        if record.exc_info:
-            entry["exception"] = self.formatException(record.exc_info)
+        traceback = _traceback(self, record)
+        if traceback:
+            entry["exception"] = traceback
         if record.stack_info:
             entry["stack"] = record.stack_info
         for name, value in _fields(record).items():
@@ -64,6 +64,17 @@ class JsonFormatter(logging.Formatter):
         # ensure_ascii (the default) also escapes U+2028 and friends, which some
         # readers treat as line breaks.
         return json.dumps(entry, default=_as_text)
+
+
+def _traceback(formatter: logging.Formatter, record: logging.LogRecord) -> str:
+    """The record's traceback, or "" if it has none.
+
+    A record that was formatted before it got here (one sent between processes
+    by `SocketHandler`, say) has only the text, in `exc_text`.
+    """
+    if record.exc_info:
+        return formatter.formatException(record.exc_info)
+    return record.exc_text or ""
 
 
 def _fields(record: logging.LogRecord) -> dict[str, Any]:
@@ -104,7 +115,10 @@ def _printable(text: str) -> str:
 
 
 def _token(value: object) -> str:
-    """A key or value of a text line: bare if it cannot be misread, else JSON."""
+    """A key or value of a text line, quoted if it would not stay one token.
+
+    Types are not kept: the string "3" and the number 3 are both written `3`.
+    """
     if value is None or isinstance(value, bool | int | float | list | tuple | dict):
         encoded = json.dumps(
             _jsonable(value), default=_as_text, ensure_ascii=False, separators=(",", ":")

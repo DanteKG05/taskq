@@ -949,7 +949,11 @@ def run_one_job(
     original = WorkerPool.__init__
 
     def init(self: WorkerPool, *args: Any, **kwargs: Any) -> None:
+        theirs = kwargs.pop("observer", None)  # keep any observer the command passes
+
         def stop_after_the_attempt(attempt: AttemptResult) -> None:
+            if theirs is not None:
+                theirs(attempt)
             finished.set()
             self.stop()
 
