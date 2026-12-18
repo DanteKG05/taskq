@@ -543,3 +543,90 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - *Calling the observer on its own thread from a queue:* a slow observer would not delay claims, but it adds a thread, a bound on the queue and a drain at shutdown. An observer that does slow I/O can do that itself.
 
 **Consequences:** A slow observer slows its worker, and one shared by a pool must be thread-safe. Observations are what workers saw, not a ledger of jobs: an attempt whose process died is never reported, including when `reap()` then marks the job dead, and a `claim_lost` attempt is reported although its result was discarded. How many jobs are dead now is a question for `Backend.stats` (D029). Covered on both backends by tests of all four outcomes against the log record, an observer that raises, and a pool. (PR #94)
+
+## D033: In-process attempt metrics: totals per queue, task and outcome
+
+**Context:** M7 wants Prometheus metrics. D032 gives the worker an observer to report each attempt to, but nothing yet keeps the numbers a metrics endpoint will serve (#56).
+**Decision:**
+- `taskq.metrics.AttemptMetrics` is an `AttemptObserver` that keeps, for each (queue, task, outcome), the number of attempts and the sum of their `duration_ms`. All four outcomes are counted, `claim_lost` too, as D032 reports them.
+- `snapshot()` returns a list of frozen `AttemptTotals(queue, task, outcome, attempts, duration_ms)`, sorted by (queue, task, outcome), with an entry only for a combination that has happened. It is a copy: later attempts do not change it, and it is taken under the lock that updates take, so it shows one moment.
+- Durations stay in milliseconds, as in `AttemptResult`. Converting to seconds is the job of whatever renders Prometheus text.
+- No new dependency (D004). The class does not render text or serve HTTP; those are #96 and later.
+
+**Alternatives:**
+- *A mapping from key to counts as the snapshot:* a renderer would build the same rows from it, and a mapping with tuple keys is not JSON.
+- *Histogram buckets:* the sum and the count give a mean, not a percentile. Buckets need boundaries chosen once and then kept, which is a choice for the exporter to make with the Prometheus format in front of it; the observer can be extended or replaced then.
+- *`prometheus_client` counters in the observer:* see D032 (a dependency, global registries).
+- *A lock per key, or atomics:* the critical section is a dictionary read and write, so one lock is enough at the rate attempts finish.
+
+**Consequences:** The label values are the queue and task names the application uses (task names come from its registry, not from each job's data), so the number of entries is the number of distinct (queue, task, outcome) combinations. Names are not escaped here: a renderer must do that for its format. The duration totals are float sums, so they are not exact after very many attempts. `AttemptMetrics` relies on the worker for sensible durations and does not check them. Totals are per process, and a counter that resets on restart is what Prometheus expects (`rate()` copes). Attempts that never reached an observer (D032: a worker that died mid-attempt) are not in it. Covered by `tests/test_metrics.py`: the grouping and sums, a snapshot that stays unchanged, two updates forced to overlap inside the read-modify-write (it fails every time if the lock is removed from `__call__`), eight threads reporting while another takes snapshots, a worker on both backends, and a pool. (PR #98)
+
+## D034: Age of the oldest due job: one index probe per priority
+
+**Context:** M7 (#81). Job counts (D029) say how much is waiting; how long the oldest due job has been due says whether workers keep up. The claim index is `(queue, priority DESC, run_at, created_at) WHERE status = 'queued'` (D020), so the oldest due job by `run_at` is not at any fixed place in it: it can sit behind any number of newer jobs of higher priority.
+**Decision:**
+- `Backend.oldest_due_age(queue, now=None) -> timedelta | None` is `now - run_at` for the earliest `run_at` among the queue's QUEUED jobs that are due at `now` (the workers' clock, D009), whatever their priority; None if no job is due. A rate limit does not change it (D026). Due and age are both decided by elapsed time, also across a daylight saving change.
+- **The age counts from `run_at`, as stored.** A retry with a delay counts from `retry_at` and a re-driven job from its re-drive. `reap`, and `fail` without `retry_at`, keep `run_at` (D012, D013), so such a job's age includes the time it spent running: after a worker crash it is at least the visibility timeout.
+- `PostgresBackend` runs one recursive query that reads the first index entry of each priority, which is that priority's oldest job, and takes the minimum of those that are due. No migration and no new index.
+- Measured on Postgres 16 (2 cores, vacuumed, jobs spread over three priorities, 2,000,000 succeeded rows beside them), execution time:
+
+| queued jobs | plain `min(run_at)` | one probe per priority |
+|---|---|---|
+| 1,000 | 0.25 ms | 0.22 ms |
+| 100,000 | 21 ms | 0.24 ms |
+| 1,000,000 | 111 ms | 0.29 ms |
+
+**Alternatives:**
+- *`SELECT min(run_at) … WHERE queue = $1 AND status = 'queued' AND run_at <= $2`:* the obvious query, served by the same index, but it reads every queued job of the queue, so it is slowest exactly when workers are behind and the number matters.
+- *A new partial index `(queue, run_at) WHERE status = 'queued'`:* one probe whatever the priorities, with simpler SQL. It costs a migration that locks `taskq_jobs` while it builds, and one more entry to maintain on every enqueue and retry, all for a read made by a monitor. With a million queued jobs and distinct run times it takes 30 MB (the claim index takes 47 MB). It is the fallback for queues that use very many priorities.
+
+**Consequences:**
+- **This decision assumes a queue uses a handful of distinct priorities.** Nothing enforces that: D020 allows the whole 32-bit range. The cost grows with the number of different priorities among a queue's queued jobs (1,000 priorities over a million jobs: 12 ms). If nearly every job has its own (say, one derived from a deadline), it is one probe per job and much worse than the plain query: 0.63 s against 26 ms at 100,000 jobs. A queue used that way is the case for the partial index.
+- `queue` is required, and listing the queues costs a `stats()`, which reads the whole table (D029). An exporter should be given its queue names, or refresh them from `stats()` rarely.
+- Like `claim`, the query steps over index entries of rows that are no longer queued until vacuum removes them.
+- Every `Backend` implementation gains a method. Covered by contract tests on both backends, including a seeded comparison with a scan over all jobs, and a Postgres test that the plan seeks through the claim index. (PR #101)
+
+## D035: Worker log output: every record's fields, as text or JSON lines
+
+**Context:** M7 (#91). The library logs with `extra=` fields, but `python -m taskq worker` used a `%`-style format string, which prints only the fields it names, so a finished attempt did not say which job it was. This replaces D017's note that the command's log format prints only the message.
+**Decision:**
+- `taskq.logformat` has two `logging.Formatter`s, and the command installs one on the root logger: `--log-format text` (default) keeps the old line and appends `key=value`; `json` writes one object per record. No new dependency (D004), and the library still installs no handlers.
+- **The fields are whatever is on the record** beyond the attributes every `LogRecord` has, so a new field, or one from a user's handler, needs no change to the formatters.
+- **These names are an interface.** JSON's own keys: `timestamp` (UTC, ISO 8601, milliseconds), `level`, `logger`, `message`, and `exception` and `stack` when present. Fields of what the worker itself logs at INFO and above: `job_id`, `queue`, `task`, `attempt`, `outcome`, `duration_ms`, `error`, `retry_at`, `claim_lost_reason` (attempts, D032), `status` (a reaped job), `workers`, `threads` and `reaped` (the pool). Backend calls made by a handler can add others (`rate` and `burst`), and so can DEBUG records, which appear only if an application lowers a `taskq` logger's level (`idempotency_key`, `requested_job_id`, `requested_task`, `in_caller_transaction`). The text format uses the same field names. A field with the name of one of JSON's own keys is written as `field_<name>`.
+- **Nothing a job controls can begin a record.** JSON escapes every line break. Text quotes a value that is empty or has spaces, double quotes, `=` or non-printing characters; escapes non-printing characters in the message; and indents every line of a traceback, which quotes the exception's own message.
+- **Only `json` is meant for parsing.** `text` leaves spaces, quotes and `=` in a message as they are, so job data that a handler logs there can look like a field, and it does not keep types (the string `null` and a missing value print alike).
+- **Formatting does not fail on a value.** Dates and times are ISO 8601; a UUID, or anything else JSON cannot hold (NaN, a dict keyed by UUIDs, a cycle), is written as its `str()`.
+- **An application's logging setup wins.** If the root logger already has a handler once the `--registry` module is imported, the command adds none; an explicit `--log-format` is then reported as ignored on stderr.
+
+**Alternatives:**
+- *`python-json-logger` or `structlog`:* more options than this needs, and a dependency for two short classes (D004).
+- *Name the fields in the format string, with defaults for the missing ones:* every new field means editing the string, and a line about the pool would carry empty job fields.
+- *`basicConfig(force=True)` so the flag always applies:* it removes and closes the application's handlers, which may be its error reporting or its log file.
+- *A nested `"fields"` object in JSON:* no name clashes, but every query in a log system would need the prefix.
+- *Escape a text traceback onto one line:* then `text`, the format for reading by eye, is unreadable exactly when something broke.
+
+**Consequences:** Renaming or removing a field breaks whoever parses the logs. In `text` a record with a traceback spans several physical lines, so a collector that treats each line as an event should use `json`. Tracebacks, `error` (from the exception's message) and, at DEBUG, `idempotency_key` carry job data, so the logs can be as sensitive as the jobs; `error` was already in the fields an application's own handler receives. Covered by `tests/test_logformat.py` (both formats, quoting and escaping, values JSON cannot hold) and the worker logging tests in `tests/test_cli.py`. (PR #105)
+
+## D036: Prometheus text exposition: a pure renderer and the attempt metric names
+
+**Context:** M7 (#99). `GET /metrics` on the admin API (#95) and a metrics port on the worker (#96) both have to print the text exposition format, whose escaping rules are strict (a queue name with a quote or a line feed would otherwise break the page or inject a line), and both need the names of the attempt metrics. D033 left the conversion to seconds and the escaping to "whatever renders Prometheus text". Writing that once, with no HTTP in it, lets both servers stay thin.
+**Decision:**
+- `taskq.prometheus` is a pure module: no sockets, clock or files, and no dependency (D004). `MetricFamily(name, type, help, samples)` and `Sample(labels, value, suffix="")` describe the data; `render(families) -> str` writes the format (version 0.0.4); `attempt_families(totals)` turns `AttemptMetrics.snapshot()` (D033) into the two attempt families. These four names are the module's interface; its escape and value-formatting helpers are private (`_`-prefixed), so callers go through `render`. The module is imported as `taskq.prometheus` and not re-exported from `taskq`. `render` returns text; the caller encodes it as UTF-8 and sends it as `text/plain; version=0.0.4; charset=utf-8`.
+- **Escaping.** Label values escape backslash, double quote and line feed; `# HELP` text escapes backslash and line feed, not quotes, as the format says. Both use one `str.translate` pass, so a backslash added by an escape is never escaped again (a literal `\n` stays two characters, and a real line feed cannot come out as `\\n`). A test renders random values and reads each one back with an independent one-pass unescape, and checks that every sample stays on one line.
+- **What is checked, and when.** At construction: metric names match `[a-zA-Z_:][a-zA-Z0-9_:]*`, label names `[a-zA-Z_][a-zA-Z0-9_]*` and may not start with `__` (reserved), help text is not empty, the type is `counter`, `gauge`, `summary` or `untyped`, only a summary's samples have a suffix (`_sum` or `_count`; quantiles are not supported), a sample's value is an `int` or `float` (not a `bool`, which would print as `True`) and its label values are `str`. A sample's labels are a read-only copy. `render` refuses what a scraper would reject: two families with one name (a summary also owns its `_sum` and `_count` names), and two samples of one family with the same name and labels. It checks nothing else, so the values themselves (a negative counter, say) are the caller's. Values: integers as digits, floats with `repr` (which round-trips), and `NaN`, `+Inf`, `-Inf` as the format spells them.
+- **Output is deterministic and follows the input order:** families as given, samples as given, labels in the order of the mapping. `attempt_families` keeps the order of the snapshot (sorted by queue, task, outcome). A family without samples prints its `HELP` and `TYPE` lines only, and no families at all is the empty string. Every line ends with a line feed.
+- **Attempt metrics (these names are an interface):**
+  - `taskq_attempts_total{queue,task,outcome}`: counter, finished attempts. `outcome` is one of `succeeded`, `retrying`, `dead`, `claim_lost` (D032).
+  - `taskq_attempt_duration_seconds_sum{queue,task,outcome}` and `taskq_attempt_duration_seconds_count{queue,task,outcome}`: a summary with no quantiles. The sum is the handlers' run time in seconds (D033 keeps milliseconds), the count is the number of attempts in it. `rate(sum) / rate(count)` is the mean handler time.
+
+**Alternatives:**
+- *`prometheus_client`:* escapes correctly and could serve the page itself, but it is a runtime dependency (D004), its metrics live in process-wide registries (tests would have to reset them), and `AttemptMetrics` already holds the numbers; the observer would have to feed a second set of counters. An application that already uses it can still read `snapshot()` and feed its own.
+- *A histogram of durations:* gives percentiles, but needs bucket boundaries chosen once and kept (D033 declined for the same reason). A summary with sum and count is what the totals already are, and a histogram can be added next to it under a new name.
+- *Milliseconds in the metric name:* the numbers would match `AttemptResult`, but Prometheus's convention is base units (seconds), and dashboards and alert rules written against them assume it.
+- *Plain counters `..._seconds_total` and `..._attempts_total` instead of a summary:* the same numbers, but a scraper then does not know that one is the sum and the other the count of the same thing.
+- *Validate nothing, build strings:* shorter, but a bad name or a duplicate family would be found by the scraper at runtime, as a failed scrape, not by a test.
+- *Escape in the callers (#95, #96):* two copies of the part that is easiest to get wrong.
+- *Hashable samples (labels as a tuple of pairs):* `Sample` holds a read-only mapping and so cannot be hashed; nothing needs to put samples in a set, and a mapping is the natural way for a caller to write labels.
+- *Splitting `attempt_families` into its own module:* the format code would then not import `taskq.metrics`. It is one function today; #95 and #96 can move it, with the job-count families, if the module grows.
+
+**Consequences:** #95 and #96 print what `render` returns and add only routing, authentication and the content type. Renaming or removing a metric or label is a breaking change for dashboards and alerts; adding a label or a metric is not. `taskq_attempts_total` and the summary's `_count` are the same number under two names, which keeps the counter readable on its own at the cost of one more series per combination. The number of series is that of the (queue, task, outcome) combinations seen (D033), and a counter starts again from zero when the process restarts, which `rate()` copes with. Label values are sent as they are, apart from the three escapes: `render` does not remove control characters, and a queue name with a lone surrogate (the in-memory backend accepts one, Postgres cannot store it, #38) makes the caller's UTF-8 encoding raise, so a server that serves such names must encode with `errors="replace"` or refuse them. Covered by `tests/test_prometheus.py`: the exact output of a family, of the attempt metrics and of the empty cases; each escape and the round trip over 500 seeded random values; value formatting; every validation error and duplicate; durations in seconds; the order of a real snapshot. (PR #107)

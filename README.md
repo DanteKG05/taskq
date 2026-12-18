@@ -42,11 +42,13 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats`, `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs, per-queue rate limits, job counts per queue and status |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs, per-queue rate limits, job counts per queue and status, age of the oldest due job |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`, `token_due_at`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
+| `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
+| `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, with bearer-token authentication |
 
@@ -61,7 +63,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving them, #95 and #96, is not yet done)
 
 ## Usage (so far)
 
@@ -148,7 +150,43 @@ def count(attempt: AttemptResult) -> None:
 pool = WorkerPool(backend, registry, observer=count)
 ```
 
+`AttemptMetrics` is such an observer, ready-made. It counts attempts and sums handler durations (in milliseconds) per queue, task and outcome, and is safe to share between a pool's threads:
+
+```python
+from taskq import AttemptMetrics
+
+metrics = AttemptMetrics()
+pool = WorkerPool(backend, registry, observer=metrics)
+# ... while the pool runs, or after it has stopped:
+for totals in metrics.snapshot():
+    print(totals.queue, totals.task, totals.outcome, totals.attempts, totals.duration_ms)
+```
+
+`snapshot()` returns a sorted list of `AttemptTotals`, one for each combination seen so far. The numbers only grow and live in the process: a restart starts them from zero, and each process has its own ([D033](DECISIONS.md)).
+
 The observer runs on the worker's thread after the job has been acked or failed, so keep it quick. If it raises an `Exception`, that is logged and the worker carries on; the job is unaffected. It reports what workers saw: a job that the reaper marks dead because its worker crashed is not reported ([D032](DECISIONS.md)).
+
+To get them in the Prometheus text format, render the snapshot (nothing serves it yet: `GET /metrics` and a worker metrics port are [#95](https://github.com/DanteKG05/taskq/issues/95) and [#96](https://github.com/DanteKG05/taskq/issues/96)):
+
+```python
+from taskq.prometheus import attempt_families, render
+
+print(render(attempt_families(metrics.snapshot())))
+```
+
+After three successful `send_email` attempts on the `mail` queue that took 1.5 s together, it prints:
+
+```
+# HELP taskq_attempts_total Finished job attempts, by queue, task and outcome.
+# TYPE taskq_attempts_total counter
+taskq_attempts_total{queue="mail",task="send_email",outcome="succeeded"} 3
+# HELP taskq_attempt_duration_seconds Time the handlers of finished attempts ran, in seconds, by queue, task and outcome.
+# TYPE taskq_attempt_duration_seconds summary
+taskq_attempt_duration_seconds_sum{queue="mail",task="send_email",outcome="succeeded"} 1.5
+taskq_attempt_duration_seconds_count{queue="mail",task="send_email",outcome="succeeded"} 3
+```
+
+Label values are escaped as the format requires, so any queue or task name is safe. The metric and label names are an interface ([D036](DECISIONS.md)). `render` works on any `MetricFamily` objects, so a page can mix these with your own gauges; it returns text, which a server sends as UTF-8 with the content type `text/plain; version=0.0.4; charset=utf-8`.
 
 ### Retries
 
@@ -225,6 +263,16 @@ for queue, counts in backend.stats().items():  # backend.stats("mail") for one q
 ```
 
 Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)).
+
+Counts say how much is waiting; `oldest_due_age()` says whether workers keep up, which makes it the number to alert on. For now it is available from Python only, not from the command line or the admin API:
+
+```python
+age = backend.oldest_due_age("mail")  # a timedelta, or None if no job is due
+if age is not None and age > timedelta(minutes=5):
+    print(f"mail is falling behind: a job has been due for {age}")
+```
+
+It is `now - run_at` for the due, queued job with the earliest `run_at`, whatever its priority. Jobs scheduled for later do not count, so a retry's age starts at the end of its backoff. A job requeued by `reap` (or by `fail` without `retry_at`) keeps its old `run_at`, so after a worker dies the age includes the time the job sat with it, at least the visibility timeout: a threshold below that timeout can fire after a single crash. On a rate-limited queue the age grows while jobs wait for tokens. With `PostgresBackend` the cost grows with the number of different priorities among the queue's queued jobs, not with the number of jobs, so keep a queue to a handful of priority levels if you read this often: with a different priority on every job, it grows with the number of jobs ([D034](DECISIONS.md)).
 
 From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one (see [Command line](#command-line)).
 
@@ -304,6 +352,18 @@ python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
 ```
 
 On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
+
+The worker logs INFO and above to stderr, with each record's fields. By default they follow the message as `key=value`, for reading by eye: a value is quoted, as a JSON string, if it is empty or has spaces, double quotes, `=` or non-printing characters. `--log-format json` writes one JSON object per line instead, for anything that parses the logs (both shown for a job that succeeded; `text` times are local, `json` times are UTC):
+
+```
+2026-12-12 04:17:17,651 INFO taskq.worker: job attempt finished: succeeded job_id=3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 queue=mail task=send_email attempt=1 outcome=succeeded duration_ms=12.5
+```
+
+```json
+{"timestamp": "2026-12-12T04:17:17.651+00:00", "level": "INFO", "logger": "taskq.worker", "message": "job attempt finished: succeeded", "job_id": "3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10", "queue": "mail", "task": "send_email", "attempt": 1, "outcome": "succeeded", "duration_ms": 12.5}
+```
+
+A traceback is the JSON object's `exception` string; in the text format its lines are indented under the record. Fields your handlers pass with `extra=` are printed the same way. The command's own `warning:` and `error:` messages, also on stderr, stay plain text. If importing the `--registry` module configures the root logger, that configuration is used instead and `--log-format` is reported as ignored. The library itself installs no handlers ([D035](DECISIONS.md)).
 
 ## HTTP API
 

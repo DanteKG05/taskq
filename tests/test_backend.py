@@ -9,8 +9,9 @@ import dataclasses
 import random
 import threading
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1784,3 +1785,170 @@ def test_claim_or_next_token_rejects_what_claim_rejects(backend: Backend) -> Non
         backend.claim_or_next_token(now=datetime(2030, 1, 1))
     with pytest.raises(ValueError, match="visibility_timeout"):
         backend.claim_or_next_token(visibility_timeout=timedelta(0))
+
+
+# --- oldest_due_age ------------------------------------------------------------
+
+
+def _minutes(n: float) -> timedelta:
+    return timedelta(minutes=n)
+
+
+def test_oldest_due_age_is_none_for_an_empty_queue(backend: Backend) -> None:
+    assert backend.oldest_due_age("default", now=T0) is None
+
+
+def test_oldest_due_age_counts_a_job_from_the_instant_it_is_due(backend: Backend) -> None:
+    backend.enqueue(Job(task="t", run_at=T0))
+    assert backend.oldest_due_age("default", now=T0 - timedelta(microseconds=1)) is None
+    assert backend.oldest_due_age("default", now=T0) == timedelta(0)
+    assert backend.oldest_due_age("default", now=T0 + _minutes(90)) == _minutes(90)
+
+
+def test_oldest_due_age_counts_only_queued_jobs(backend: Backend) -> None:
+    backend.enqueue(Job(task="t", run_at=T0, max_attempts=1))
+    backend.enqueue(Job(task="t", run_at=T0))
+    backend.enqueue(Job(task="t", run_at=T0))
+    dies = _claim(backend, now=T0)
+    succeeds = _claim(backend, now=T0)
+    _claim(backend, now=T0)  # stays RUNNING
+    backend.fail(dies, "boom")
+    backend.ack(succeeds)
+    assert backend.stats() == {"default": _counts(running=1, succeeded=1, dead=1)}
+    assert backend.oldest_due_age("default", now=T0 + _minutes(60)) is None
+
+
+def test_oldest_due_age_follows_run_at_not_created_at(backend: Backend) -> None:
+    # Created long ago but scheduled recently, and the other way round.
+    backend.enqueue(Job(task="old", created_at=T0 - _minutes(500), run_at=T0 - _minutes(1)))
+    backend.enqueue(Job(task="new", created_at=T0 - _minutes(2), run_at=T0 - _minutes(30)))
+    assert backend.oldest_due_age("default", now=T0) == _minutes(30)
+
+
+@pytest.mark.parametrize("oldest_priority", [MIN_PRIORITY, -1, 0, 7, MAX_PRIORITY])
+def test_oldest_due_age_looks_at_every_priority(backend: Backend, oldest_priority: int) -> None:
+    for priority in (MIN_PRIORITY, -1, 0, 7, MAX_PRIORITY):
+        ago = _minutes(60) if priority == oldest_priority else _minutes(1)
+        backend.enqueue(Job(task="t", priority=priority, run_at=T0 - ago))
+    assert backend.oldest_due_age("default", now=T0) == _minutes(60)
+
+
+def test_oldest_due_age_is_not_hidden_by_jobs_that_are_not_due(backend: Backend) -> None:
+    for priority in (10, 5):
+        backend.enqueue(Job(task="later", priority=priority, run_at=T0 + _minutes(60)))
+    backend.enqueue(Job(task="due", priority=0, run_at=T0 - _minutes(3)))
+    assert backend.oldest_due_age("default", now=T0) == _minutes(3)
+
+
+def test_oldest_due_age_matches_a_scan_of_the_jobs(backend: Backend) -> None:
+    # Seeded mixes of priorities, run times and queues, against the definition.
+    rng = random.Random(81)
+    for case in range(20):
+        queue = f"q{case}"
+        jobs = [
+            backend.enqueue(
+                Job(
+                    task="t",
+                    queue=queue,
+                    priority=rng.randint(-3, 3),
+                    run_at=T0 + _minutes(rng.randint(-30, 30)),
+                )
+            )
+            for _ in range(rng.randint(1, 12))
+        ]
+        for offset in (-31, -10, 0, 10, 31):
+            now = T0 + _minutes(offset)
+            due = [now - j.run_at for j in jobs if j.run_at <= now]
+            assert backend.oldest_due_age(queue, now=now) == max(due, default=None)
+
+
+def test_oldest_due_age_of_a_retried_job_counts_from_retry_at(backend: Backend) -> None:
+    backend.enqueue(Job(task="t", run_at=T0))
+    backend.fail(_claim(backend, now=T0), "boom", retry_at=T0 + _minutes(10))
+    assert backend.oldest_due_age("default", now=T0 + _minutes(9)) is None
+    assert backend.oldest_due_age("default", now=T0 + _minutes(12)) == _minutes(2)
+
+
+@pytest.mark.parametrize("requeue", ["fail", "reap"])
+def test_oldest_due_age_of_a_job_requeued_without_a_delay_counts_from_run_at(
+    backend: Backend, requeue: str
+) -> None:
+    backend.enqueue(Job(task="t", run_at=T0))
+    job = _claim(backend, now=T0, visibility_timeout=_minutes(5))
+    if requeue == "fail":
+        backend.fail(job, "boom")
+    else:
+        assert backend.reap(now=T0 + _minutes(5)) == 1
+    assert backend.oldest_due_age("default", now=T0 + _minutes(6)) == _minutes(6)
+
+
+def test_oldest_due_age_of_a_redriven_job_counts_from_the_redrive(backend: Backend) -> None:
+    job = _kill(backend)  # its run_at is the real present, long before T0
+    backend.redrive(job.id, now=T0)
+    assert backend.oldest_due_age("default", now=T0 + _minutes(1)) == _minutes(1)
+
+
+def test_oldest_due_age_looks_at_one_queue(backend: Backend) -> None:
+    for queue, ago in (("mail", 5), ("images", 50), ("", 500)):
+        backend.enqueue(Job(task="t", queue=queue, run_at=T0 - _minutes(ago)))
+    assert backend.oldest_due_age("mail", now=T0) == _minutes(5)
+    assert backend.oldest_due_age("images", now=T0) == _minutes(50)
+    assert backend.oldest_due_age("", now=T0) == _minutes(500)
+    assert backend.oldest_due_age("no-such-queue", now=T0) is None
+
+
+def test_oldest_due_age_ignores_the_rate_limit_and_takes_no_token(backend: Backend) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1), now=T0)
+    backend.enqueue(Job(task="t", run_at=T0))
+    backend.enqueue(Job(task="t", run_at=T0))
+    assert backend.oldest_due_age("default", now=T0) == timedelta(0)
+    _claim(backend, now=T0)  # the one token is still there
+    assert backend.claim(now=T0 + _minutes(1)) is None
+    assert backend.oldest_due_age("default", now=T0 + _minutes(1)) == _minutes(1)
+
+
+def test_oldest_due_age_defaults_to_the_current_time(backend: Backend) -> None:
+    run_at = datetime.now(UTC) - _minutes(60)
+    backend.enqueue(Job(task="t", run_at=run_at))
+    before = datetime.now(UTC)
+    age = backend.oldest_due_age("default")
+    assert age is not None
+    assert before - run_at <= age <= datetime.now(UTC) - run_at
+
+
+def test_oldest_due_age_rejects_naive_now(backend: Backend) -> None:
+    with pytest.raises(ValueError):
+        backend.oldest_due_age("default", now=datetime(2030, 1, 1))
+
+
+def test_oldest_due_age_is_elapsed_time_across_a_clock_change(backend: Backend) -> None:
+    # Berlin's clocks go back an hour at 01:00 UTC on 2030-10-27, so 02:30 happens
+    # twice there. Both datetimes read 02:30 and share a tzinfo, yet are an hour apart.
+    berlin = ZoneInfo("Europe/Berlin")
+    run_at = datetime(2030, 10, 27, 0, 30, tzinfo=UTC).astimezone(berlin)
+    now = datetime(2030, 10, 27, 1, 30, tzinfo=UTC).astimezone(berlin)
+    backend.enqueue(Job(task="t", run_at=run_at))
+    assert backend.oldest_due_age("default", now=now) == timedelta(hours=1)
+
+
+def test_oldest_due_age_compares_instants_across_a_clock_change(backend: Backend) -> None:
+    # 00:45 UTC reads 02:45 in Berlin and 01:30 UTC, later, reads 02:30: by wall
+    # clock their order is the wrong way round.
+    berlin = ZoneInfo("Europe/Berlin")
+    first = datetime(2030, 10, 27, 0, 45, tzinfo=UTC).astimezone(berlin)
+    second = datetime(2030, 10, 27, 1, 30, tzinfo=UTC).astimezone(berlin)
+    backend.enqueue(Job(task="t", run_at=second))
+    assert backend.oldest_due_age("default", now=first) is None  # not due yet
+
+    backend.enqueue(Job(task="t", run_at=first))
+    now = datetime(2030, 10, 27, 2, 0, tzinfo=UTC).astimezone(berlin)
+    assert backend.oldest_due_age("default", now=now) == _minutes(75)
+
+
+def test_oldest_due_age_with_a_job_scheduled_at_the_end_of_time(backend: Backend) -> None:
+    # A "never" run_at whose UTC equivalent is past datetime.max.
+    never = datetime.max.replace(tzinfo=timezone(timedelta(hours=-5)))
+    backend.enqueue(Job(task="t", run_at=never))
+    assert backend.oldest_due_age("default", now=T0) is None
+    backend.enqueue(Job(task="t", run_at=T0))
+    assert backend.oldest_due_age("default", now=T0) == timedelta(0)

@@ -37,7 +37,7 @@ from psycopg.pq import TransactionStatus
 
 from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, RateLimit, postgres
 from taskq.backend import CLAIM_EXPIRED_ERROR
-from taskq.postgres import _CLAIM, _LIST_DEAD, _REAP, _claim_limited
+from taskq.postgres import _CLAIM, _LIST_DEAD, _OLDEST_DUE, _REAP, _claim_limited
 
 
 class Boom(Exception):
@@ -377,6 +377,20 @@ def test_claim_query_uses_the_claim_index_without_sorting(jobs_conninfo: str) ->
     node_types = [n["Node Type"] for n in nodes]
     assert "Sort" not in node_types and "Incremental Sort" not in node_types, node_types
     assert any(n.get("Index Name") == "taskq_jobs_claim_idx" for n in nodes), nodes
+
+
+@pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
+def test_oldest_due_query_seeks_through_the_claim_index(jobs_conninfo: str) -> None:
+    # D034: one probe of the claim index for the highest priority, then one that
+    # seeks below the priority just read. Without the seek or the index order,
+    # the cost would grow with the number of queued jobs.
+    params = {"queue": "default", "now": datetime(2030, 1, 1, tzinfo=UTC)}
+    nodes = _explain(jobs_conninfo, _OLDEST_DUE, params)
+    node_types = [n["Node Type"] for n in nodes]
+    assert "Sort" not in node_types and "Incremental Sort" not in node_types, node_types
+    scans = [n for n in nodes if n.get("Relation Name") == "taskq_jobs"]
+    assert [n.get("Index Name") for n in scans] == ["taskq_jobs_claim_idx"] * 2, nodes
+    assert sum("priority <" in n.get("Index Cond", "") for n in scans) == 1, scans
 
 
 def test_claim_sets_updated_at(postgres_backend: PostgresBackend, jobs_conninfo: str) -> None:

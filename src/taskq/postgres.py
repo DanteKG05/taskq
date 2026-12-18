@@ -42,6 +42,7 @@ from taskq.backend import (
     ClaimResult,
     NotDeadError,
     _claim_expiry,
+    _due_age,
     _require_limit,
     _stats_from_counts,
 )
@@ -240,6 +241,37 @@ _STATS = """
     FROM taskq_jobs
     WHERE %(queue)s::text IS NULL OR queue = %(queue)s::text
     GROUP BY queue, status
+"""
+
+# oldest_due_age (D034). The claim index orders a queue's jobs by priority before
+# run_at, so the oldest due job can be behind any number of newer jobs of higher
+# priority. Within one priority, though, the index is ordered by run_at: the
+# first entry of each priority is that priority's oldest, and the answer is the
+# oldest of those that is due. The recursive CTE reads just those entries, one
+# index probe for the highest priority and one to step down to each lower one,
+# so the cost grows with the number of different priorities among the queue's
+# queued jobs, not with the number of jobs. It is one statement, so one snapshot.
+_OLDEST_DUE = """
+    WITH RECURSIVE heads AS (
+        (
+            SELECT priority, run_at
+            FROM taskq_jobs
+            WHERE queue = %(queue)s AND status = 'queued'
+            ORDER BY priority DESC, run_at
+            LIMIT 1
+        )
+        UNION ALL
+        SELECT below.priority, below.run_at
+        FROM heads
+        CROSS JOIN LATERAL (
+            SELECT priority, run_at
+            FROM taskq_jobs
+            WHERE queue = %(queue)s AND status = 'queued' AND priority < heads.priority
+            ORDER BY priority DESC, run_at
+            LIMIT 1
+        ) AS below
+    )
+    SELECT min(run_at) FROM heads WHERE run_at <= %(now)s
 """
 
 _SELECT_STATUS = """
@@ -569,6 +601,21 @@ class PostgresBackend:
         with self._connect() as conn:
             rows = conn.execute(_STATS, {"queue": queue}).fetchall()
         return _stats_from_counts(rows)
+
+    def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+        """See `Backend.oldest_due_age`. Reads committed state.
+
+        Takes no row locks and reads one entry of the claim index for each
+        priority among the queue's queued jobs, so it is cheap for a queue that
+        uses a handful of priorities and not for one that uses a different one
+        for every job (D034).
+        """
+        now = _require_aware_now(now)
+        with self._connect() as conn:
+            row = conn.execute(_OLDEST_DUE, {"queue": queue, "now": now}).fetchone()
+        # An aggregate without GROUP BY always returns one row: NULL for no due job.
+        assert row is not None
+        return None if row[0] is None else _due_age(row[0], now)
 
     @staticmethod
     def _claim_lost_error(
