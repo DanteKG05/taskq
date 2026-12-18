@@ -174,6 +174,8 @@ from taskq.prometheus import attempt_families, render
 print(render(attempt_families(metrics.snapshot())))
 ```
 
+After three successful `send_email` attempts on the `mail` queue that took 1.5 s together, it prints:
+
 ```
 # HELP taskq_attempts_total Finished job attempts, by queue, task and outcome.
 # TYPE taskq_attempts_total counter
@@ -184,7 +186,7 @@ taskq_attempt_duration_seconds_sum{queue="mail",task="send_email",outcome="succe
 taskq_attempt_duration_seconds_count{queue="mail",task="send_email",outcome="succeeded"} 3
 ```
 
-Label values are escaped as the format requires, so any queue or task name is safe. The metric and label names are an interface ([D036](DECISIONS.md)). `render` works on any `MetricFamily` objects, so a page can mix these with your own gauges.
+Label values are escaped as the format requires, so any queue or task name is safe. The metric and label names are an interface ([D036](DECISIONS.md)). `render` works on any `MetricFamily` objects, so a page can mix these with your own gauges; it returns text, which a server sends as UTF-8 with the content type `text/plain; version=0.0.4; charset=utf-8`.
 
 ### Retries
 
