@@ -15,10 +15,10 @@ from taskq import AttemptMetrics, AttemptResult, AttemptTotals, Outcome
 from taskq.prometheus import (
     MetricFamily,
     Sample,
+    _escape_help,
+    _escape_label_value,
+    _format_value,
     attempt_families,
-    escape_help,
-    escape_label_value,
-    format_value,
     render,
 )
 
@@ -94,17 +94,17 @@ def test_render_is_deterministic() -> None:
 
 
 def test_label_values_escape_backslash_quote_and_newline() -> None:
-    assert escape_label_value("a\\b") == "a\\\\b"
-    assert escape_label_value('a"b') == 'a\\"b'
-    assert escape_label_value("a\nb") == "a\\nb"
+    assert _escape_label_value("a\\b") == "a\\\\b"
+    assert _escape_label_value('a"b') == 'a\\"b'
+    assert _escape_label_value("a\nb") == "a\\nb"
 
 
 def test_a_backslash_that_an_escape_adds_is_not_escaped_again() -> None:
     # A literal backslash followed by `n` must not be read back as a newline,
     # and a real newline must not turn into `\\n`.
-    assert escape_label_value("\\n") == "\\\\n"
-    assert escape_label_value("\n") == "\\n"
-    assert escape_label_value('\\"') == '\\\\\\"'
+    assert _escape_label_value("\\n") == "\\\\n"
+    assert _escape_label_value("\n") == "\\n"
+    assert _escape_label_value('\\"') == '\\\\\\"'
 
 
 def test_a_label_value_with_every_escaped_character_stays_on_one_line() -> None:
@@ -115,7 +115,7 @@ def test_a_label_value_with_every_escaped_character_stays_on_one_line() -> None:
 
 
 def test_help_text_escapes_backslash_and_newline_but_not_quotes() -> None:
-    assert escape_help('a\\b\n"c"') == 'a\\\\b\\n"c"'
+    assert _escape_help('a\\b\n"c"') == 'a\\\\b\\n"c"'
     text = render([MetricFamily("taskq_x", "gauge", NASTY)])
 
     # NASTY is a\b"c<LF>d\n\"e: the quotes stay, the backslashes and the line feed are escaped.
@@ -124,7 +124,7 @@ def test_help_text_escapes_backslash_and_newline_but_not_quotes() -> None:
 
 
 def _unescape_label_value(text: str) -> str:
-    """The reverse of `escape_label_value`, as a scraper reads it (one pass, left to right)."""
+    """The reverse of `_escape_label_value`, as a scraper reads it (one pass, left to right)."""
     out: list[str] = []
     i = 0
     while i < len(text):
@@ -175,7 +175,7 @@ def test_random_label_values_survive_a_round_trip_on_one_line() -> None:
     ],
 )
 def test_values_are_written_as_the_format_reads_them(value: float, text: str) -> None:
-    assert format_value(value) == text
+    assert _format_value(value) == text
 
 
 # --- validation ---
@@ -222,13 +222,61 @@ def test_two_families_with_one_name_are_refused() -> None:
         render([family, family])
 
 
-def test_a_sample_keeps_the_labels_it_was_given() -> None:
+def test_a_sample_keeps_the_labels_it_was_given_and_cannot_be_changed() -> None:
     labels = {"queue": "mail"}
     sample = Sample(labels, 1)
 
     labels["queue"] = "other"
 
     assert sample.labels == {"queue": "mail"}
+    with pytest.raises(TypeError):
+        sample.labels["queue"] = "x"  # type: ignore[index]
+
+
+def test_a_value_that_is_not_a_number_is_refused_at_construction() -> None:
+    for bad in (True, False, None, "1", [1]):
+        with pytest.raises(TypeError, match="sample value"):
+            Sample({}, bad)  # type: ignore[arg-type]
+
+
+def test_a_label_value_that_is_not_a_string_is_refused_at_construction() -> None:
+    with pytest.raises(TypeError, match="queue"):
+        Sample({"queue": 1}, 1)  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match="queue"):
+        Sample({"queue": None}, 1)  # type: ignore[dict-item]
+
+
+def test_a_summary_name_collides_with_a_family_named_like_its_samples() -> None:
+    summary = MetricFamily("taskq_s", "summary", "S.")
+    for other in ("taskq_s_sum", "taskq_s_count"):
+        with pytest.raises(ValueError, match="more than once"):
+            render([summary, MetricFamily(other, "gauge", "G.")])
+        with pytest.raises(ValueError, match="more than once"):
+            render([MetricFamily(other, "gauge", "G."), summary])
+    # A gauge that is not named like a summary's sample is fine, in either order.
+    render([summary, MetricFamily("taskq_s_total", "gauge", "G.")])
+
+
+def test_two_samples_with_the_same_name_and_labels_are_refused() -> None:
+    twice = MetricFamily("taskq_x", "gauge", "X.", [Sample({"q": "a"}, 1), Sample({"q": "a"}, 2)])
+    with pytest.raises(ValueError, match="two samples"):
+        render([twice])
+
+    # Different labels, label order aside, are different series; so are `_sum` and `_count`.
+    render([MetricFamily("taskq_x", "gauge", "X.", [Sample({"q": "a"}, 1), Sample({"q": "b"}, 2)])])
+    render(
+        [MetricFamily("taskq_s", "summary", "S.", [Sample({}, 1, "_sum"), Sample({}, 2, "_count")])]
+    )
+
+
+def test_a_lone_surrogate_is_passed_through_and_fails_only_when_encoded() -> None:
+    # D036: the renderer does not change label values, so the caller's encoding decides.
+    text = render([MetricFamily("taskq_x", "gauge", "X.", [Sample({"queue": "a\ud800b"}, 1)])])
+
+    assert "a\ud800b" in text
+    with pytest.raises(UnicodeEncodeError):
+        text.encode("utf-8")
+    assert text.encode("utf-8", errors="replace")
 
 
 # --- AttemptMetrics ---
@@ -279,11 +327,13 @@ def test_durations_are_converted_from_milliseconds_to_seconds() -> None:
 
 
 def test_before_any_attempt_both_families_are_there_without_samples() -> None:
-    text = render(attempt_families([]))
-
-    assert text.count("# TYPE") == 2
-    assert "taskq_attempts_total{" not in text
-    assert text.endswith("\n")
+    assert render(attempt_families([])) == (
+        "# HELP taskq_attempts_total Finished job attempts, by queue, task and outcome.\n"
+        "# TYPE taskq_attempts_total counter\n"
+        "# HELP taskq_attempt_duration_seconds Time the handlers of finished attempts ran,"
+        " in seconds, by queue, task and outcome.\n"
+        "# TYPE taskq_attempt_duration_seconds summary\n"
+    )
 
 
 def test_attempt_samples_follow_the_order_of_the_snapshot() -> None:

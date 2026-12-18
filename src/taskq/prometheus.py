@@ -14,6 +14,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Literal
 
 from taskq.metrics import AttemptTotals
@@ -49,11 +50,17 @@ class Sample:
     suffix: str = ""
 
     def __post_init__(self) -> None:
-        # Copy, so a caller that keeps and changes its dict cannot change a sample.
-        object.__setattr__(self, "labels", dict(self.labels))
-        for name in self.labels:
+        for name, label_value in self.labels.items():
             if _LABEL_NAME.fullmatch(name) is None or name.startswith("__"):
                 raise ValueError(f"invalid label name {name!r}")
+            if not isinstance(label_value, str):
+                raise TypeError(f"the value of label {name!r} must be a str")
+        # bool is an int, but `True` is not a number the format can read.
+        if isinstance(self.value, bool) or not isinstance(self.value, int | float):
+            raise TypeError("a sample value must be an int or a float")
+        # A read-only copy: a caller that keeps and changes its dict cannot change a
+        # sample, and the sample's labels cannot be changed through the sample either.
+        object.__setattr__(self, "labels", MappingProxyType(dict(self.labels)))
 
 
 @dataclass(frozen=True)
@@ -86,17 +93,17 @@ class MetricFamily:
                 )
 
 
-def escape_label_value(value: str) -> str:
+def _escape_label_value(value: str) -> str:
     """Escape a label value as the format requires: backslash, double quote and line feed."""
     return value.translate(_ESCAPE_LABEL_VALUE)
 
 
-def escape_help(text: str) -> str:
+def _escape_help(text: str) -> str:
     """Escape `# HELP` text as the format requires: backslash and line feed (not quotes)."""
     return text.translate(_ESCAPE_HELP)
 
 
-def format_value(value: float) -> str:
+def _format_value(value: float) -> str:
     """A sample value as the format writes it: integers as digits, floats with `repr`
     (which round-trips), and `NaN`, `+Inf` and `-Inf` spelled the way the format does.
     """
@@ -118,18 +125,32 @@ def render(families: Iterable[MetricFamily]) -> str:
     the text as UTF-8 and sends it with the content type
     `text/plain; version=0.0.4; charset=utf-8`.
 
-    Raises ValueError if two families have the same name: the format allows
-    each name's `HELP` and `TYPE` once, and scrapers reject the page otherwise.
+    Raises ValueError for output a scraper would reject: two families with one
+    name, a name that a summary's `_sum` or `_count` samples would also use, or
+    two samples of one family with the same name and labels. Only these are
+    checked; the values themselves are the caller's.
     """
     lines: list[str] = []
-    seen: set[str] = set()
+    names: set[str] = set()
     for family in families:
-        if family.name in seen:
-            raise ValueError(f"metric {family.name!r} appears more than once")
-        seen.add(family.name)
-        lines.append(f"# HELP {family.name} {escape_help(family.help)}")
+        emitted = {family.name}
+        if family.type == "summary":
+            emitted |= {family.name + suffix for suffix in _SUMMARY_SUFFIXES}
+        clash = names & emitted
+        if clash:
+            raise ValueError(f"metric {sorted(clash)[0]!r} appears more than once")
+        names |= emitted
+        lines.append(f"# HELP {family.name} {_escape_help(family.help)}")
         lines.append(f"# TYPE {family.name} {family.type}")
+        series: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
         for sample in family.samples:
+            key = (sample.suffix, tuple(sample.labels.items()))
+            if key in series:
+                raise ValueError(
+                    f"metric {family.name + sample.suffix!r} has two samples with the "
+                    f"labels {dict(sample.labels)!r}"
+                )
+            series.add(key)
             lines.append(_sample_line(family.name, sample))
     return "".join(f"{line}\n" for line in lines)
 
@@ -137,9 +158,9 @@ def render(families: Iterable[MetricFamily]) -> str:
 def _sample_line(family_name: str, sample: Sample) -> str:
     name = family_name + sample.suffix
     if sample.labels:
-        pairs = ",".join(f'{k}="{escape_label_value(v)}"' for k, v in sample.labels.items())
+        pairs = ",".join(f'{k}="{_escape_label_value(v)}"' for k, v in sample.labels.items())
         name = f"{name}{{{pairs}}}"
-    return f"{name} {format_value(sample.value)}"
+    return f"{name} {_format_value(sample.value)}"
 
 
 def attempt_families(totals: Iterable[AttemptTotals]) -> list[MetricFamily]:
