@@ -48,6 +48,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
+| `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, with bearer-token authentication |
 
@@ -62,7 +63,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering and serving the numbers for Prometheus, #96, is not yet done)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving them, #95 and #96, is not yet done)
 
 ## Usage (so far)
 
@@ -164,6 +165,26 @@ for totals in metrics.snapshot():
 `snapshot()` returns a sorted list of `AttemptTotals`, one for each combination seen so far. The numbers only grow and live in the process: a restart starts them from zero, and each process has its own ([D033](DECISIONS.md)).
 
 The observer runs on the worker's thread after the job has been acked or failed, so keep it quick. If it raises an `Exception`, that is logged and the worker carries on; the job is unaffected. It reports what workers saw: a job that the reaper marks dead because its worker crashed is not reported ([D032](DECISIONS.md)).
+
+To get them in the Prometheus text format, render the snapshot (nothing serves it yet: `GET /metrics` and a worker metrics port are [#95](https://github.com/DanteKG05/taskq/issues/95) and [#96](https://github.com/DanteKG05/taskq/issues/96)):
+
+```python
+from taskq.prometheus import attempt_families, render
+
+print(render(attempt_families(metrics.snapshot())))
+```
+
+```
+# HELP taskq_attempts_total Finished job attempts, by queue, task and outcome.
+# TYPE taskq_attempts_total counter
+taskq_attempts_total{queue="mail",task="send_email",outcome="succeeded"} 3
+# HELP taskq_attempt_duration_seconds Time the handlers of finished attempts ran, in seconds, by queue, task and outcome.
+# TYPE taskq_attempt_duration_seconds summary
+taskq_attempt_duration_seconds_sum{queue="mail",task="send_email",outcome="succeeded"} 1.5
+taskq_attempt_duration_seconds_count{queue="mail",task="send_email",outcome="succeeded"} 3
+```
+
+Label values are escaped as the format requires, so any queue or task name is safe. The metric and label names are an interface ([D036](DECISIONS.md)). `render` works on any `MetricFamily` objects, so a page can mix these with your own gauges.
 
 ### Retries
 
