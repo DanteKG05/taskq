@@ -12,6 +12,7 @@ import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
 
@@ -19,10 +20,12 @@ from taskq import (
     AttemptResult,
     Backend,
     Backoff,
+    ClaimResult,
     InMemoryBackend,
     Job,
     JobStatus,
     Outcome,
+    RateLimit,
     TaskRegistry,
     Worker,
 )
@@ -182,15 +185,15 @@ def test_stop_ends_the_default_idle_wait() -> None:
     claimed_once = threading.Event()
 
     class SignallingBackend(InMemoryBackend):
-        def claim(
+        def claim_or_next_token(
             self,
             queue: str = "default",
             now: datetime | None = None,
             *,
             visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
-        ) -> Job | None:
+        ) -> ClaimResult:
             claimed_once.set()
-            return super().claim(queue, now, visibility_timeout=visibility_timeout)
+            return super().claim_or_next_token(queue, now, visibility_timeout=visibility_timeout)
 
     # An hour-long idle wait: if stop() did not interrupt it, join() would time out.
     worker = Worker(SignallingBackend(), TaskRegistry(), idle_wait=3600)
@@ -291,16 +294,16 @@ def test_only_claim_lost_error_counts_as_a_lost_claim(error: Exception) -> None:
 def test_other_backend_errors_escape_the_loop(op: str) -> None:
     # A worker that cannot reach its database should stop, not log forever (D011).
     class UnreachableBackend(InMemoryBackend):
-        def claim(
+        def claim_or_next_token(
             self,
             queue: str = "default",
             now: datetime | None = None,
             *,
             visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
-        ) -> Job | None:
+        ) -> ClaimResult:
             if op == "claim":
                 raise ConnectionError("database unreachable")
-            return super().claim(queue, now, visibility_timeout=visibility_timeout)
+            return super().claim_or_next_token(queue, now, visibility_timeout=visibility_timeout)
 
         def ack(self, job: Job) -> None:
             raise ConnectionError("database unreachable")
@@ -855,3 +858,213 @@ def test_the_delay_is_measured_from_when_the_attempt_ends(backend: Backend) -> N
     assert Worker(backend, registry, rng=random.Random(seed), clock=clock).run_once() is True
 
     assert _stored(backend, job.id).run_at == now + timedelta(minutes=5) + expected_delay
+
+
+# --- rate limits (D028) -----------------------------------------------------------
+
+_T0 = datetime(2030, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+
+class _VirtualTime:
+    """A clock that only moves when the worker waits (or a test moves it)."""
+
+    def __init__(self, stop_after: int | None = None) -> None:
+        self.now = _T0
+        self.waits: list[float] = []
+        self.worker: Worker | None = None
+        self.stop_after = stop_after
+
+    def clock(self) -> datetime:
+        return self.now
+
+    def wait(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += timedelta(seconds=seconds)
+        # The cap of 200 makes a regression fail instead of spinning.
+        if len(self.waits) == self.stop_after or len(self.waits) > 200:
+            assert self.worker is not None
+            self.worker.stop()
+
+    def run_jobs(self, backend: Backend, count: int) -> list[float]:
+        """Run a worker until `count` jobs have run; when each ran, in seconds after _T0."""
+        ran: list[float] = []
+        registry = TaskRegistry()
+
+        def handle(job: Job) -> None:
+            ran.append((self.now - _T0).total_seconds())
+            if len(ran) == count:
+                assert self.worker is not None
+                self.worker.stop()
+
+        registry.register("t", handle)
+        self.worker = Worker(backend, registry, clock=self.clock, wait=self.wait)
+        self.worker.run()
+        return ran
+
+
+def test_a_worker_keeps_up_with_a_rate_limit_at_the_default_idle_wait(backend: Backend) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=_T0)
+    for _ in range(30):
+        backend.enqueue(Job(task="t", run_at=_T0))
+    time = _VirtualTime()
+
+    ran = time.run_jobs(backend, 30)
+
+    # One job at once from the full bucket, then one every 100 ms. Waiting
+    # idle_wait (0.5 s) after each refusal would take 14.5 s instead of 2.9 s.
+    assert ran == pytest.approx([i / 10 for i in range(30)], abs=0.001)
+
+
+def test_a_wait_for_a_slow_limit_is_capped_at_idle_wait(backend: Backend) -> None:
+    # A token every 1.25 s: the worker looks again every idle_wait, so a raised or
+    # cleared limit is noticed, and the last wait ends when the token arrives.
+    backend.set_rate_limit("default", RateLimit(rate=0.8, burst=1), now=_T0)
+    for _ in range(2):
+        backend.enqueue(Job(task="t", run_at=_T0))
+    time = _VirtualTime()
+
+    ran = time.run_jobs(backend, 2)
+
+    assert ran == pytest.approx([0, 1.25], abs=0.001)
+    assert time.waits == pytest.approx([0.5, 0.5, 0.25], abs=0.001)
+
+
+def test_an_empty_limited_queue_is_polled_at_idle_wait_once_a_token_is_back(
+    backend: Backend,
+) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=_T0)
+    backend.enqueue(Job(task="t", run_at=_T0))
+    time = _VirtualTime(stop_after=3)
+    registry = TaskRegistry()
+    registry.register("t", lambda job: None)
+    worker = Worker(backend, registry, clock=time.clock, wait=time.wait)
+    time.worker = worker
+    assert worker.run_once() is True  # empties the bucket, and the queue
+
+    worker.run()
+
+    # One short wait for the token, then the usual idle polling: no busy loop.
+    assert time.waits == pytest.approx([0.1, 0.5, 0.5], abs=0.001)
+
+
+def test_a_token_that_arrived_during_the_claim_is_taken_without_waiting() -> None:
+    time = _VirtualTime()
+
+    class SlowRefusal(InMemoryBackend):
+        def claim_or_next_token(
+            self,
+            queue: str = "default",
+            now: datetime | None = None,
+            *,
+            visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        ) -> ClaimResult:
+            result = super().claim_or_next_token(queue, now, visibility_timeout=visibility_timeout)
+            if result.job is None:
+                time.now += timedelta(seconds=0.2)  # the round trip outlasts the token
+            return result
+
+    backend = SlowRefusal()
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=_T0)
+    for _ in range(2):
+        backend.enqueue(Job(task="t", run_at=_T0))
+
+    ran = time.run_jobs(backend, 2)
+
+    assert time.waits == [0.0]
+    assert ran == pytest.approx([0, 0.2], abs=0.001)
+
+
+class _ObservedLock:
+    """A lock that says when a caller has found it taken."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.found_taken = threading.Semaphore(0)
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = self._lock.acquire(blocking, timeout)
+        if not blocking and not acquired:
+            self.found_taken.release()
+        return acquired
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+def test_workers_queued_for_the_turn_claim_afresh_when_the_limit_is_lifted(
+    backend: Backend,
+) -> None:
+    # One job goes out on the full bucket, one worker waits for the next token
+    # and two queue behind it. Lifting the limit must start them all, without
+    # the queued ones first sleeping on what they were told before they queued.
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1), now=_T0)
+    for _ in range(4):
+        backend.enqueue(Job(task="t", run_at=_T0))
+    turn = _ObservedLock()
+    lifted = threading.Event()
+    waits: list[float] = []
+    waits_when_all_started: list[float] = []
+    all_started = threading.Event()
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        assert lifted.wait(10)
+
+    def snapshot() -> None:
+        waits_when_all_started.extend(waits)
+        all_started.set()
+
+    meeting = threading.Barrier(4, action=snapshot, timeout=10)
+    registry = TaskRegistry()
+    registry.register("t", lambda job: meeting.wait())
+    workers = [
+        Worker(
+            backend,
+            registry,
+            clock=lambda: _T0,
+            wait=wait,
+            token_turn=cast(threading.Lock, turn),
+        )
+        for _ in range(4)
+    ]
+    threads = [threading.Thread(target=w.run, daemon=True) for w in workers]
+    for thread in threads:
+        thread.start()
+    for _ in range(2):
+        assert turn.found_taken.acquire(timeout=10)
+
+    backend.set_rate_limit("default", None, now=_T0)
+    lifted.set()
+
+    assert all_started.wait(10)
+    for w in workers:
+        w.stop()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert waits_when_all_started == [0.5]
+
+
+def test_stop_ends_a_wait_for_a_turn_that_another_worker_holds() -> None:
+    backend = InMemoryBackend()
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1), now=_T0)
+    backend.enqueue(Job(task="t", run_at=_T0))
+    assert backend.claim(now=_T0) is not None  # the bucket is now empty
+    turn = threading.Lock()
+    turn.acquire()  # held by someone else throughout
+    asked = threading.Event()
+    worker = Worker(
+        backend,
+        TaskRegistry(),
+        clock=lambda: asked.set() or _T0,
+        idle_wait=0.01,
+        token_turn=turn,
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert asked.wait(10)
+
+    worker.stop()
+    thread.join(10)
+
+    assert not thread.is_alive()

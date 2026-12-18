@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
-from taskq.ratelimit import RateLimit, advance, change_limit, refill, try_take
+from taskq.ratelimit import RateLimit, advance, change_limit, refill, token_due_at, try_take
 
 # How long a claim lasts unless the caller asks for another timeout. A job
 # whose handler runs longer than this is reaped and run again by another
@@ -50,6 +50,21 @@ class NotDeadError(ValueError):
     caller can tell it from the ValueError a naive `now` raises
     (DECISIONS.md D015).
     """
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaimResult:
+    """What `claim_or_next_token` found: a job, or how long a rate limit holds the queue.
+
+    `job` is what `claim` would have returned. `next_token_at` is set only when
+    the queue has a rate limit whose bucket held less than one token, and is the
+    instant (UTC, on the workers' clock) at which it will hold one again. It says
+    nothing about whether a job is due then. Both are None when there was simply
+    nothing to claim.
+    """
+
+    job: Job | None = None
+    next_token_at: datetime | None = None
 
 
 class Backend(Protocol):
@@ -98,6 +113,25 @@ class Backend(Protocol):
         spent only when a job is returned, so an empty bucket never consumes a
         due job and an empty queue never drains the bucket. Every claim costs a
         token, including one that retries a failed or reaped job (D026).
+        """
+        ...
+
+    def claim_or_next_token(
+        self,
+        queue: str = "default",
+        now: datetime | None = None,
+        *,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> ClaimResult:
+        """`claim`, but also say when to come back if the rate limit refused.
+
+        Claims exactly as `claim` does, with the same arguments and errors. When
+        the queue's bucket holds less than one token at `now`, the result has no
+        job and `next_token_at` is when the token will be there, computed from
+        the same bucket state that refused (D028). A claim at `next_token_at` is
+        not refused for lack of a token unless the bucket changed meanwhile
+        (another claim took the token, or the limit was set again). `claim` is
+        this method's `.job`.
         """
         ...
 
@@ -323,16 +357,18 @@ class InMemoryBackend:
         *,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
     ) -> Job | None:
+        return self.claim_or_next_token(queue, now, visibility_timeout=visibility_timeout).job
+
+    def claim_or_next_token(
+        self,
+        queue: str = "default",
+        now: datetime | None = None,
+        *,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> ClaimResult:
         now = _require_aware_now(now)
         locked_until = _claim_expiry(now, visibility_timeout)
         with self._lock:
-            due = [
-                j
-                for j in self._jobs.values()
-                if j.queue == queue and j.status is JobStatus.QUEUED and j.run_at <= now
-            ]
-            if not due:
-                return None
             bucket = self._buckets.get(queue)
             if bucket is not None:
                 # Refill and take on a copy: the stored bucket changes only once
@@ -340,7 +376,16 @@ class InMemoryBackend:
                 tokens = refill(bucket.tokens, bucket.last, now, bucket.limit)
                 granted, tokens = try_take(tokens, bucket.limit)
                 if not granted:
-                    return None
+                    due_at = token_due_at(bucket.tokens, bucket.last, bucket.limit)
+                    return ClaimResult(next_token_at=due_at)
+            due = [
+                j
+                for j in self._jobs.values()
+                if j.queue == queue and j.status is JobStatus.QUEUED and j.run_at <= now
+            ]
+            if not due:
+                return ClaimResult()
+            if bucket is not None:
                 bucket.tokens, bucket.last = tokens, advance(bucket.last, now)
             job = min(due, key=lambda j: (-j.priority, j.run_at, j.created_at))
             job.status = JobStatus.RUNNING
@@ -348,7 +393,7 @@ class InMemoryBackend:
             job.claim_id = uuid.uuid4()
             job.locked_until = locked_until
             self._touch(job)
-            return dataclasses.replace(job)
+            return ClaimResult(job=dataclasses.replace(job))
 
     def ack(self, job: Job) -> None:
         with self._lock:

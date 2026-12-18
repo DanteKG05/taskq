@@ -14,7 +14,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue; `stats` counts jobs by status; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
 - **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
-- **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
+- **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, workers wait for the next token instead of polling past it, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -39,13 +39,13 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | Module | Responsibility |
 |---|---|
 | `taskq.job` | `Job` model and status enum |
-| `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
+| `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats`, `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs, per-queue rate limits, job counts per queue and status, age of the oldest due job |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
-| `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
+| `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`, `token_due_at`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
 | `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds` |
@@ -62,7 +62,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55)
-- [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
+- [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving them, #95 and #96, is not yet done)
 
 ## Usage (so far)
@@ -117,7 +117,7 @@ worker = Worker(backend, registry, queue="default")
 worker.run()  # until worker.stop() is called, e.g. from another thread
 ```
 
-`Worker.run()` claims due jobs one at a time and acks each one whose handler returns. Handlers are regular (synchronous) functions. If the handler raises (or no handler is registered for the task), the job is failed with a one-line error summary and requeued until `max_attempts`, then marked DEAD. A failing handler never stops the loop. When no job is due it waits `idle_wait` seconds (default 0.5) and tries again. Each attempt is logged once on the `taskq.worker` logger with `job_id`, `queue`, `task`, `attempt`, `outcome` and `duration_ms` (the handler's run time).
+`Worker.run()` claims due jobs one at a time and acks each one whose handler returns. Handlers are regular (synchronous) functions. If the handler raises (or no handler is registered for the task), the job is failed with a one-line error summary and requeued until `max_attempts`, then marked DEAD. A failing handler never stops the loop. When no job is due it waits `idle_wait` seconds (default 0.5), or less if a rate limit's next token comes sooner, and tries again. Each attempt is logged once on the `taskq.worker` logger with `job_id`, `queue`, `task`, `attempt`, `outcome` and `duration_ms` (the handler's run time).
 
 To run several workers on one queue, use `WorkerPool`. It starts the workers on threads, calls `backend.reap()` on a thread of its own every `reap_interval` seconds (default: a tenth of the visibility timeout), and `run()` returns after `stop()` once the jobs in progress have finished (or after `shutdown_timeout` seconds, returning `False`). Handlers run on several threads at once, so they must be thread-safe.
 
@@ -297,7 +297,9 @@ While the bucket is empty, `claim` returns `None` for that queue even though job
 - A new limit starts with a full bucket: `burst` jobs can go out at once. Setting the same limit again, for instance whenever your application starts, does not refill it, and raising a limit does not top the bucket up; clearing a limit and setting one later does start full.
 - Every claim costs one token, including the claim of a retried job and of a job whose first run was lost to an expired claim. Priorities still decide which due job goes first.
 - A token is spent only when a job is returned, so polling an empty queue costs nothing.
-- Claims on a limited queue take turns (the bucket is one database row), and a worker that gets `None` waits `idle_wait` (0.5 s by default) before asking again, so give workers of a queue limited to a high rate a smaller `idle_wait`, or run several.
+- A `Worker` or `WorkerPool` waits for the next token when that is sooner than `idle_wait`, so it follows a limit at the default settings (measured up to 50 jobs a second on a local Postgres; far above that, the cost of each claim bounds throughput). It never sleeps longer than `idle_wait`, so it notices a raised or lifted limit.
+- Claims on a limited queue take turns (the bucket is one database row). The workers of a pool also take turns waiting for the next token, so more workers do not mean more refused claims; separate processes each ask on their own ([D028](DECISIONS.md)).
+- If you claim by hand, `claim_or_next_token` returns the job, or the time the next token arrives: `result = backend.claim_or_next_token("mail")`, then `result.job` and `result.next_token_at` (None unless the bucket is empty).
 - Run `python -m taskq.migrate` first: the buckets live in a new table.
 - `set` is the same call as `set_rate_limit`, so a script or deploy step that sets its limits at every start is safe: setting the limit a queue already has keeps its tokens.
 

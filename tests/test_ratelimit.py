@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from taskq import RateLimit
-from taskq.ratelimit import MAX_BURST, advance, change_limit, refill, try_take
+from taskq.ratelimit import MAX_BURST, advance, change_limit, refill, token_due_at, try_take
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 NEW_YORK = ZoneInfo("America/New_York")
@@ -369,3 +369,59 @@ def test_change_limit_keeps_the_later_last_when_the_clock_steps_back() -> None:
 def test_change_limit_rejects_naive_datetimes() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         change_limit(1.0, T0, datetime(2026, 1, 1), LIMIT, LIMIT)
+
+
+# --- token_due_at -------------------------------------------------------------
+
+
+def test_token_due_at_is_when_the_missing_part_has_accrued() -> None:
+    assert token_due_at(0.0, T0, LIMIT) == after(0.1)
+    assert token_due_at(0.75, T0, LIMIT) == after(0.025)
+
+
+def test_token_due_at_with_a_token_already_held_is_last() -> None:
+    assert token_due_at(1.0, after(3), LIMIT) == after(3)
+    assert token_due_at(5.0, after(3), LIMIT) == after(3)
+
+
+def test_token_due_at_is_granted_then_and_not_before() -> None:
+    rng = random.Random(28)
+    for _ in range(2000):
+        limit = RateLimit(rate=10 ** rng.uniform(-6, 5), burst=rng.randint(1, 100))
+        tokens = rng.random()
+        last = after(rng.uniform(0, 1e6))
+
+        due = token_due_at(tokens, last, limit)
+
+        assert try_take(refill(tokens, last, due, limit), limit)[0]
+        # Minimal to within the microsecond the result is rounded to.
+        early = due - timedelta(microseconds=2)
+        if early >= last:
+            assert not try_take(refill(tokens, last, early, limit), limit)[0]
+
+
+@pytest.mark.parametrize("rate", [1e-9, 1e-12, 1e-300, 5e-324])
+def test_token_due_at_for_a_tiny_rate_does_not_overflow(rate: float) -> None:
+    limit = RateLimit(rate=rate, burst=1)
+    due = token_due_at(0.0, T0, limit)
+    assert due > T0 + timedelta(days=365 * 30)
+    assert due == datetime.max.replace(tzinfo=UTC) or refill(0.0, T0, due, limit) >= 1.0
+
+
+def test_token_due_at_for_a_huge_rate_is_a_microsecond_later() -> None:
+    assert token_due_at(0.0, T0, RateLimit(rate=1e300, burst=1)) == after(1e-6)
+
+
+def test_token_due_at_counts_real_time_across_a_dst_change() -> None:
+    # 01:59:59 in New York, one second before the clocks jump to 03:00.
+    last = datetime(2026, 3, 8, 1, 59, 59, tzinfo=NEW_YORK)
+    due = token_due_at(0.0, last, RateLimit(rate=0.5, burst=1))
+    assert due == datetime(2026, 3, 8, 7, 0, 1, tzinfo=UTC)
+    assert due.tzinfo is UTC
+
+
+def test_token_due_at_rejects_bad_arguments() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        token_due_at(0.0, datetime(2026, 1, 1), LIMIT)
+    with pytest.raises(ValueError, match="tokens"):
+        token_due_at(-1.0, T0, LIMIT)
