@@ -309,11 +309,11 @@ With `DATABASE_URL` set and the tables migrated (`python -m taskq.migrate`), enq
 export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
 
 python -m taskq enqueue send_email --payload '{"to": "a@example.com"}' \
-    --queue mail --max-attempts 5 --idempotency-key welcome:42
+    --queue mail --max-attempts 5 --priority 10 --idempotency-key welcome:42
 python -m taskq get 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 | jq .status
 ```
 
-`--payload` must be a JSON object (default `{}`). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error or a missing `DATABASE_URL` exits 2.
+`--payload` must be a JSON object (default `{}`). `--priority` is an integer from -2147483648 to 2147483647 (default 0): within a queue, the job with the higher priority is claimed first, as in [Usage](#usage-so-far) ([D037](DECISIONS.md)). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error (including a priority that is not an integer or is out of range) or a missing `DATABASE_URL` exits 2.
 
 List the jobs that ran out of attempts and send one back to the queue, once the cause is fixed. `dead` prints a JSON array (newest first, `[]` if there are none) of every queue, or of `--queue`, at most `--limit` jobs (default 100, at least 1). `redrive` prints the re-driven job: `queued`, due at once, with `attempts` back to 0 and `last_error` kept:
 

@@ -1,7 +1,7 @@
 """Command line: enqueue, inspect, count and re-drive jobs, and run workers (`python -m taskq`).
 
     python -m taskq enqueue TASK [--queue Q] [--payload JSON] [--max-attempts N]
-                                 [--idempotency-key K]
+                                 [--priority N] [--idempotency-key K]
     python -m taskq get JOB_ID
     python -m taskq dead [--queue Q] [--limit N]
     python -m taskq redrive JOB_ID
@@ -51,7 +51,7 @@ from typing import Any
 import psycopg
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
-from taskq.job import Job, JobStatus, job_to_dict
+from taskq.job import MAX_PRIORITY, MIN_PRIORITY, Job, JobStatus, job_to_dict
 from taskq.logformat import JsonFormatter, TextFormatter
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
@@ -107,6 +107,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     enqueue.add_argument(
         "--max-attempts", type=int, default=3, help="attempts before DEAD (default: %(default)s)"
+    )
+    enqueue.add_argument(
+        "--priority",
+        type=_priority,
+        default=0,
+        help=f"higher runs first within a queue, {MIN_PRIORITY} to {MAX_PRIORITY} "
+        "(default: %(default)s)",
     )
     enqueue.add_argument(
         "--idempotency-key",
@@ -232,6 +239,7 @@ def _enqueue(args: argparse.Namespace) -> int:
             payload=payload,
             queue=args.queue,
             max_attempts=args.max_attempts,
+            priority=args.priority,
             idempotency_key=args.idempotency_key,
         )
     except ValueError as exc:
@@ -411,6 +419,22 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if not 1 <= value <= _MAX_LIMIT:
         raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
+    return value
+
+
+def _priority(text: str) -> int:
+    """argparse `type=` for a `Job.priority`: an integer in `Job`'s range, negative allowed."""
+    # Like _positive_int: int() alone would also take "1_000", " 5 " and non-ASCII digits.
+    if not re.fullmatch(r"-?[0-9]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer")
+    try:
+        value = int(text)
+    except ValueError:  # more digits than int() converts
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if not MIN_PRIORITY <= value <= MAX_PRIORITY:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must be between {MIN_PRIORITY} and {MAX_PRIORITY}"
+        )
     return value
 
 

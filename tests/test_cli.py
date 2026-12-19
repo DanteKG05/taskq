@@ -36,13 +36,16 @@ from taskq import (
     cli,
 )
 from taskq.cli import main
-from taskq.job import job_to_dict
+from taskq.job import MAX_PRIORITY, MIN_PRIORITY, job_to_dict
 from taskq.ratelimit import MAX_BURST
 
 # Rates and bursts argparse refuses; a burst of 2**31 it accepts and `RateLimit` refuses (below).
 RATES_REFUSED = ["0", "0.0", "-1", "nan", "inf", "-inf", "1e999", "1e-999", "abc", "", "1_0", " 5",
                  "5 ", "\uff15", "1,5", "0x10", "+5"]  # fmt: skip
 BURSTS_REFUSED = ["0", "-1", "1.5", "many", "", "1_0", " 5", "\uff15", "1e2", str(2**63)]
+# Priorities argparse refuses: not plain decimal integers, or outside Job's 32-bit range.
+PRIORITIES_REFUSED = ["many", "", "1.5", "1e2", "1_0", " 5", "5 ", "\uff15", "+5", "0x10", "-",
+                      str(MAX_PRIORITY + 1), str(MIN_PRIORITY - 1), "9" * 5000]  # fmt: skip
 
 
 @pytest.fixture
@@ -84,6 +87,8 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["enqueue"],
         ["enqueue", "t", "--max-attempts", "many"],
         ["enqueue", "t", "--no-such-option"],
+        ["enqueue", "t", "--priority"],
+        *(["enqueue", "t", "--priority", priority] for priority in PRIORITIES_REFUSED),
         ["get"],
         ["get", "not-a-uuid"],
         ["get", str(uuid.uuid4()), "extra"],
@@ -121,6 +126,15 @@ def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str
         main(argv)
     assert excinfo.value.code == 2
     assert "usage:" in capsys.readouterr().err
+
+
+def test_a_priority_out_of_range_names_the_range(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["enqueue", "t", "--priority", str(MAX_PRIORITY + 1)])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert f"must be between {MIN_PRIORITY} and {MAX_PRIORITY}" in err
+    assert "--priority" in err
 
 
 @pytest.mark.parametrize(
@@ -271,7 +285,32 @@ def test_enqueue_defaults(cli_db: PostgresBackend, capsys: pytest.CaptureFixture
     data = run_json(capsys, "enqueue", "t")
     assert (data["queue"], data["payload"], data["max_attempts"]) == ("default", {}, 3)
     assert data["idempotency_key"] is None
+    assert data["priority"] == 0
     assert cli_db.claim("default") is not None  # a worker can take it
+
+
+@pytest.mark.parametrize("priority", [10, -5, 0, MIN_PRIORITY, MAX_PRIORITY])
+def test_enqueue_priority_is_stored_and_printed(
+    priority: int, cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = run_json(capsys, "enqueue", "t", "--priority", str(priority))
+    assert data["priority"] == priority
+    stored = cli_db.get(uuid.UUID(data["id"]))
+    assert stored is not None
+    assert stored.priority == priority
+    assert data == job_to_dict(stored)
+
+
+def test_a_job_enqueued_with_a_priority_is_claimed_before_older_jobs(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run_json(capsys, "enqueue", "plain")
+    run_json(capsys, "enqueue", "low", "--priority", "-3")
+    urgent = run_json(capsys, "enqueue", "urgent", "--priority", "10")
+    claimed = [cli_db.claim("default") for _ in range(3)]
+    assert [job.task for job in claimed if job is not None] == ["urgent", "plain", "low"]
+    assert claimed[0] is not None
+    assert str(claimed[0].id) == urgent["id"]
 
 
 def test_the_stored_job_is_one_a_worker_can_claim_and_the_cli_can_see(
