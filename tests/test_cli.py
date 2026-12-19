@@ -44,8 +44,12 @@ RATES_REFUSED = ["0", "0.0", "-1", "nan", "inf", "-inf", "1e999", "1e-999", "abc
                  "5 ", "\uff15", "1,5", "0x10", "+5"]  # fmt: skip
 BURSTS_REFUSED = ["0", "-1", "1.5", "many", "", "1_0", " 5", "\uff15", "1e2", str(2**63)]
 # Priorities argparse refuses: not plain decimal integers, or outside Job's 32-bit range.
-PRIORITIES_REFUSED = ["many", "", "1.5", "1e2", "1_0", " 5", "5 ", "\uff15", "+5", "0x10", "-",
-                      str(MAX_PRIORITY + 1), str(MIN_PRIORITY - 1), "9" * 5000]  # fmt: skip
+PRIORITIES_REFUSED = [
+    *["many", "", "1.5", "1e2", "1_0", " 5", "5 ", "5\n", "\uff15", "+5", "0x10", "-"],
+    str(MAX_PRIORITY + 1),
+    str(MIN_PRIORITY - 1),
+    "9" * 5000,
+]
 
 
 @pytest.fixture
@@ -128,9 +132,12 @@ def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str
     assert "usage:" in capsys.readouterr().err
 
 
-def test_a_priority_out_of_range_names_the_range(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("priority", [MAX_PRIORITY + 1, MIN_PRIORITY - 1])
+def test_a_priority_out_of_range_names_the_range(
+    priority: int, capsys: pytest.CaptureFixture[str]
+) -> None:
     with pytest.raises(SystemExit) as excinfo:
-        main(["enqueue", "t", "--priority", str(MAX_PRIORITY + 1)])
+        main(["enqueue", "t", "--priority", str(priority)])
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
     assert f"must be between {MIN_PRIORITY} and {MAX_PRIORITY}" in err
@@ -299,6 +306,16 @@ def test_enqueue_priority_is_stored_and_printed(
     assert stored is not None
     assert stored.priority == priority
     assert data == job_to_dict(stored)
+
+
+def test_a_reused_idempotency_key_returns_the_stored_priority(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = run_json(capsys, "enqueue", "t", "--idempotency-key", "k", "--priority", "5")
+    code, out, _ = run(capsys, "enqueue", "t", "--idempotency-key", "k", "--priority", "9")
+    again = json.loads(out)
+    assert code == 0
+    assert (again["id"], again["priority"]) == (first["id"], 5)
 
 
 def test_a_job_enqueued_with_a_priority_is_claimed_before_older_jobs(

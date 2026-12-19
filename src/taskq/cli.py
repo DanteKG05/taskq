@@ -112,8 +112,8 @@ def _parser() -> argparse.ArgumentParser:
         "--priority",
         type=_priority,
         default=0,
-        help=f"higher runs first within a queue, {MIN_PRIORITY} to {MAX_PRIORITY} "
-        "(default: %(default)s)",
+        help="higher runs first within a queue (default: %(default)s; a 32-bit integer, "
+        "negative allowed)",
     )
     enqueue.add_argument(
         "--idempotency-key",
