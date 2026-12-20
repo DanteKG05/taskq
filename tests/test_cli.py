@@ -176,11 +176,6 @@ def test_an_invalid_payload_exits_2(
         ["enqueue", "t", "--idempotency-key", ""],
         ["enqueue", "t", "--idempotency-key", "a\x00b"],
         ["enqueue", "t", "--idempotency-key", "k" * 256],
-        ["enqueue", "a\x00b"],
-        ["enqueue", "t", "--queue", "a\x00b"],
-        # What Python makes of undecodable command-line bytes (see below).
-        ["enqueue", "report-\udcff"],
-        ["enqueue", "t", "--queue", "\udcff"],
     ],
 )
 def test_values_a_job_rejects_exit_2(
@@ -189,6 +184,29 @@ def test_values_a_job_rejects_exit_2(
     code, out, err = run(capsys, *argv)
     assert (code, out) == (2, "")
     assert err.startswith("error: ")
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["enqueue", "a\x00b"], "task must not contain NUL characters"),
+        (["enqueue", "t", "--queue", "a\x00b"], "queue must not contain NUL characters"),
+        # What Python makes of undecodable command-line bytes.
+        (["enqueue", "report-\udcff"], "task must be valid Unicode text"),
+        (["enqueue", "t", "--queue", "\udcff"], "queue must be valid Unicode text"),
+        (["enqueue", "t", "--idempotency-key", "\udcff"], "idempotency_key must be valid"),
+    ],
+)
+def test_enqueue_names_the_text_field_job_refuses(
+    argv: list[str], message: str, no_database_url: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`Job` refuses these (D038), before the database is looked at: no DATABASE_URL is set,
+    and the refusal still comes first. Without the check in `Job` the error would be
+    "DATABASE_URL is not set", or, with a database, the generic Unicode message of `main`."""
+    code, out, err = run(capsys, *argv)
+    assert (code, out) == (2, "")
+    assert err.startswith(f"error: {message}")
+    assert err.count("\n") == 1
 
 
 @pytest.mark.parametrize(

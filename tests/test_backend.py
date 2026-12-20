@@ -875,19 +875,24 @@ def test_a_text_field_postgres_cannot_store_is_refused_by_name(field: str, bad: 
         "rocket \U0001f680",
         " ",
         "\x01",
+        # The code points on either side of the surrogate block, and the last one.
+        "\ud7ff",
+        "\ue000",
+        "\U0010ffff",
     ],
     ids=repr,
 )
 def test_task_and_queue_names_that_are_storable_round_trip(backend: Backend, text: str) -> None:
     """What `Job` accepts, every backend stores and returns unchanged."""
-    stored = backend.enqueue(Job(task=text, queue=text))
-    assert (stored.task, stored.queue) == (text, text)
+    task, queue = f"task-{text}", f"queue-{text}"  # different values, so a swap would show
+    stored = backend.enqueue(Job(task=task, queue=queue))
+    assert (stored.task, stored.queue) == (task, queue)
     fetched = backend.get(stored.id)
     assert fetched is not None
-    assert (fetched.task, fetched.queue) == (text, text)
-    claimed = backend.claim(text)
+    assert (fetched.task, fetched.queue) == (task, queue)
+    claimed = backend.claim(queue)
     assert claimed is not None
-    assert (claimed.id, claimed.task, claimed.queue) == (stored.id, text, text)
+    assert (claimed.id, claimed.task, claimed.queue) == (stored.id, task, queue)
 
 
 # --- dead-letter listing and re-drive (D015) -----------------------------------------

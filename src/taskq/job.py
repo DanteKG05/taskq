@@ -99,7 +99,7 @@ class Job:
     def __post_init__(self) -> None:
         if not self.task:
             raise ValueError("task name must be non-empty")
-        # Text identifiers must be storable by every backend (DECISIONS.md D014, D038).
+        # Text every backend can store (D038); the module docstring says why.
         _require_storable_text(self.task, "task")
         _require_storable_text(self.queue, "queue")
         if self.max_attempts < 1:

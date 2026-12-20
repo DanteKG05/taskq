@@ -38,7 +38,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 
 | Module | Responsibility |
 |---|---|
-| `taskq.job` | `Job` model and status enum |
+| `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), so the in-memory backend accepts the same jobs ([D038](DECISIONS.md)) |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats`, `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
@@ -101,9 +101,6 @@ if stored.id != receipt.id:
 # put work that must always progress on its own queue.
 backend.enqueue(Job(task="send_password_reset", payload={"user": 7}, priority=10))
 backend.enqueue(Job(task="send_newsletter", payload={"issue": 12}, priority=-5))
-
-# `Job` refuses text Postgres cannot store (a NUL or a lone surrogate in `task`, `queue` or
-# `idempotency_key`) with a ValueError, so the in-memory backend accepts the same jobs.
 
 # Run jobs: register a handler per task name, then start a worker on a queue.
 from taskq import TaskRegistry, Worker
