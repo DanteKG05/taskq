@@ -176,6 +176,11 @@ def test_an_invalid_payload_exits_2(
         ["enqueue", "t", "--idempotency-key", ""],
         ["enqueue", "t", "--idempotency-key", "a\x00b"],
         ["enqueue", "t", "--idempotency-key", "k" * 256],
+        ["enqueue", "a\x00b"],
+        ["enqueue", "t", "--queue", "a\x00b"],
+        # What Python makes of undecodable command-line bytes (see below).
+        ["enqueue", "report-\udcff"],
+        ["enqueue", "t", "--queue", "\udcff"],
     ],
 )
 def test_values_a_job_rejects_exit_2(
@@ -218,8 +223,6 @@ def test_a_missing_database_url_exits_2(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["enqueue", "report-\udcff"],
-        ["enqueue", "t", "--queue", "\udcff"],
         ["dead", "--queue", "\udcff"],
         ["stats", "--queue", "\udcff"],
         ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
@@ -230,9 +233,9 @@ def test_a_missing_database_url_exits_2(
 def test_a_lone_surrogate_argument_exits_2(
     argv: list[str], cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # TODO(#38): remove with the CLI's handler once Job rejects these up front.
     # Python decodes undecodable command-line bytes this way, and psycopg cannot
-    # send the result.
+    # send the result. `enqueue` is refused earlier, by `Job` (D038); these commands
+    # pass the queue name straight to the backend, so the handler in `main` stays.
     code, out, err = run(capsys, *argv)
     assert (code, out) == (2, "")
     assert err == "error: arguments must be valid Unicode text\n"

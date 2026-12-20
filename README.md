@@ -102,6 +102,9 @@ if stored.id != receipt.id:
 backend.enqueue(Job(task="send_password_reset", payload={"user": 7}, priority=10))
 backend.enqueue(Job(task="send_newsletter", payload={"issue": 12}, priority=-5))
 
+# `Job` refuses text Postgres cannot store (a NUL or a lone surrogate in `task`, `queue` or
+# `idempotency_key`) with a ValueError, so the in-memory backend accepts the same jobs.
+
 # Run jobs: register a handler per task name, then start a worker on a queue.
 from taskq import TaskRegistry, Worker
 

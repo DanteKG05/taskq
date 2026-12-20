@@ -18,6 +18,10 @@ one, for as long as that job exists (D014).
 
 A job has an integer `priority` (default 0): within a queue, `claim` takes the
 highest-priority due job first (D020).
+
+`task`, `queue` and `idempotency_key` must be text that Postgres can store (no NUL,
+no lone surrogate), so the in-memory backend does not accept jobs that only fail
+once they reach Postgres (D014, D038).
 """
 
 from __future__ import annotations
@@ -95,6 +99,9 @@ class Job:
     def __post_init__(self) -> None:
         if not self.task:
             raise ValueError("task name must be non-empty")
+        # Text identifiers must be storable by every backend (DECISIONS.md D014, D038).
+        _require_storable_text(self.task, "task")
+        _require_storable_text(self.queue, "queue")
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
         # A naive datetime has no single meaning: Postgres would read it in the
