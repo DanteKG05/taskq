@@ -187,6 +187,29 @@ def test_values_a_job_rejects_exit_2(
 
 
 @pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["enqueue", "a\x00b"], "task must not contain NUL characters"),
+        (["enqueue", "t", "--queue", "a\x00b"], "queue must not contain NUL characters"),
+        # What Python makes of undecodable command-line bytes.
+        (["enqueue", "report-\udcff"], "task must be valid Unicode text"),
+        (["enqueue", "t", "--queue", "\udcff"], "queue must be valid Unicode text"),
+        (["enqueue", "t", "--idempotency-key", "\udcff"], "idempotency_key must be valid"),
+    ],
+)
+def test_enqueue_names_the_text_field_job_refuses(
+    argv: list[str], message: str, no_database_url: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`Job` refuses these (D038), before the database is looked at: no DATABASE_URL is set,
+    and the refusal still comes first. Without the check in `Job` the error would be
+    "DATABASE_URL is not set", or, with a database, the generic Unicode message of `main`."""
+    code, out, err = run(capsys, *argv)
+    assert (code, out) == (2, "")
+    assert err.startswith(f"error: {message}")
+    assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         ["enqueue", "t"],
@@ -218,8 +241,6 @@ def test_a_missing_database_url_exits_2(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["enqueue", "report-\udcff"],
-        ["enqueue", "t", "--queue", "\udcff"],
         ["dead", "--queue", "\udcff"],
         ["stats", "--queue", "\udcff"],
         ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
@@ -230,9 +251,9 @@ def test_a_missing_database_url_exits_2(
 def test_a_lone_surrogate_argument_exits_2(
     argv: list[str], cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # TODO(#38): remove with the CLI's handler once Job rejects these up front.
     # Python decodes undecodable command-line bytes this way, and psycopg cannot
-    # send the result.
+    # send the result. `enqueue` is refused earlier, by `Job` (D038); these commands
+    # pass the queue name straight to the backend, so the handler in `main` stays.
     code, out, err = run(capsys, *argv)
     assert (code, out) == (2, "")
     assert err == "error: arguments must be valid Unicode text\n"

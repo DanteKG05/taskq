@@ -815,6 +815,10 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
     "kwargs",
     [
         {"task": ""},
+        {"task": "a\x00b"},
+        {"task": "a\ud800b"},
+        {"task": "x", "queue": "a\x00b"},
+        {"task": "x", "queue": "a\udcffb"},
         {"task": "x", "max_attempts": 0},
         {"task": "x", "run_at": datetime(2030, 1, 1)},
         {"task": "x", "created_at": datetime(2030, 1, 1)},
@@ -830,6 +834,10 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
     ],
     ids=[
         "empty_task",
+        "nul_in_task",
+        "lone_surrogate_in_task",
+        "nul_in_queue",
+        "lone_surrogate_in_queue",
         "zero_max_attempts",
         "naive_run_at",
         "naive_created_at",
@@ -847,6 +855,44 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
 def test_job_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         Job(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("field", ["task", "queue", "idempotency_key"])
+@pytest.mark.parametrize("bad", ["a\x00b", "\x00", "a\ud800b", "\udcff"], ids=repr)
+def test_a_text_field_postgres_cannot_store_is_refused_by_name(field: str, bad: str) -> None:
+    """The message says which field, so a caller with several text arguments can tell."""
+    with pytest.raises(ValueError, match=field):
+        Job(**{"task": "t", field: bad})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tab\there",
+        "line\nbreak",
+        "caf\u00e9",
+        "\u65e5\u672c\u8a9e",
+        "rocket \U0001f680",
+        " ",
+        "\x01",
+        # The code points on either side of the surrogate block, and the last one.
+        "\ud7ff",
+        "\ue000",
+        "\U0010ffff",
+    ],
+    ids=repr,
+)
+def test_task_and_queue_names_that_are_storable_round_trip(backend: Backend, text: str) -> None:
+    """What `Job` accepts, every backend stores and returns unchanged."""
+    task, queue = f"task-{text}", f"queue-{text}"  # different values, so a swap would show
+    stored = backend.enqueue(Job(task=task, queue=queue))
+    assert (stored.task, stored.queue) == (task, queue)
+    fetched = backend.get(stored.id)
+    assert fetched is not None
+    assert (fetched.task, fetched.queue) == (task, queue)
+    claimed = backend.claim(queue)
+    assert claimed is not None
+    assert (claimed.id, claimed.task, claimed.queue) == (stored.id, task, queue)
 
 
 # --- dead-letter listing and re-drive (D015) -----------------------------------------

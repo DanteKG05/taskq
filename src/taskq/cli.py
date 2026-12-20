@@ -84,9 +84,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: database error: {_first_line(str(exc))}", file=sys.stderr)
         return 1
     except UnicodeEncodeError:
-        # TODO(#38): remove once Job rejects these up front.
         # A lone surrogate in an argument: Python decodes undecodable command-line
-        # bytes that way, and psycopg cannot send it.
+        # bytes that way, and psycopg cannot send it. `enqueue` never gets here (`Job`
+        # refuses it, D038); `dead`, `stats` and `rate-limit` pass the queue name on.
         print("error: arguments must be valid Unicode text", file=sys.stderr)
         return 2
 
