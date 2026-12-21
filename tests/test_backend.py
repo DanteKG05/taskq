@@ -1292,6 +1292,15 @@ def test_redrive_dead_can_be_limited_to_one_queue(backend: Backend) -> None:
         assert stored is not None and stored.status is JobStatus.QUEUED
 
 
+def test_redrive_dead_counts_the_limit_within_the_queue(backend: Backend) -> None:
+    _kill(backend, queue="a")
+    b = _kill(backend, queue="b")  # newer, in another queue
+
+    assert backend.redrive_dead("a", limit=1) == 1
+
+    assert [j.id for j in backend.list_dead()] == [b.id]
+
+
 def test_redrive_dead_makes_jobs_due_at_now_in_priority_then_creation_order(
     backend: Backend,
 ) -> None:

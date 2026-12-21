@@ -250,8 +250,8 @@ for dead in dead_jobs:  # after fixing the cause; the list is a snapshot
     except NotDeadError:
         pass  # someone else re-drove it since the list was read
 
-# Or in bulk, after an outage: re-drive up to `limit` dead jobs, newest first,
-# in one step, and get back how many. Try a few before doing the rest.
+# Or, instead of that loop, after an outage: re-drive up to `limit` dead jobs,
+# newest first, in one step, and get back how many. Try a few before the rest.
 count = backend.redrive_dead("default", limit=10)
 ```
 

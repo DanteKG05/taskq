@@ -186,8 +186,9 @@ class Backend(Protocol):
         otherwise, checked before anything changes). `now` defaults to the
         current time on the workers' clock.
 
-        Each dead job is re-driven by only one of several concurrent
-        `redrive_dead` and `redrive` calls. A backend may skip jobs it cannot
+        Each death is re-driven by only one of several concurrent
+        `redrive_dead` and `redrive` calls (a job that then runs and dies again
+        can be taken by another). A backend may skip jobs it cannot
         take without waiting (Postgres skips row-locked ones), so a result
         below `limit`, even 0, does not mean that no dead job is left
         (DECISIONS.md D039).
