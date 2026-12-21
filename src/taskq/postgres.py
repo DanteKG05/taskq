@@ -232,6 +232,27 @@ _REDRIVE = f"""
     RETURNING {_JOB_COLUMNS}
 """
 
+# redrive_dead (D039): _REDRIVE's change to up to `limit` dead jobs, in one
+# statement. The subquery picks them in list_dead's order and locks them; SKIP
+# LOCKED passes over rows another re-drive holds, so concurrent calls take
+# different jobs and never wait on each other. ARRAY(...) makes it an InitPlan,
+# which runs exactly once. `id IN (subquery)` can be planned as a join that
+# re-runs the LIMIT and, since each run sees past the rows already updated,
+# re-drives more than `limit` jobs (as with _CLAIM, D009).
+_REDRIVE_DEAD = """
+    UPDATE taskq_jobs
+    SET status = 'queued', attempts = 0, run_at = %(now)s, updated_at = now()
+    WHERE id = ANY(ARRAY(
+        SELECT id
+        FROM taskq_jobs
+        WHERE status = 'dead' AND (%(queue)s::text IS NULL OR queue = %(queue)s::text)
+        ORDER BY updated_at DESC, id
+        LIMIT %(limit)s
+        FOR UPDATE SKIP LOCKED
+    ))
+    RETURNING id, queue, task
+"""
+
 # stats (D029): one statement, so one snapshot, and a job that changes status
 # meanwhile is counted once. No index serves it (the partial indexes on status
 # hold only queued, running or dead rows), so it reads the whole table.
@@ -546,6 +567,26 @@ class PostgresBackend:
             extra={"job_id": str(job.id), "queue": job.queue, "task": job.task, "attempt": 0},
         )
         return job
+
+    def redrive_dead(
+        self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+    ) -> int:
+        """See `Backend.redrive_dead`. Committed before this returns.
+
+        One statement, so all the jobs it picks are re-driven or none is. Each
+        is logged at INFO, as `redrive` logs one.
+        """
+        _require_limit(limit)
+        now = _require_aware_now(now)
+        with self._connect() as conn:
+            params = {"queue": queue, "limit": limit, "now": now}
+            rows = conn.execute(_REDRIVE_DEAD, params).fetchall()
+        for job_id, job_queue, task in rows:
+            logger.info(
+                "re-drove dead job",
+                extra={"job_id": str(job_id), "queue": job_queue, "task": task, "attempt": 0},
+            )
+        return len(rows)
 
     def set_rate_limit(
         self, queue: str, limit: RateLimit | None, *, now: datetime | None = None

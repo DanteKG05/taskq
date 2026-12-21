@@ -1209,6 +1209,191 @@ def test_concurrent_redrive_and_claim_never_lose_or_double_a_job(backend: Backen
     assert sorted(claimed) == sorted(job.id for job in jobs)
 
 
+# --- bulk re-drive (D039) ------------------------------------------------------------
+
+
+def test_redrive_dead_requeues_each_job_as_redrive_does(backend: Backend) -> None:
+    dead = [
+        _kill(backend, task="a", payload={"n": 1}, priority=3, idempotency_key="k"),
+        _kill(backend, task="b"),
+    ]
+    t0 = datetime(2031, 1, 1, tzinfo=UTC)
+
+    assert backend.redrive_dead(now=t0) == 2
+
+    for job in dead:
+        expected = dataclasses.replace(job, status=JobStatus.QUEUED, attempts=0, run_at=t0)
+        assert backend.get(job.id) == expected
+    assert backend.list_dead() == []
+
+
+def test_redrive_dead_leaves_jobs_that_are_not_dead_alone(backend: Backend) -> None:
+    assert backend.redrive_dead() == 0
+    backend.enqueue(Job(task="done"))
+    done = _claim(backend)
+    backend.ack(done)
+    backend.enqueue(Job(task="running"))
+    running = _claim(backend)
+    queued = backend.enqueue(Job(task="queued", run_at=_FAR_FUTURE, attempts=1))
+    before = [backend.get(j.id) for j in (done, running, queued)]
+
+    assert backend.redrive_dead() == 0
+
+    assert [backend.get(j.id) for j in (done, running, queued)] == before
+
+
+def test_redrive_dead_takes_the_newest_up_to_the_limit(backend: Backend) -> None:
+    # `old` is created first but dies last, so it is the newest dead job.
+    old = backend.enqueue(Job(task="old", max_attempts=1))
+    claimed = _claim(backend)
+    first, second = _kill(backend, task="first"), _kill(backend, task="second")
+    backend.fail(claimed, "late")
+
+    assert backend.redrive_dead(limit=2) == 2
+
+    assert [j.id for j in backend.list_dead()] == [first.id]
+    assert backend.redrive_dead(limit=2) == 1
+    assert {j.id for j in (old, first, second)} == {_claim(backend).id for _ in range(3)}
+
+
+def test_redrive_dead_splits_a_reap_batch_by_id(backend: Backend) -> None:
+    t0 = _now()
+    ids = [backend.enqueue(Job(task=f"t{i}", max_attempts=1, run_at=t0)).id for i in range(5)]
+    for _ in ids:
+        _claim(backend, now=t0, visibility_timeout=timedelta(seconds=1))
+    assert backend.reap(now=t0 + timedelta(seconds=1)) == len(ids)
+
+    assert backend.redrive_dead(limit=2) == 2
+
+    assert [j.id for j in backend.list_dead()] == sorted(ids)[2:]
+
+
+def test_redrive_dead_defaults_to_100_jobs(backend: Backend) -> None:
+    for i in range(101):
+        backend.enqueue(Job(task=f"t{i}", status=JobStatus.DEAD))
+    assert backend.redrive_dead() == 100
+    assert backend.redrive_dead() == 1
+
+
+def test_redrive_dead_can_be_limited_to_one_queue(backend: Backend) -> None:
+    a = _kill(backend, queue="a")
+    b = _kill(backend, queue="b")
+    unnamed = backend.enqueue(Job(task="t", queue="", status=JobStatus.DEAD))
+
+    assert backend.redrive_dead("other") == 0
+    # The empty string names a queue; only None means every queue.
+    assert backend.redrive_dead("") == 1
+    assert backend.redrive_dead("a") == 1
+
+    assert [j.id for j in backend.list_dead()] == [b.id]
+    assert backend.redrive_dead(None) == 1
+    for job in (a, b, unnamed):
+        stored = backend.get(job.id)
+        assert stored is not None and stored.status is JobStatus.QUEUED
+
+
+def test_redrive_dead_makes_jobs_due_at_now_in_priority_then_creation_order(
+    backend: Backend,
+) -> None:
+    created = datetime(2030, 1, 1, tzinfo=UTC)
+    for task, priority, age in (("newer", 0, 1), ("urgent", 1, 0), ("older", 0, 2)):
+        backend.enqueue(
+            Job(
+                task=task,
+                priority=priority,
+                status=JobStatus.DEAD,
+                created_at=created - timedelta(hours=age),
+            )
+        )
+    t0 = datetime(2031, 1, 1, tzinfo=UTC)
+    assert backend.redrive_dead(now=t0) == 3
+
+    assert backend.claim(now=t0 - timedelta(microseconds=1)) is None
+    assert [_claim(backend, now=t0).task for _ in range(3)] == ["urgent", "older", "newer"]
+
+
+def test_redrive_dead_defaults_to_the_current_time(backend: Backend) -> None:
+    job = _kill(backend)
+    before = _now()
+    assert backend.redrive_dead() == 1
+    claimed = _claim(backend)
+    assert claimed.id == job.id
+    assert before <= claimed.run_at <= _now()
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_redrive_dead_rejects_a_limit_below_one(backend: Backend, limit: int) -> None:
+    job = _kill(backend)
+    with pytest.raises(ValueError, match="limit"):
+        backend.redrive_dead(limit=limit)
+    assert backend.get(job.id) == job
+
+
+def test_redrive_dead_rejects_a_naive_now_and_changes_nothing(backend: Backend) -> None:
+    # Checked before looking for jobs, so it applies with nothing to re-drive too.
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.redrive_dead(now=datetime(2031, 1, 1))
+    job = _kill(backend)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.redrive_dead(now=datetime(2031, 1, 1))
+    assert backend.get(job.id) == job
+
+
+@pytest.mark.parametrize("single_redrivers", [0, 2], ids=["bulk_only", "with_single_redrives"])
+def test_concurrent_redrives_in_bulk_redrive_each_job_exactly_once(
+    backend: Backend, single_redrivers: int
+) -> None:
+    # Bulk callers, and in one case callers of `redrive`, all work on the same
+    # dead jobs. If two of them re-drove one job, the successes would add up to
+    # more than the number of jobs.
+    n, n_bulk, limit = 120, 4, 7
+    jobs = [_kill(backend, task=f"t{i}") for i in range(n)]
+    counts: list[int] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    start = threading.Barrier(n_bulk + single_redrivers, timeout=30)
+
+    def bulk() -> None:
+        try:
+            start.wait()
+            while count := backend.redrive_dead(limit=limit):
+                with lock:
+                    counts.append(count)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    def single() -> None:
+        try:
+            start.wait()
+            for job in jobs:  # oldest first, from the other end than the bulk callers
+                try:
+                    backend.redrive(job.id)
+                except NotDeadError:
+                    continue
+                with lock:
+                    counts.append(1)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    targets = [bulk] * n_bulk + [single] * single_redrivers
+    threads = [threading.Thread(target=target) for target in targets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if failures:
+        raise failures[0]
+    assert sum(counts) == n
+    assert max(counts) <= limit
+    for job in jobs:
+        stored = backend.get(job.id)
+        assert stored is not None
+        assert (stored.status, stored.attempts) == (JobStatus.QUEUED, 0)
+
+
 # --- queue statistics (D029) ---------------------------------------------------------
 
 
