@@ -37,7 +37,14 @@ from psycopg.pq import TransactionStatus
 
 from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, RateLimit, postgres
 from taskq.backend import CLAIM_EXPIRED_ERROR
-from taskq.postgres import _CLAIM, _LIST_DEAD, _OLDEST_DUE, _REAP, _claim_limited
+from taskq.postgres import (
+    _CLAIM,
+    _LIST_DEAD,
+    _OLDEST_DUE,
+    _REAP,
+    _REDRIVE_DEAD,
+    _claim_limited,
+)
 
 
 class Boom(Exception):
@@ -647,6 +654,112 @@ def test_redrive_is_logged_with_the_job_fields(
     [record] = [r for r in caplog.records if r.message.startswith("re-drove")]
     assert (record.job_id, record.queue, record.task) == (str(job.id), "q", "t")  # type: ignore[attr-defined]
     assert record.attempt == 0  # type: ignore[attr-defined]
+
+
+# --- bulk re-drive (D039) --------------------------------------------------------
+
+
+def _dead_jobs(backend: PostgresBackend, n: int) -> list[Job]:
+    """`n` DEAD jobs, oldest first."""
+    return [backend.enqueue(Job(task=f"t{i}", status=JobStatus.DEAD)) for i in range(n)]
+
+
+def test_redrive_dead_skips_a_locked_job_and_takes_the_next_one(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    newest = _dead_jobs(postgres_backend, 3)[-1]
+    impatient = PostgresBackend(_with_options(jobs_conninfo, "-c lock_timeout=2s"))
+
+    with psycopg.connect(jobs_conninfo) as other:
+        other.execute("SELECT 1 FROM taskq_jobs WHERE id = %s FOR UPDATE", (newest.id,))
+        assert impatient.redrive_dead(limit=2) == 2
+        assert [j.id for j in impatient.list_dead()] == [newest.id]
+        # 0 although a dead job is left: it is locked.
+        assert impatient.redrive_dead() == 0
+        other.rollback()
+
+    assert impatient.redrive_dead() == 1
+
+
+def test_redrive_dead_does_not_wait_for_or_repeat_an_uncommitted_bulk_redrive(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    _dead_jobs(postgres_backend, 5)
+    impatient = PostgresBackend(_with_options(jobs_conninfo, "-c lock_timeout=2s"))
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+
+    with psycopg.connect(jobs_conninfo) as other:
+        first = other.execute(_REDRIVE_DEAD, {"queue": None, "limit": 2, "now": t0}).fetchall()
+        assert len(first) == 2
+        # The other call's two jobs still look dead from here.
+        assert len(impatient.list_dead()) == 5
+        assert impatient.redrive_dead() == 3
+        other.commit()
+
+    assert impatient.list_dead() == []
+
+
+def test_redrive_dead_keeps_to_the_limit_under_a_nested_loop_plan(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    # With `id IN (SELECT ... LIMIT ...)`, a nested loop may run the subquery
+    # again for each row it scans, and each run picks among the jobs not yet
+    # updated, so more than `limit` are re-driven. These settings steer the
+    # planner to such a plan. The rows are stored newest first, so the scan
+    # meets them in the order they are picked: the worst case, in which every
+    # row matches. (Stored oldest first, the fault would not show.)
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO taskq_jobs (task, status, updated_at)"
+            " SELECT 't', 'dead', timestamptz '2030-01-01' - i * interval '1 second'"
+            " FROM generate_series(1, 50) AS i"
+        )
+    off = ("hashjoin", "mergejoin", "hashagg", "sort", "material")
+    nested = PostgresBackend(
+        _with_options(jobs_conninfo, " ".join(f"-c enable_{name}=off" for name in off))
+    )
+
+    assert nested.redrive_dead(limit=10) == 10
+    assert len(nested.list_dead()) == 40
+
+
+@pytest.mark.usefixtures("postgres_backend")  # empties taskq_jobs afterwards
+@pytest.mark.parametrize("queue", [None, "default"], ids=["all_queues", "one_queue"])
+def test_redrive_dead_picks_its_jobs_off_the_dead_index_without_sorting(
+    jobs_conninfo: str, queue: str | None
+) -> None:
+    params = {"queue": queue, "limit": 100, "now": datetime(2030, 1, 1, tzinfo=UTC)}
+    nodes = _explain(jobs_conninfo, _REDRIVE_DEAD, params)
+    node_types = [n["Node Type"] for n in nodes]
+    assert "Sort" not in node_types and "Incremental Sort" not in node_types, node_types
+    assert any(n.get("Index Name") == "taskq_jobs_dead_idx" for n in nodes), nodes
+
+
+def test_redrive_dead_sets_updated_at(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    _dead_jobs(postgres_backend, 2)
+    long_ago = datetime(2000, 1, 1, tzinfo=UTC)
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        conn.execute("UPDATE taskq_jobs SET updated_at = %s", (long_ago,))
+        postgres_backend.redrive_dead()
+        rows = conn.execute("SELECT updated_at FROM taskq_jobs").fetchall()
+    assert len(rows) == 2 and all(row[0] > long_ago for row in rows)
+
+
+def test_redrive_dead_logs_each_job(
+    postgres_backend: PostgresBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    jobs = [
+        postgres_backend.enqueue(Job(task=f"t{i}", queue="q", status=JobStatus.DEAD))
+        for i in range(2)
+    ]
+    with caplog.at_level(logging.INFO, logger="taskq.postgres"):
+        assert postgres_backend.redrive_dead() == 2
+    records = [r for r in caplog.records if r.message.startswith("re-drove")]
+    fields = {(r.job_id, r.queue, r.task, r.attempt) for r in records}  # type: ignore[attr-defined]
+    assert len(records) == 2
+    assert fields == {(str(job.id), "q", job.task, 0) for job in jobs}
 
 
 def test_stats_count_only_committed_jobs(

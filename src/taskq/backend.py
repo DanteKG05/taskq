@@ -171,6 +171,30 @@ class Backend(Protocol):
         """
         ...
 
+    def redrive_dead(
+        self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+    ) -> int:
+        """Re-drive up to `limit` DEAD jobs, newest first; return how many were re-driven.
+
+        Each gets what `redrive` does to one job: QUEUED, `attempts` 0, `run_at`
+        `now`, with `last_error` and everything else kept. With `queue`, only
+        that queue's jobs; without, every queue's. The jobs picked are the
+        first `limit` of `list_dead`'s order. Sharing one `run_at`, they are
+        claimed by priority and then by when they were created (D020).
+
+        `limit` must be at least 1 and `now` timezone-aware (ValueError
+        otherwise, checked before anything changes). `now` defaults to the
+        current time on the workers' clock.
+
+        Each death is re-driven by only one of several concurrent
+        `redrive_dead` and `redrive` calls (a job that then runs and dies again
+        can be taken by another). A backend may skip jobs it cannot
+        take without waiting (Postgres skips row-locked ones), so a result
+        below `limit`, even 0, does not mean that no dead job is left
+        (DECISIONS.md D039).
+        """
+        ...
+
     def set_rate_limit(
         self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
     ) -> None:
@@ -273,6 +297,13 @@ def _end_failed_attempt(job: Job, error: str) -> None:
     job.last_error = error
     dead = job.attempts >= job.max_attempts
     _release_claim(job, JobStatus.DEAD if dead else JobStatus.QUEUED)
+
+
+def _reset_dead_job(job: Job, now: datetime) -> None:
+    """What a re-drive does to a DEAD job (D015)."""
+    job.status = JobStatus.QUEUED
+    job.attempts = 0
+    job.run_at = now
 
 
 @dataclasses.dataclass
@@ -385,13 +416,7 @@ class InMemoryBackend:
     def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
         _require_limit(limit)
         with self._lock:
-            dead = [
-                j
-                for j in self._jobs.values()
-                if j.status is JobStatus.DEAD and (queue is None or j.queue == queue)
-            ]
-            dead.sort(key=lambda j: (-self._changed[j.id], j.id))
-            return [dataclasses.replace(j) for j in dead[:limit]]
+            return [dataclasses.replace(j) for j in self._newest_dead(queue, limit)]
 
     def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
         now = _require_aware_now(now)
@@ -401,11 +426,21 @@ class InMemoryBackend:
                 raise KeyError(f"unknown job {job_id}")
             if stored.status is not JobStatus.DEAD:
                 raise NotDeadError(f"job {job_id} is not dead (status is {stored.status})")
-            stored.status = JobStatus.QUEUED
-            stored.attempts = 0
-            stored.run_at = now
+            _reset_dead_job(stored, now)
             self._touch(stored)
             return dataclasses.replace(stored)
+
+    def redrive_dead(
+        self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+    ) -> int:
+        _require_limit(limit)
+        now = _require_aware_now(now)
+        with self._lock:
+            jobs = self._newest_dead(queue, limit)
+            for job in jobs:
+                _reset_dead_job(job, now)
+            self._touch(*jobs)
+            return len(jobs)
 
     def set_rate_limit(
         self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
@@ -455,6 +490,16 @@ class InMemoryBackend:
         with self._lock:
             job = self._jobs.get(job_id)
             return None if job is None else dataclasses.replace(job)
+
+    def _newest_dead(self, queue: str | None, limit: int) -> list[Job]:
+        """The stored DEAD jobs in `list_dead`'s order. Hold the lock."""
+        dead = [
+            j
+            for j in self._jobs.values()
+            if j.status is JobStatus.DEAD and (queue is None or j.queue == queue)
+        ]
+        dead.sort(key=lambda j: (-self._changed[j.id], j.id))
+        return dead[:limit]
 
     def _touch(self, *jobs: Job) -> None:
         """Record that `jobs` changed, all at the same instant. Hold the lock."""
