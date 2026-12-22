@@ -39,6 +39,7 @@ from taskq.backend import (
     CLAIM_EXPIRED_ERROR,
     DEFAULT_VISIBILITY_TIMEOUT,
     ClaimLostError,
+    ClaimResult,
     NotDeadError,
     _claim_expiry,
     _due_age,
@@ -46,7 +47,7 @@ from taskq.backend import (
     _stats_from_counts,
 )
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
-from taskq.ratelimit import RateLimit, advance, change_limit, refill, try_take
+from taskq.ratelimit import RateLimit, advance, change_limit, refill, token_due_at, try_take
 
 if TYPE_CHECKING:
     from taskq.backend import Backend
@@ -444,6 +445,20 @@ class PostgresBackend:
           that queue take turns (D026). A limit set or cleared while a claim is
           running applies from the next claim.
         """
+        return self.claim_or_next_token(queue, now, visibility_timeout=visibility_timeout).job
+
+    def claim_or_next_token(
+        self,
+        queue: str = "default",
+        now: datetime | None = None,
+        *,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> ClaimResult:
+        """See `Backend.claim_or_next_token`; `claim` has the Postgres specifics.
+
+        The next token's time comes out of the transaction that refused the
+        claim, so it costs no further query (D028).
+        """
         now = _require_aware_now(now)
         params = {
             "queue": queue,
@@ -453,11 +468,11 @@ class PostgresBackend:
         }
         with self._connect() as conn:
             if conn.execute(_HAS_LIMIT, (queue,)).fetchone() is None:
-                row = _run_claim(conn, params)
+                row, next_token_at = _run_claim(conn, params), None
             else:
-                row = _claim_limited(conn, params)
+                row, next_token_at = _claim_limited(conn, params)
         if row is None:
-            return None
+            return ClaimResult(next_token_at=next_token_at)
         job = _job_from_row(row)
         logger.debug(
             "claimed job",
@@ -468,7 +483,7 @@ class PostgresBackend:
                 "attempt": job.attempts,
             },
         )
-        return job
+        return ClaimResult(job=job)
 
     def ack(self, job: Job) -> None:
         """See `Backend.ack`. Committed before this returns."""
@@ -669,8 +684,13 @@ def _log_redrive(job_id: uuid.UUID, queue: str, task: str) -> None:
     )
 
 
-def _claim_limited(conn: psycopg.Connection[Any], params: dict[str, Any]) -> dict[str, Any] | None:
+def _claim_limited(
+    conn: psycopg.Connection[Any], params: dict[str, Any]
+) -> tuple[dict[str, Any] | None, datetime | None]:
     """Claim from a rate-limited queue: a token and a job together, or neither (D026).
+
+    Returns the job's row (or None) and, if the bucket refused, when it will next
+    hold a token (D028).
 
     The bucket row is locked first and stays locked until the transaction ends,
     so concurrent claims on the queue spend tokens one at a time. The token is
@@ -683,18 +703,23 @@ def _claim_limited(conn: psycopg.Connection[Any], params: dict[str, Any]) -> dic
         bucket = conn.execute(_LOCK_BUCKET, (queue,)).fetchone()
         if bucket is None:
             # The limit was cleared since the caller looked: claim without one.
-            return _run_claim(conn, params)
+            return _run_claim(conn, params), None
         rate, burst, tokens, last = bucket
         limit = RateLimit(rate=rate, burst=burst)
-        granted, tokens = try_take(refill(tokens, last, now, limit), limit)
+        granted, left = try_take(refill(tokens, last, now, limit), limit)
         if not granted:
-            logger.debug("queue is rate limited", extra={"queue": queue})
-            return None
+            # From the stored state, which is what the next claim will refill.
+            due_at = token_due_at(tokens, last, limit)
+            logger.debug(
+                "queue is rate limited",
+                extra={"queue": queue, "next_token_at": due_at.isoformat()},
+            )
+            return None, due_at
         row = _run_claim(conn, params)
         if row is not None:
-            stored = {"queue": queue, "tokens": tokens, "last": advance(last, now)}
+            stored = {"queue": queue, "tokens": left, "last": advance(last, now)}
             conn.execute(_STORE_TOKENS, stored)
-        return row
+        return row, None
 
 
 def _run_claim(conn: psycopg.Connection[Any], params: dict[str, Any]) -> dict[str, Any] | None:

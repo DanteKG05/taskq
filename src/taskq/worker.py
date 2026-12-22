@@ -11,6 +11,10 @@ handler its `TaskRegistry` has for the job's task name:
   delay: the task's own `Backoff` from the registry, else the worker's default
   (DECISIONS.md D018).
 
+When nothing was claimed the loop waits `idle_wait`. When a rate limit refused,
+it waits for the next token instead if that is sooner, taking turns with the
+other workers of its pool (DECISIONS.md D028).
+
 Handler exceptions never escape the loop. Errors from the backend itself
 (e.g. the database is unreachable) do, so a misconfigured worker stops
 instead of spinning; the one exception is a job whose claim was lost while it
@@ -34,7 +38,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError, ClaimResult
 from taskq.job import Job, JobStatus
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
@@ -128,7 +132,19 @@ class Worker:
     is available *right now*, not that the queue is empty (on Postgres, due
     jobs row-locked by another session are skipped, D009). After a job is
     processed the next claim happens at once, so a backlog drains without
-    waiting.
+    waiting. On a rate-limited queue whose bucket is empty, the worker waits
+    only until the next token arrives if that is sooner than `idle_wait`, so it
+    can follow the limit without a small `idle_wait`. It never sleeps longer
+    than `idle_wait`, so a limit that is raised or cleared is noticed (D028).
+
+    `token_turn` is a lock shared by workers that should take turns doing that
+    waiting: only its holder sleeps until the token and claims it, and it lets
+    go before running the handler. Without it every refused worker wakes for the
+    same token and all but one are refused again. `WorkerPool` gives its workers
+    one; a worker on its own needs none. Share a lock only between workers of
+    one queue: the holder waits for that queue's token. A worker waiting for the
+    lock looks at `stop()` every `min(idle_wait, 0.5)` seconds, so a stopped
+    worker can take up to that long to leave.
 
     `visibility_timeout` is how long each claim lasts before `reap()` may take
     the job back (D013); it must exceed the longest normal handler run time.
@@ -138,10 +154,11 @@ class Worker:
     has no handler. `rng` draws the jitter; pass a seeded `random.Random` for
     reproducible delays (the default is the `random` module's shared generator).
 
-    `clock` supplies the `now` passed to `claim` (which jobs are due) and the
-    base of every retry delay, and `wait` performs the idle wait. Both are
-    injectable so tests are deterministic; by default `wait` waits on the
-    worker's stop event, so `stop()` ends an idle wait immediately.
+    `clock` supplies the `now` of every claim (which jobs are due), the base of
+    every retry delay and the time left until a rate limit's next token, and
+    `wait` performs the waits. Both are injectable so tests are deterministic;
+    by default `wait` waits on the worker's stop event, so `stop()` ends a wait
+    immediately.
 
     `observer` is called once per finished attempt, after the ack or fail and
     the log record, on the thread running the job, so a slow one delays the next
@@ -162,6 +179,7 @@ class Worker:
         rng: random.Random | None = None,
         clock: Callable[[], datetime] = _utc_now,
         wait: Callable[[float], object] | None = None,
+        token_turn: threading.Lock | None = None,
         observer: AttemptObserver | None = None,
     ) -> None:
         if inspect.iscoroutinefunction(observer):
@@ -181,6 +199,7 @@ class Worker:
         self._clock = clock
         self._stopping = threading.Event()
         self._wait = wait if wait is not None else self._stopping.wait
+        self._token_turn = token_turn if token_turn is not None else threading.Lock()
         self._observer = observer
 
     def stop(self) -> None:
@@ -195,7 +214,12 @@ class Worker:
         """Claim and run jobs until `stop()` is called."""
         logger.info("worker started", extra={"queue": self.queue})
         while not self._stopping.is_set():
-            if not self.run_once():
+            claim = self._claim()
+            if claim.next_token_at is not None:
+                claim = self._claim_in_turn(claim.next_token_at)
+            if claim.job is not None:
+                self._execute(claim.job)
+            elif claim.next_token_at is None:
                 self._wait(self.idle_wait)
         logger.info("worker stopped", extra={"queue": self.queue})
 
@@ -203,6 +227,42 @@ class Worker:
         """The task's own retry policy, else the worker's default (also for unknown tasks)."""
         policy = self.registry.backoff_for(job.task)
         return policy if policy is not None else self.backoff
+
+    def _claim(self) -> ClaimResult:
+        return self.backend.claim_or_next_token(
+            self.queue, now=self._clock(), visibility_timeout=self.visibility_timeout
+        )
+
+    def _claim_in_turn(self, next_token_at: datetime) -> ClaimResult:
+        """Hold `token_turn` and claim at each next token until the limit stops refusing.
+
+        Returns that claim: a job to run, nothing due, or, if the worker was
+        stopped first, the last refusal.
+        """
+        claim = ClaimResult(next_token_at=next_token_at)
+        queued = not self._token_turn.acquire(blocking=False)
+        if queued:
+            # In slices, so that stop() is noticed while another worker has the turn.
+            while not self._token_turn.acquire(timeout=min(self.idle_wait, 0.5)):
+                if self._stopping.is_set():
+                    return claim
+        try:
+            if queued and not self._stopping.is_set():
+                claim = self._claim()  # the refusal from before queueing is stale
+            while claim.next_token_at is not None and not self._stopping.is_set():
+                self._wait(self._until(claim.next_token_at))
+                if not self._stopping.is_set():
+                    claim = self._claim()
+        finally:
+            self._token_turn.release()
+        return claim
+
+    def _until(self, next_token_at: datetime) -> float:
+        """Seconds to sleep before claiming a token due at `next_token_at` (UTC)."""
+        # The clock is read again, as the claim itself took some of the time. It
+        # is converted to UTC so a DST change cannot skew the difference.
+        until_token = (next_token_at - self._clock().astimezone(UTC)).total_seconds()
+        return min(max(until_token, 0.0), self.idle_wait)
 
     def run_once(self) -> bool:
         """Claim one due job and run it to completion. Returns False if none was claimed.
@@ -217,12 +277,14 @@ class Worker:
         for a job that no longer exists, propagates. `BaseException`s that are not `Exception`s
         (KeyboardInterrupt, SystemExit) propagate and leave the job RUNNING.
         """
-        job = self.backend.claim(
-            self.queue, now=self._clock(), visibility_timeout=self.visibility_timeout
-        )
+        job = self._claim().job
         if job is None:
             return False
+        self._execute(job)
+        return True
 
+    def _execute(self, job: Job) -> None:
+        """Run a claimed job's handler, then ack or fail it."""
         handler = self.registry.get(job.task)
         exc: Exception | None = None
         error: str | None = None
@@ -293,7 +355,6 @@ class Worker:
             extra=extra,
         )
         self._observe(attempt)
-        return True
 
     def _observe(self, attempt: AttemptResult) -> None:
         if self._observer is None:

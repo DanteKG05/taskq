@@ -10,7 +10,8 @@ values and the functions compute the next ones.
     granted, tokens = try_take(tokens, limit)    # spend one token if there is one
     last = advance(last, now)                    # store this, never an earlier time
 
-`change_limit` gives the state to keep when a queue's limit is replaced.
+`change_limit` gives the state to keep when a queue's limit is replaced, and
+`token_due_at` says when a bucket that refused will next hold a token (D028).
 `rate_limit_to_dict` is the JSON shape the command line and the admin API print (D027).
 
 Everything here is pure. Time is passed in, never read, and must be timezone-aware
@@ -18,14 +19,15 @@ Everything here is pure. Time is passed in, never read, and must be timezone-awa
 readings. Python subtracts and compares two datetimes that share one `tzinfo` (what
 psycopg returns for `timestamptz`) as naive values, which is an hour off across a DST
 change. Nothing here touches a backend: the backends keep the state and call these
-functions from `claim` and `set_rate_limit` (D026).
+functions from `claim_or_next_token` (which `claim` goes through) and
+`set_rate_limit` (D026, D028).
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from taskq.job import _require_aware
@@ -124,6 +126,33 @@ def try_take(tokens: float, limit: RateLimit) -> tuple[bool, float]:
     if held >= 1.0:
         return True, held - 1.0
     return False, held
+
+
+def token_due_at(tokens: float, last: datetime, limit: RateLimit) -> datetime:
+    """The earliest instant at which the bucket `(tokens, last)` holds a whole token.
+
+    This is the first time `try_take(refill(tokens, last, t, limit), limit)`
+    grants, rounded up to a microsecond, so a claim made at the returned instant
+    is not refused over float rounding. A bucket that already holds a token
+    returns `last`. A rate so low that the token would arrive after the year 9999
+    returns the last instant a datetime can hold. The result is in UTC.
+    """
+    _require_aware(last, "last")
+    _require_tokens(tokens)
+    start = last.astimezone(UTC)
+    if tokens >= 1.0:
+        return start
+    try:
+        due = start + timedelta(seconds=(1.0 - tokens) / limit.rate)
+        # The division and the multiplication in `refill` each round, so `due`
+        # can fall just short. Step forward, doubling, until `refill` agrees.
+        step = timedelta(microseconds=1)
+        while refill(tokens, start, due, limit) < 1.0:
+            due += step
+            step *= 2
+    except OverflowError:  # the wait is longer than a timedelta or a datetime can hold
+        return datetime.max.replace(tzinfo=UTC)
+    return due
 
 
 def change_limit(

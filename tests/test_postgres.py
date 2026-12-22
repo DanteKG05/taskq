@@ -883,8 +883,9 @@ def test_a_limit_cleared_after_the_claim_looked_is_claimed_without_one(
     job = postgres_backend.enqueue(Job(task="t", run_at=RL_T0))
     params = {"queue": "default", "now": RL_T0, "claim_id": uuid.uuid4(), "locked_until": RL_T0}
     with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
-        row = _claim_limited(conn, params)
+        row, next_token_at = _claim_limited(conn, params)
     assert row is not None and row["id"] == job.id
+    assert next_token_at is None
 
 
 def test_set_rate_limit_waits_for_a_claim_on_the_queue_and_then_settles_against_it(
@@ -932,3 +933,18 @@ def test_a_claim_that_finds_no_limit_row_does_not_touch_the_bucket(
     assert postgres_backend.claim(now=RL_T0) is not None
     assert postgres_backend.claim(now=RL_T0) is not None  # no bucket to run dry
     assert _bucket(jobs_conninfo, "default") == before
+
+
+def test_a_refused_claim_logs_when_the_next_token_arrives(
+    postgres_backend: PostgresBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    postgres_backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    postgres_backend.enqueue(Job(task="t", run_at=RL_T0))
+    assert postgres_backend.claim(now=RL_T0) is not None
+    caplog.set_level(logging.DEBUG, logger="taskq.postgres")
+
+    assert postgres_backend.claim(now=RL_T0) is None
+
+    [record] = [r for r in caplog.records if r.getMessage() == "queue is rate limited"]
+    assert record.__dict__["queue"] == "default"
+    assert record.__dict__["next_token_at"] == (RL_T0 + timedelta(seconds=1)).isoformat()

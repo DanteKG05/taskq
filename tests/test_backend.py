@@ -15,7 +15,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from taskq import Backend, Backoff, ClaimLostError, Job, JobStatus, NotDeadError, RateLimit
+from taskq import (
+    Backend,
+    Backoff,
+    ClaimLostError,
+    ClaimResult,
+    Job,
+    JobStatus,
+    NotDeadError,
+    RateLimit,
+)
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, MAX_PRIORITY, MIN_PRIORITY, _now
 
@@ -1957,6 +1966,65 @@ def test_changing_and_clearing_a_limit_while_workers_claim_loses_nothing(backend
         raise failures[0]
     assert not any(t.is_alive() for t in threads)
     assert len(claimed) == len(set(claimed))
+
+
+# --- claim_or_next_token (D028) -----------------------------------------------
+
+
+def test_claim_or_next_token_reports_nothing_extra_without_a_limit(backend: Backend) -> None:
+    assert backend.claim_or_next_token(now=RL_T0) == ClaimResult()
+    [job] = _enqueue_due(backend, 1)
+
+    result = backend.claim_or_next_token(now=RL_T0, visibility_timeout=timedelta(seconds=7))
+
+    assert result.job is not None and result.job.id == job.id
+    assert result.job.status is JobStatus.RUNNING
+    assert result.job.locked_until == _after(7)
+    assert result.next_token_at is None
+
+
+def test_claim_or_next_token_says_when_the_refused_claim_can_succeed(backend: Backend) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=10, burst=1), now=RL_T0)
+    jobs = _enqueue_due(backend, 2)
+    first = backend.claim_or_next_token(now=RL_T0)
+    assert first.job is not None and first.next_token_at is None
+
+    refused = backend.claim_or_next_token(now=_after(0.04))
+
+    assert refused == ClaimResult(next_token_at=_after(0.1))
+    assert backend.claim_or_next_token(now=_after(0.1) - timedelta(microseconds=1)) == refused
+    second = backend.claim_or_next_token(now=_after(0.1))
+    assert second.job is not None
+    assert {first.job.id, second.job.id} == {job.id for job in jobs}
+
+
+def test_claim_or_next_token_reports_an_empty_bucket_even_with_nothing_due(
+    backend: Backend,
+) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=RL_T0)
+    _enqueue_due(backend, 1)
+    assert backend.claim_or_next_token(now=RL_T0).job is not None
+
+    assert backend.claim_or_next_token(now=RL_T0) == ClaimResult(next_token_at=_after(1))
+    # With a token back in the bucket, an empty queue is only empty.
+    assert backend.claim_or_next_token(now=_after(1)) == ClaimResult()
+
+
+def test_the_next_token_counts_from_the_buckets_time_when_the_callers_clock_is_behind(
+    backend: Backend,
+) -> None:
+    backend.set_rate_limit("default", RateLimit(rate=1, burst=1), now=_after(100))
+    _enqueue_due(backend, 2)
+    assert backend.claim_or_next_token(now=_after(100)).job is not None
+
+    assert backend.claim_or_next_token(now=RL_T0) == ClaimResult(next_token_at=_after(101))
+
+
+def test_claim_or_next_token_rejects_what_claim_rejects(backend: Backend) -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.claim_or_next_token(now=datetime(2030, 1, 1))
+    with pytest.raises(ValueError, match="visibility_timeout"):
+        backend.claim_or_next_token(visibility_timeout=timedelta(0))
 
 
 # --- oldest_due_age ------------------------------------------------------------
