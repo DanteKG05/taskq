@@ -141,7 +141,10 @@ class Worker:
     waiting: only its holder sleeps until the token and claims it, and it lets
     go before running the handler. Without it every refused worker wakes for the
     same token and all but one are refused again. `WorkerPool` gives its workers
-    one; a worker on its own needs none.
+    one; a worker on its own needs none. Share a lock only between workers of
+    one queue: the holder waits for that queue's token. A worker waiting for the
+    lock looks at `stop()` every `min(idle_wait, 0.5)` seconds, so a stopped
+    worker can take up to that long to leave.
 
     `visibility_timeout` is how long each claim lasts before `reap()` may take
     the job back (D013); it must exceed the longest normal handler run time.

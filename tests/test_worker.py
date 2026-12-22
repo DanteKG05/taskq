@@ -12,7 +12,7 @@ import random
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -1043,6 +1043,40 @@ def test_workers_queued_for_the_turn_claim_afresh_when_the_limit_is_lifted(
         thread.join(10)
         assert not thread.is_alive()
     assert waits_when_all_started == [0.5]
+
+
+def test_the_turn_is_released_when_a_claim_raises_while_holding_it() -> None:
+    backend = InMemoryBackend()
+    backend.set_rate_limit("default", RateLimit(rate=0.001, burst=1), now=_T0)
+    backend.enqueue(Job(task="t", run_at=_T0))
+    assert backend.claim(now=_T0) is not None  # the bucket is now empty
+    claims = 0
+
+    class _FailsOnTheSecondClaim:
+        def __getattr__(self, name: str) -> object:
+            return getattr(backend, name)
+
+        def claim_or_next_token(self, *args: Any, **kwargs: Any) -> ClaimResult:
+            nonlocal claims
+            claims += 1
+            if claims == 2:  # the claim made once the worker holds the turn
+                raise RuntimeError("database went away")
+            return backend.claim_or_next_token(*args, **kwargs)
+
+    turn = threading.Lock()
+    worker = Worker(
+        cast(Backend, _FailsOnTheSecondClaim()),
+        TaskRegistry(),
+        clock=lambda: _T0,
+        wait=lambda seconds: None,
+        token_turn=turn,
+    )
+
+    with pytest.raises(RuntimeError, match="database went away"):
+        worker.run()
+
+    assert claims == 2
+    assert turn.acquire(blocking=False)  # not left locked for the next worker
 
 
 def test_stop_ends_a_wait_for_a_turn_that_another_worker_holds() -> None:

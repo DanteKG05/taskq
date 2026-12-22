@@ -304,7 +304,7 @@ While the bucket is empty, `claim` returns `None` for that queue even though job
 - Every claim costs one token, including the claim of a retried job and of a job whose first run was lost to an expired claim. Priorities still decide which due job goes first.
 - A token is spent only when a job is returned, so polling an empty queue costs nothing.
 - A `Worker` or `WorkerPool` waits for the next token when that is sooner than `idle_wait`, so it follows a limit at the default settings (measured up to 50 jobs a second on a local Postgres; far above that, the cost of each claim bounds throughput). It never sleeps longer than `idle_wait`, so it notices a raised or lifted limit.
-- Claims on a limited queue take turns (the bucket is one database row). The workers of a pool also take turns waiting for the next token, so more workers do not mean more refused claims; separate processes each ask on their own ([D028](DECISIONS.md)).
+- Claims on a limited queue take turns (the bucket is one database row). The workers of a pool also take turns waiting for the next token, so the number of refused claims does not grow with the number of workers; separate processes each ask on their own ([D028](DECISIONS.md)).
 - If you claim by hand, `claim_or_next_token` returns the job, or the time the next token arrives: `result = backend.claim_or_next_token("mail")`, then `result.job` and `result.next_token_at` (None unless the bucket is empty).
 - Run `python -m taskq.migrate` first: the buckets live in a new table.
 - `set` is the same call as `set_rate_limit`, so a script or deploy step that sets its limits at every start is safe: setting the limit a queue already has keeps its tokens.

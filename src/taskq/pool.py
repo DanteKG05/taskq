@@ -1,7 +1,8 @@
 """A pool of workers on one queue, with a reaper and graceful shutdown.
 
 `WorkerPool` runs N `Worker`s in threads, each claiming and running jobs on its
-own, plus one reaper thread that calls `backend.reap()` on an interval so jobs
+own (on a rate-limited queue they take turns waiting for the next token, D028),
+plus one reaper thread that calls `backend.reap()` on an interval so jobs
 whose claim expired (their worker crashed, or overran the visibility timeout)
 go back to the queue (D013). `run()` blocks until `stop()` is called.
 
@@ -57,15 +58,17 @@ class WorkerPool:
     `stop()`.
 
     On a rate-limited queue the workers take turns waiting for the next token,
-    so adding workers does not add claims while the bucket is empty (D028).
+    so the claims made while the bucket is empty do not grow with the number of
+    workers (D028).
 
     Handlers run on several threads at once, so they must be thread-safe. The
     backend must be too (both bundled backends are, D007).
 
     `clock` supplies the `now` of every claim and reap (the workers' clock,
-    D009). `wait` is each worker's idle wait and `reap_wait` the reaper's wait
-    between reaps; both are injectable so tests never sleep, and by default
-    wait on a stop event so `stop()` ends them immediately.
+    D009). `wait` is each worker's idle wait and its wait for the next token, and
+    `reap_wait` the reaper's wait between reaps; both are injectable so tests
+    never sleep, and by default wait on a stop event so `stop()` ends them
+    immediately.
 
     `observer` is every worker's attempt observer (D032). The workers share it
     and call it from their own threads, so it must be thread-safe.
