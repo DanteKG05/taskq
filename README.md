@@ -12,7 +12,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)).
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts; `redrive_dead()` does the same for up to `limit` of them in one step.
-- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue; `stats` counts jobs by status; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
+- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue; `stats` counts jobs by status, in total, for one queue or for each queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
 - **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 
@@ -41,7 +41,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), so the in-memory backend accepts the same jobs ([D038](DECISIONS.md)) |
 | `taskq.backend` | `Backend` protocol, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
-| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats`, `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
+| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
@@ -61,7 +61,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
-- [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59)
+- [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90)
 - [ ] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; a worker that waits for the next token, #78, is not yet done)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving them, #95 and #96, is not yet done)
 
@@ -280,7 +280,7 @@ if age is not None and age > timedelta(minutes=5):
 
 It is `now - run_at` for the due, queued job with the earliest `run_at`, whatever its priority. Jobs scheduled for later do not count, so a retry's age starts at the end of its backoff. A job requeued by `reap` (or by `fail` without `retry_at`) keeps its old `run_at`, so after a worker dies the age includes the time the job sat with it, at least the visibility timeout: a threshold below that timeout can fire after a single crash. On a rate-limited queue the age grows while jobs wait for tokens. With `PostgresBackend` the cost grows with the number of different priorities among the queue's queued jobs, not with the number of jobs, so keep a queue to a handful of priority levels if you read this often: with a different priority on every job, it grows with the number of jobs ([D034](DECISIONS.md)).
 
-From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one (see [Command line](#command-line)).
+From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one, and `--by-queue` prints them for each queue (see [Command line](#command-line)).
 
 ### Rate limits
 
@@ -338,6 +338,13 @@ python -m taskq stats | jq .dead     # dead jobs across all queues
 ```
 
 As for `stats()`, `queued` includes jobs that are not due yet, such as retries waiting out their backoff, and `running` includes jobs whose claim has expired but that have not been reaped. A queue with no jobs, including a misspelled name, prints all zeros and exits 0. Each call reads the whole jobs table, so do not run it in a tight loop (see [Queue statistics](#queue-statistics); [D030](DECISIONS.md)).
+
+When the total is not what you need, for example a large `queued` and no idea which queue is behind it, `--by-queue` prints one such object for each queue that has jobs, keyed by queue name and listed in name order, with every status in each. Without any job it prints `{}`, since taskq keeps no list of queues. It cannot be combined with `--queue` (exit 2), and it reads the table once, like the total ([D040](DECISIONS.md)):
+
+```bash
+python -m taskq stats --by-queue | jq 'to_entries[] | select(.value.dead > 0) | .key'  # queues with dead jobs
+python -m taskq stats --by-queue | jq -r 'to_entries | max_by(.value.queued) // empty | .key'   # the longest backlog
+```
 
 Cap how fast a queue's jobs are handed to workers (see [Rate limits](#rate-limits)), look at the cap, and lift it. All three print `{"queue", "rate", "burst"}` as JSON, with `rate` and `burst` null after `clear`:
 
