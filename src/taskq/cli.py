@@ -1,11 +1,11 @@
 """Command line: enqueue, inspect, count and re-drive jobs, and run workers (`python -m taskq`).
 
     python -m taskq enqueue TASK [--queue Q] [--payload JSON] [--max-attempts N]
-                                 [--idempotency-key K]
+                                 [--priority N] [--idempotency-key K]
     python -m taskq get JOB_ID
     python -m taskq dead [--queue Q] [--limit N]
     python -m taskq redrive JOB_ID
-    python -m taskq stats [--queue Q]
+    python -m taskq stats [--queue Q | --by-queue]
     python -m taskq rate-limit set QUEUE --rate R --burst B
     python -m taskq rate-limit show QUEUE
     python -m taskq rate-limit clear QUEUE
@@ -16,7 +16,8 @@
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
 `dead` prints a JSON array of them, newest first. `stats` prints one object of
-job counts by status, for one queue or summed over all of them (D030).
+job counts by status, for one queue or summed over all of them (D030), or with
+`--by-queue` one such object for each queue that has jobs (D040).
 `rate-limit` prints `{"queue", "rate", "burst"}` (D027): `set` and `show` the
 limit the queue now has, `clear` the same with `rate` and `burst` null. `worker`
 runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish. It
@@ -51,7 +52,7 @@ from typing import Any
 import psycopg
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
-from taskq.job import Job, JobStatus, job_to_dict
+from taskq.job import MAX_PRIORITY, MIN_PRIORITY, Job, JobStatus, job_to_dict
 from taskq.logformat import JsonFormatter, TextFormatter
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
@@ -84,9 +85,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: database error: {_first_line(str(exc))}", file=sys.stderr)
         return 1
     except UnicodeEncodeError:
-        # TODO(#38): remove once Job rejects these up front.
         # A lone surrogate in an argument: Python decodes undecodable command-line
-        # bytes that way, and psycopg cannot send it.
+        # bytes that way, and psycopg cannot send it. `enqueue` never gets here (`Job`
+        # refuses it, D038); `dead`, `stats` and `rate-limit` pass the queue name on.
         print("error: arguments must be valid Unicode text", file=sys.stderr)
         return 2
 
@@ -107,6 +108,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     enqueue.add_argument(
         "--max-attempts", type=int, default=3, help="attempts before DEAD (default: %(default)s)"
+    )
+    enqueue.add_argument(
+        "--priority",
+        type=_priority,
+        default=0,
+        help="higher runs first within a queue (default: %(default)s; a 32-bit integer, "
+        "negative allowed)",
     )
     enqueue.add_argument(
         "--idempotency-key",
@@ -138,7 +146,15 @@ def _parser() -> argparse.ArgumentParser:
     redrive.set_defaults(func=_redrive)
 
     stats = commands.add_parser("stats", help="print job counts by status as a JSON object")
-    stats.add_argument("--queue", help="only this queue (default: the total over every queue)")
+    stats_scope = stats.add_mutually_exclusive_group()
+    stats_scope.add_argument(
+        "--queue", help="only this queue (default: the total over every queue)"
+    )
+    stats_scope.add_argument(
+        "--by-queue",
+        action="store_true",
+        help="one object of counts for each queue that has jobs, keyed by queue name",
+    )
     stats.set_defaults(func=_stats)
 
     rate_limit = commands.add_parser(
@@ -232,6 +248,7 @@ def _enqueue(args: argparse.Namespace) -> int:
             payload=payload,
             queue=args.queue,
             max_attempts=args.max_attempts,
+            priority=args.priority,
             idempotency_key=args.idempotency_key,
         )
     except ValueError as exc:
@@ -277,10 +294,21 @@ def _redrive(args: argparse.Namespace) -> int:
 
 
 def _stats(args: argparse.Namespace) -> int:
-    # `Backend.stats` is keyed by queue and leaves out a queue with no jobs (D029), so the
-    # sum also gives the zeros for an unknown queue or an empty table.
-    per_queue = _backend().stats(args.queue).values()
-    _print_json({status.value: sum(counts[status] for counts in per_queue) for status in JobStatus})
+    per_queue = _backend().stats(args.queue)
+    if args.by_queue:
+        # The parser refuses `--queue` together with `--by-queue`, so this is every queue.
+        # The backend lists them in name order and leaves out a queue with no jobs (D029), so
+        # an empty table is `{}`; dicts keep that order when printed (D040).
+        _print_json(
+            {
+                queue: {status.value: counts[status] for status in JobStatus}
+                for queue, counts in per_queue.items()
+            }
+        )
+        return 0
+    # The sum also gives the zeros for an unknown queue or an empty table.
+    totals = per_queue.values()
+    _print_json({status.value: sum(counts[status] for counts in totals) for status in JobStatus})
     return 0
 
 
@@ -411,6 +439,22 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if not 1 <= value <= _MAX_LIMIT:
         raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
+    return value
+
+
+def _priority(text: str) -> int:
+    """argparse `type=` for a `Job.priority`: an integer in `Job`'s range, negative allowed."""
+    # Like _positive_int: int() alone would also take "1_000", " 5 " and non-ASCII digits.
+    if not re.fullmatch(r"-?[0-9]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer")
+    try:
+        value = int(text)
+    except ValueError:  # more digits than int() converts
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if not MIN_PRIORITY <= value <= MAX_PRIORITY:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must be between {MIN_PRIORITY} and {MAX_PRIORITY}"
+        )
     return value
 
 

@@ -215,22 +215,38 @@ _REAP = """
 # jobs that died in one reap share an updated_at. With a queue, the same index
 # is read in the same order and other queues' jobs are skipped; dead jobs are
 # few compared with the table, which is what makes that cheap enough.
-_LIST_DEAD = f"""
-    SELECT {_JOB_COLUMNS}
+# Which jobs list_dead returns and redrive_dead picks, in one place.
+_NEWEST_DEAD = """
     FROM taskq_jobs
     WHERE status = 'dead' AND (%(queue)s::text IS NULL OR queue = %(queue)s::text)
     ORDER BY updated_at DESC, id
     LIMIT %(limit)s
 """
+_LIST_DEAD = f"SELECT {_JOB_COLUMNS} {_NEWEST_DEAD}"
 
 # redrive (D015): a compare-and-set like ack and fail (D010). A dead job holds
 # no claim, so claim_id and locked_until are already NULL. last_error stays.
 # `now` is the workers' clock, like run_at everywhere else (D009).
+_RESET_DEAD = "status = 'queued', attempts = 0, run_at = %(now)s, updated_at = now()"
 _REDRIVE = f"""
     UPDATE taskq_jobs
-    SET status = 'queued', attempts = 0, run_at = %(now)s, updated_at = now()
+    SET {_RESET_DEAD}
     WHERE id = %(id)s AND status = 'dead'
     RETURNING {_JOB_COLUMNS}
+"""
+
+# redrive_dead (D039): _REDRIVE's change to up to `limit` dead jobs, in one
+# statement. The subquery picks them in list_dead's order and locks them; SKIP
+# LOCKED passes over rows another re-drive holds, so concurrent calls take
+# different jobs and never wait on each other. ARRAY(...) makes it an InitPlan,
+# which runs exactly once. `id IN (subquery)` can be planned as a join that
+# re-runs the LIMIT and, since each run sees past the rows already updated,
+# re-drives more than `limit` jobs (as with _CLAIM, D009).
+_REDRIVE_DEAD = f"""
+    UPDATE taskq_jobs
+    SET {_RESET_DEAD}
+    WHERE id = ANY(ARRAY(SELECT id {_NEWEST_DEAD} FOR UPDATE SKIP LOCKED))
+    RETURNING id, queue, task
 """
 
 # stats (D029): one statement, so one snapshot, and a job that changes status
@@ -556,11 +572,25 @@ class PostgresBackend:
                     raise KeyError(f"unknown job {job_id}")
                 raise NotDeadError(f"job {job_id} is not dead (status is now {row[0]})")
         job = _job_from_row(row)
-        logger.info(
-            "re-drove dead job",
-            extra={"job_id": str(job.id), "queue": job.queue, "task": job.task, "attempt": 0},
-        )
+        _log_redrive(job.id, job.queue, job.task)
         return job
+
+    def redrive_dead(
+        self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+    ) -> int:
+        """See `Backend.redrive_dead`. Committed before this returns.
+
+        One statement, so all the jobs it picks are re-driven or none is. Each
+        is logged at INFO, as `redrive` logs one.
+        """
+        _require_limit(limit)
+        now = _require_aware_now(now)
+        with self._connect() as conn:
+            params = {"queue": queue, "limit": limit, "now": now}
+            rows = conn.execute(_REDRIVE_DEAD, params).fetchall()
+        for job_id, job_queue, task in rows:
+            _log_redrive(job_id, job_queue, task)
+        return len(rows)
 
     def set_rate_limit(
         self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
@@ -644,6 +674,14 @@ if TYPE_CHECKING:
     # Static check that PostgresBackend implements the Backend protocol: mypy
     # rejects this line if a method's signature drifts from backend.Backend.
     _protocol_check: type[Backend] = PostgresBackend
+
+
+def _log_redrive(job_id: uuid.UUID, queue: str, task: str) -> None:
+    """One record per re-driven job, the same from `redrive` and `redrive_dead`."""
+    logger.info(
+        "re-drove dead job",
+        extra={"job_id": str(job_id), "queue": queue, "task": task, "attempt": 0},
+    )
 
 
 def _claim_limited(

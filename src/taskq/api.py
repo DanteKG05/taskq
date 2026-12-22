@@ -101,7 +101,7 @@ class EnqueueRequest(BaseModel):
         Job.idempotency_key, min_length=1, max_length=MAX_IDEMPOTENCY_KEY_LENGTH
     )
 
-    # `Job` checks the key's characters but not yet the others' (#38).
+    # `Job` checks these characters too (D038); the model repeats it so that a 422 names the field.
     @field_validator("task", "queue", "idempotency_key")
     @classmethod
     def _storable(cls, value: str | None, info: ValidationInfo) -> str | None:

@@ -36,13 +36,20 @@ from taskq import (
     cli,
 )
 from taskq.cli import main
-from taskq.job import job_to_dict
+from taskq.job import MAX_PRIORITY, MIN_PRIORITY, job_to_dict
 from taskq.ratelimit import MAX_BURST
 
 # Rates and bursts argparse refuses; a burst of 2**31 it accepts and `RateLimit` refuses (below).
 RATES_REFUSED = ["0", "0.0", "-1", "nan", "inf", "-inf", "1e999", "1e-999", "abc", "", "1_0", " 5",
                  "5 ", "\uff15", "1,5", "0x10", "+5"]  # fmt: skip
 BURSTS_REFUSED = ["0", "-1", "1.5", "many", "", "1_0", " 5", "\uff15", "1e2", str(2**63)]
+# Priorities argparse refuses: not plain decimal integers, or outside Job's 32-bit range.
+PRIORITIES_REFUSED = [
+    *["many", "", "1.5", "1e2", "1_0", " 5", "5 ", "5\n", "\uff15", "+5", "0x10", "-"],
+    str(MAX_PRIORITY + 1),
+    str(MIN_PRIORITY - 1),
+    "9" * 5000,
+]
 
 
 @pytest.fixture
@@ -84,6 +91,8 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["enqueue"],
         ["enqueue", "t", "--max-attempts", "many"],
         ["enqueue", "t", "--no-such-option"],
+        ["enqueue", "t", "--priority"],
+        *(["enqueue", "t", "--priority", priority] for priority in PRIORITIES_REFUSED),
         ["get"],
         ["get", "not-a-uuid"],
         ["get", str(uuid.uuid4()), "extra"],
@@ -101,6 +110,11 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["redrive", str(uuid.uuid4()), "extra"],
         ["stats", "extra"],
         ["stats", "--queue"],
+        ["stats", "--by-queue", "extra"],
+        ["stats", "--by-queue=yes"],
+        ["stats", "--by-queue", "--queue", "mail"],
+        ["stats", "--queue", "mail", "--by-queue"],
+        ["stats", "--by-queue", "--queue", ""],
         ["rate-limit"],
         ["rate-limit", "frobnicate"],
         ["rate-limit", "set"],
@@ -121,6 +135,18 @@ def test_bad_arguments_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str
         main(argv)
     assert excinfo.value.code == 2
     assert "usage:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("priority", [MAX_PRIORITY + 1, MIN_PRIORITY - 1])
+def test_a_priority_out_of_range_names_the_range(
+    priority: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["enqueue", "t", "--priority", str(priority)])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert f"must be between {MIN_PRIORITY} and {MAX_PRIORITY}" in err
+    assert "--priority" in err
 
 
 @pytest.mark.parametrize(
@@ -166,6 +192,29 @@ def test_values_a_job_rejects_exit_2(
 
 
 @pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["enqueue", "a\x00b"], "task must not contain NUL characters"),
+        (["enqueue", "t", "--queue", "a\x00b"], "queue must not contain NUL characters"),
+        # What Python makes of undecodable command-line bytes.
+        (["enqueue", "report-\udcff"], "task must be valid Unicode text"),
+        (["enqueue", "t", "--queue", "\udcff"], "queue must be valid Unicode text"),
+        (["enqueue", "t", "--idempotency-key", "\udcff"], "idempotency_key must be valid"),
+    ],
+)
+def test_enqueue_names_the_text_field_job_refuses(
+    argv: list[str], message: str, no_database_url: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`Job` refuses these (D038), before the database is looked at: no DATABASE_URL is set,
+    and the refusal still comes first. Without the check in `Job` the error would be
+    "DATABASE_URL is not set", or, with a database, the generic Unicode message of `main`."""
+    code, out, err = run(capsys, *argv)
+    assert (code, out) == (2, "")
+    assert err.startswith(f"error: {message}")
+    assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         ["enqueue", "t"],
@@ -173,6 +222,7 @@ def test_values_a_job_rejects_exit_2(
         ["dead"],
         ["redrive", str(uuid.uuid4())],
         ["stats"],
+        ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -197,8 +247,6 @@ def test_a_missing_database_url_exits_2(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["enqueue", "report-\udcff"],
-        ["enqueue", "t", "--queue", "\udcff"],
         ["dead", "--queue", "\udcff"],
         ["stats", "--queue", "\udcff"],
         ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
@@ -209,9 +257,9 @@ def test_a_missing_database_url_exits_2(
 def test_a_lone_surrogate_argument_exits_2(
     argv: list[str], cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # TODO(#38): remove with the CLI's handler once Job rejects these up front.
     # Python decodes undecodable command-line bytes this way, and psycopg cannot
-    # send the result.
+    # send the result. `enqueue` is refused earlier, by `Job` (D038); these commands
+    # pass the queue name straight to the backend, so the handler in `main` stays.
     code, out, err = run(capsys, *argv)
     assert (code, out) == (2, "")
     assert err == "error: arguments must be valid Unicode text\n"
@@ -224,6 +272,7 @@ def test_a_lone_surrogate_argument_exits_2(
         ["dead"],
         ["redrive", str(uuid.uuid4())],
         ["stats"],
+        ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -271,7 +320,42 @@ def test_enqueue_defaults(cli_db: PostgresBackend, capsys: pytest.CaptureFixture
     data = run_json(capsys, "enqueue", "t")
     assert (data["queue"], data["payload"], data["max_attempts"]) == ("default", {}, 3)
     assert data["idempotency_key"] is None
+    assert data["priority"] == 0
     assert cli_db.claim("default") is not None  # a worker can take it
+
+
+@pytest.mark.parametrize("priority", [10, -5, 0, MIN_PRIORITY, MAX_PRIORITY])
+def test_enqueue_priority_is_stored_and_printed(
+    priority: int, cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = run_json(capsys, "enqueue", "t", "--priority", str(priority))
+    assert data["priority"] == priority
+    stored = cli_db.get(uuid.UUID(data["id"]))
+    assert stored is not None
+    assert stored.priority == priority
+    assert data == job_to_dict(stored)
+
+
+def test_a_reused_idempotency_key_returns_the_stored_priority(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = run_json(capsys, "enqueue", "t", "--idempotency-key", "k", "--priority", "5")
+    code, out, _ = run(capsys, "enqueue", "t", "--idempotency-key", "k", "--priority", "9")
+    again = json.loads(out)
+    assert code == 0
+    assert (again["id"], again["priority"]) == (first["id"], 5)
+
+
+def test_a_job_enqueued_with_a_priority_is_claimed_before_older_jobs(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run_json(capsys, "enqueue", "plain")
+    run_json(capsys, "enqueue", "low", "--priority", "-3")
+    urgent = run_json(capsys, "enqueue", "urgent", "--priority", "10")
+    claimed = [cli_db.claim("default") for _ in range(3)]
+    assert [job.task for job in claimed if job is not None] == ["urgent", "plain", "low"]
+    assert claimed[0] is not None
+    assert str(claimed[0].id) == urgent["id"]
 
 
 def test_the_stored_job_is_one_a_worker_can_claim_and_the_cli_can_see(
@@ -355,6 +439,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         ["dead"],
         ["redrive", str(uuid.uuid4())],
         ["stats"],
+        ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -365,6 +450,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         "dead",
         "redrive",
         "stats",
+        "stats-by-queue",
         "rate-limit-set",
         "rate-limit-show",
         "rate-limit-clear",
@@ -552,6 +638,85 @@ def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
     cli_db.enqueue(Job(task="t", queue=""))
     cli_db.enqueue(Job(task="t", queue=""))
     assert run_json(capsys, "stats", "--queue", "") == status_counts(queued=2)
+
+
+def test_stats_by_queue_on_an_empty_database_prints_an_empty_object(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "stats", "--by-queue")
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {}
+
+
+def test_stats_by_queue_prints_every_status_for_each_queue_that_has_jobs(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Same jobs as the sum test above: "default" has one of each of succeeded, running,
+    # queued and dead; "mail" has two queued and one dead; "empty" never had a job.
+    kill(cli_db, "dead-default")
+    kill(cli_db, "dead-mail", queue="mail")
+    for task in ("succeeds", "stays-running", "stays-queued"):
+        cli_db.enqueue(Job(task=task))
+    done = cli_db.claim("default")
+    assert done is not None
+    cli_db.ack(done)
+    assert cli_db.claim("default") is not None
+    for task in ("m1", "m2"):
+        cli_db.enqueue(Job(task=task, queue="mail"))
+
+    code, out, err = run(capsys, "stats", "--by-queue")
+    assert (code, err) == (0, "")
+    by_queue = json.loads(out)
+    assert by_queue == {
+        "default": status_counts(queued=1, running=1, succeeded=1, dead=1),
+        "mail": status_counts(queued=2, dead=1),
+    }
+    assert "empty" not in by_queue  # no jobs, so no entry (D029)
+    # Every status is a key even where its count is 0, in the order of the plain `stats`.
+    assert [list(counts) for counts in by_queue.values()] == [list(status_counts())] * 2
+    # What the other forms print is these counts added up, or one entry of them.
+    assert run_json(capsys, "stats") == {
+        status: sum(counts[status] for counts in by_queue.values()) for status in status_counts()
+    }
+    assert run_json(capsys, "stats", "--queue", "mail") == by_queue["mail"]
+
+
+def test_stats_by_queue_lists_the_queues_in_name_order(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `Backend.stats` lists queues by name, by code point (D029), and the command prints them
+    # in that order: "Zebra" before "alpha", the empty name first.
+    names = ["mail", "Zebra", "alpha", "", "mail2", "\u00e9clair", "a/b"]
+    for name in reversed(names):
+        cli_db.enqueue(Job(task="t", queue=name))
+    code, out, err = run(capsys, "stats", "--by-queue")
+    assert (code, err) == (0, "")
+    assert list(json.loads(out)) == sorted(names)
+    assert out == run(capsys, "stats", "--by-queue")[1]
+
+
+def test_stats_by_queue_keeps_the_empty_queue_name_as_a_key(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.enqueue(Job(task="t"))
+    cli_db.enqueue(Job(task="t", queue=""))
+    assert run_json(capsys, "stats", "--by-queue") == {
+        "": status_counts(queued=1),
+        "default": status_counts(queued=1),
+    }
+
+
+def test_stats_by_queue_and_queue_together_are_refused_before_the_database_is_used(
+    no_database_url: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No DATABASE_URL is set: if the options were accepted, the error would be about that.
+    with pytest.raises(SystemExit) as excinfo:
+        main(["stats", "--by-queue", "--queue", "mail"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "not allowed with argument" in err
+    assert "--by-queue" in err and "--queue" in err
+    assert "DATABASE_URL" not in err
 
 
 # --- rate limits: `rate-limit set`, `show` and `clear` (D026, D027) ---
