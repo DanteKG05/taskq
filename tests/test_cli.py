@@ -671,6 +671,7 @@ def test_stats_by_queue_prints_every_status_for_each_queue_that_has_jobs(
         "default": status_counts(queued=1, running=1, succeeded=1, dead=1),
         "mail": status_counts(queued=2, dead=1),
     }
+    assert "empty" not in by_queue  # no jobs, so no entry (D029)
     # Every status is a key even where its count is 0, in the order of the plain `stats`.
     assert [list(counts) for counts in by_queue.values()] == [list(status_counts())] * 2
     # What the other forms print is these counts added up, or one entry of them.
@@ -680,28 +681,18 @@ def test_stats_by_queue_prints_every_status_for_each_queue_that_has_jobs(
     assert run_json(capsys, "stats", "--queue", "mail") == by_queue["mail"]
 
 
-def test_stats_by_queue_lists_the_queues_sorted_by_name(
-    cli_db: PostgresBackend, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_stats_by_queue_lists_the_queues_in_name_order(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # `Backend.stats` has no order of its own (Postgres groups in whatever order its plan
-    # gives, which also depends on the database's collation), so make it return the queues
-    # in the reverse of the order the command must print them in.
+    # `Backend.stats` lists queues by name, by code point (D029), and the command prints them
+    # in that order: "Zebra" before "alpha", the empty name first.
     names = ["mail", "Zebra", "alpha", "", "mail2", "\u00e9clair", "a/b"]
-    for name in names:
+    for name in reversed(names):
         cli_db.enqueue(Job(task="t", queue=name))
-    stats = PostgresBackend.stats
-
-    def backwards(
-        self: PostgresBackend, queue: str | None = None
-    ) -> dict[str, dict[JobStatus, int]]:
-        return dict(sorted(stats(self, queue).items(), reverse=True))
-
-    monkeypatch.setattr(PostgresBackend, "stats", backwards)
-    assert list(PostgresBackend.stats(cli_db)) == sorted(names, reverse=True)
-
     code, out, err = run(capsys, "stats", "--by-queue")
     assert (code, err) == (0, "")
-    assert list(json.loads(out)) == sorted(names)  # by code point: "Zebra" before "alpha"
+    assert list(json.loads(out)) == sorted(names)
+    assert out == run(capsys, "stats", "--by-queue")[1]
 
 
 def test_stats_by_queue_keeps_the_empty_queue_name_as_a_key(

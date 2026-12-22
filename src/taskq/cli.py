@@ -296,13 +296,13 @@ def _redrive(args: argparse.Namespace) -> int:
 def _stats(args: argparse.Namespace) -> int:
     per_queue = _backend().stats(args.queue)
     if args.by_queue:
-        # Every status for each queue the backend lists, and no entry for a queue with no
-        # jobs (D029), so an empty table is `{}`. Sorted: Postgres returns its groups in
-        # no fixed order, and the output should not change between two identical calls (D040).
+        # The parser refuses `--queue` together with `--by-queue`, so this is every queue.
+        # The backend lists them in name order and leaves out a queue with no jobs (D029), so
+        # an empty table is `{}`; dicts keep that order when printed (D040).
         _print_json(
             {
                 queue: {status.value: counts[status] for status in JobStatus}
-                for queue, counts in sorted(per_queue.items())
+                for queue, counts in per_queue.items()
             }
         )
         return 0

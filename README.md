@@ -339,11 +339,11 @@ python -m taskq stats | jq .dead     # dead jobs across all queues
 
 As for `stats()`, `queued` includes jobs that are not due yet, such as retries waiting out their backoff, and `running` includes jobs whose claim has expired but that have not been reaped. A queue with no jobs, including a misspelled name, prints all zeros and exits 0. Each call reads the whole jobs table, so do not run it in a tight loop (see [Queue statistics](#queue-statistics); [D030](DECISIONS.md)).
 
-When the total is not what you need, for example a large `queued` and no idea which queue is behind it, `--by-queue` prints one such object for each queue that has jobs, keyed by queue name and sorted by name, with every status in each. Without any job it prints `{}`, since taskq keeps no list of queues. It cannot be combined with `--queue` (exit 2), and it reads the table once, like the total ([D040](DECISIONS.md)):
+When the total is not what you need, for example a large `queued` and no idea which queue is behind it, `--by-queue` prints one such object for each queue that has jobs, keyed by queue name and listed in name order, with every status in each. Without any job it prints `{}`, since taskq keeps no list of queues. It cannot be combined with `--queue` (exit 2), and it reads the table once, like the total ([D040](DECISIONS.md)):
 
 ```bash
 python -m taskq stats --by-queue | jq 'to_entries[] | select(.value.dead > 0) | .key'  # queues with dead jobs
-python -m taskq stats --by-queue | jq -r 'to_entries | max_by(.value.queued) | .key'   # the longest backlog
+python -m taskq stats --by-queue | jq -r 'to_entries | max_by(.value.queued) // empty | .key'   # the longest backlog
 ```
 
 Cap how fast a queue's jobs are handed to workers (see [Rate limits](#rate-limits)), look at the cap, and lift it. All three print `{"queue", "rate", "burst"}` as JSON, with `rate` and `burst` null after `clear`:
