@@ -5,7 +5,7 @@
     python -m taskq get JOB_ID
     python -m taskq dead [--queue Q] [--limit N]
     python -m taskq redrive JOB_ID
-    python -m taskq stats [--queue Q]
+    python -m taskq stats [--queue Q | --by-queue]
     python -m taskq rate-limit set QUEUE --rate R --burst B
     python -m taskq rate-limit show QUEUE
     python -m taskq rate-limit clear QUEUE
@@ -16,7 +16,8 @@
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
 `dead` prints a JSON array of them, newest first. `stats` prints one object of
-job counts by status, for one queue or summed over all of them (D030).
+job counts by status, for one queue or summed over all of them (D030), or with
+`--by-queue` one such object for each queue that has jobs (D040).
 `rate-limit` prints `{"queue", "rate", "burst"}` (D027): `set` and `show` the
 limit the queue now has, `clear` the same with `rate` and `burst` null. `worker`
 runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish. It
@@ -145,7 +146,15 @@ def _parser() -> argparse.ArgumentParser:
     redrive.set_defaults(func=_redrive)
 
     stats = commands.add_parser("stats", help="print job counts by status as a JSON object")
-    stats.add_argument("--queue", help="only this queue (default: the total over every queue)")
+    stats_scope = stats.add_mutually_exclusive_group()
+    stats_scope.add_argument(
+        "--queue", help="only this queue (default: the total over every queue)"
+    )
+    stats_scope.add_argument(
+        "--by-queue",
+        action="store_true",
+        help="one object of counts for each queue that has jobs, keyed by queue name",
+    )
     stats.set_defaults(func=_stats)
 
     rate_limit = commands.add_parser(
@@ -285,10 +294,21 @@ def _redrive(args: argparse.Namespace) -> int:
 
 
 def _stats(args: argparse.Namespace) -> int:
-    # `Backend.stats` is keyed by queue and leaves out a queue with no jobs (D029), so the
-    # sum also gives the zeros for an unknown queue or an empty table.
-    per_queue = _backend().stats(args.queue).values()
-    _print_json({status.value: sum(counts[status] for counts in per_queue) for status in JobStatus})
+    per_queue = _backend().stats(args.queue)
+    if args.by_queue:
+        # Every status for each queue the backend lists, and no entry for a queue with no
+        # jobs (D029), so an empty table is `{}`. Sorted: Postgres returns its groups in
+        # no fixed order, and the output should not change between two identical calls (D040).
+        _print_json(
+            {
+                queue: {status.value: counts[status] for status in JobStatus}
+                for queue, counts in sorted(per_queue.items())
+            }
+        )
+        return 0
+    # The sum also gives the zeros for an unknown queue or an empty table.
+    totals = per_queue.values()
+    _print_json({status.value: sum(counts[status] for counts in totals) for status in JobStatus})
     return 0
 
 

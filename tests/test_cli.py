@@ -110,6 +110,11 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["redrive", str(uuid.uuid4()), "extra"],
         ["stats", "extra"],
         ["stats", "--queue"],
+        ["stats", "--by-queue", "extra"],
+        ["stats", "--by-queue=yes"],
+        ["stats", "--by-queue", "--queue", "mail"],
+        ["stats", "--queue", "mail", "--by-queue"],
+        ["stats", "--by-queue", "--queue", ""],
         ["rate-limit"],
         ["rate-limit", "frobnicate"],
         ["rate-limit", "set"],
@@ -217,6 +222,7 @@ def test_enqueue_names_the_text_field_job_refuses(
         ["dead"],
         ["redrive", str(uuid.uuid4())],
         ["stats"],
+        ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -266,6 +272,7 @@ def test_a_lone_surrogate_argument_exits_2(
         ["dead"],
         ["redrive", str(uuid.uuid4())],
         ["stats"],
+        ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -432,6 +439,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         ["dead"],
         ["redrive", str(uuid.uuid4())],
         ["stats"],
+        ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "q"],
         ["rate-limit", "clear", "q"],
@@ -442,6 +450,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         "dead",
         "redrive",
         "stats",
+        "stats-by-queue",
         "rate-limit-set",
         "rate-limit-show",
         "rate-limit-clear",
@@ -629,6 +638,94 @@ def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
     cli_db.enqueue(Job(task="t", queue=""))
     cli_db.enqueue(Job(task="t", queue=""))
     assert run_json(capsys, "stats", "--queue", "") == status_counts(queued=2)
+
+
+def test_stats_by_queue_on_an_empty_database_prints_an_empty_object(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "stats", "--by-queue")
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {}
+
+
+def test_stats_by_queue_prints_every_status_for_each_queue_that_has_jobs(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Same jobs as the sum test above: "default" has one of each of succeeded, running,
+    # queued and dead; "mail" has two queued and one dead; "empty" never had a job.
+    kill(cli_db, "dead-default")
+    kill(cli_db, "dead-mail", queue="mail")
+    for task in ("succeeds", "stays-running", "stays-queued"):
+        cli_db.enqueue(Job(task=task))
+    done = cli_db.claim("default")
+    assert done is not None
+    cli_db.ack(done)
+    assert cli_db.claim("default") is not None
+    for task in ("m1", "m2"):
+        cli_db.enqueue(Job(task=task, queue="mail"))
+
+    code, out, err = run(capsys, "stats", "--by-queue")
+    assert (code, err) == (0, "")
+    by_queue = json.loads(out)
+    assert by_queue == {
+        "default": status_counts(queued=1, running=1, succeeded=1, dead=1),
+        "mail": status_counts(queued=2, dead=1),
+    }
+    # Every status is a key even where its count is 0, in the order of the plain `stats`.
+    assert [list(counts) for counts in by_queue.values()] == [list(status_counts())] * 2
+    # What the other forms print is these counts added up, or one entry of them.
+    assert run_json(capsys, "stats") == {
+        status: sum(counts[status] for counts in by_queue.values()) for status in status_counts()
+    }
+    assert run_json(capsys, "stats", "--queue", "mail") == by_queue["mail"]
+
+
+def test_stats_by_queue_lists_the_queues_sorted_by_name(
+    cli_db: PostgresBackend, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `Backend.stats` has no order of its own (Postgres groups in whatever order its plan
+    # gives, which also depends on the database's collation), so make it return the queues
+    # in the reverse of the order the command must print them in.
+    names = ["mail", "Zebra", "alpha", "", "mail2", "\u00e9clair", "a/b"]
+    for name in names:
+        cli_db.enqueue(Job(task="t", queue=name))
+    stats = PostgresBackend.stats
+
+    def backwards(
+        self: PostgresBackend, queue: str | None = None
+    ) -> dict[str, dict[JobStatus, int]]:
+        return dict(sorted(stats(self, queue).items(), reverse=True))
+
+    monkeypatch.setattr(PostgresBackend, "stats", backwards)
+    assert list(PostgresBackend.stats(cli_db)) == sorted(names, reverse=True)
+
+    code, out, err = run(capsys, "stats", "--by-queue")
+    assert (code, err) == (0, "")
+    assert list(json.loads(out)) == sorted(names)  # by code point: "Zebra" before "alpha"
+
+
+def test_stats_by_queue_keeps_the_empty_queue_name_as_a_key(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.enqueue(Job(task="t"))
+    cli_db.enqueue(Job(task="t", queue=""))
+    assert run_json(capsys, "stats", "--by-queue") == {
+        "": status_counts(queued=1),
+        "default": status_counts(queued=1),
+    }
+
+
+def test_stats_by_queue_and_queue_together_are_refused_before_the_database_is_used(
+    no_database_url: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No DATABASE_URL is set: if the options were accepted, the error would be about that.
+    with pytest.raises(SystemExit) as excinfo:
+        main(["stats", "--by-queue", "--queue", "mail"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "not allowed with argument" in err
+    assert "--by-queue" in err and "--queue" in err
+    assert "DATABASE_URL" not in err
 
 
 # --- rate limits: `rate-limit set`, `show` and `clear` (D026, D027) ---
