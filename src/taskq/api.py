@@ -179,6 +179,21 @@ class _CachedStats:
             return self._stats
 
 
+def _cache_seconds(value: object) -> float:
+    """`stats_cache_seconds` as a float; ValueError unless it is a finite number, 0 or more."""
+    # Not a bool, which is an int. An int too large for a float (10**400) is refused too.
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("stats_cache_seconds must be a finite number, 0 or more")
+    try:
+        seconds = float(value)
+    except OverflowError:
+        seconds = math.inf
+    # `0 <= x` is false for NaN. Infinity would keep the first count for ever.
+    if not 0 <= seconds < math.inf:
+        raise ValueError("stats_cache_seconds must be a finite number, 0 or more")
+    return seconds
+
+
 def create_app(
     backend: Backend,
     *,
@@ -207,13 +222,7 @@ def create_app(
     """
     if (token is None) != (allow_unauthenticated is True):  # both, or neither
         raise ValueError("pass either token=... or allow_unauthenticated=True")
-    # `not x >= 0` also refuses NaN. Infinity would cache the first count for ever.
-    if (
-        isinstance(stats_cache_seconds, bool)
-        or not isinstance(stats_cache_seconds, int | float)
-        or not 0 <= stats_cache_seconds < math.inf
-    ):
-        raise ValueError("stats_cache_seconds must be a finite number, 0 or more")
+    cache_ttl = _cache_seconds(stats_cache_seconds)
     # The message must not quote the token: it may end up in a log.
     if token is not None and not re.fullmatch(r"[!-~]+", token):
         raise ValueError("token must be non-empty printable ASCII without spaces")
@@ -357,15 +366,12 @@ def create_app(
         backend.set_rate_limit(queue, None)
         return Response(status_code=204)
 
-    stats = _CachedStats(backend, float(stats_cache_seconds), clock)
+    stats = _CachedStats(backend, cache_ttl, clock)
 
     # The scrape target of a Prometheus server. A queue with no jobs has no series, and
     # the counts can be `stats_cache_seconds` old (D041). A failure in `stats()` is a 500,
     # which a Prometheus server records as a failed scrape (`up` 0).
-    @app.get(
-        "/metrics",
-        responses={200: {"description": "Job counts in the Prometheus text format"}},
-    )
+    @app.get("/metrics")
     def metrics() -> Response:
         text = render(job_families(stats.get()))
         # `replace`: the in-memory backend accepts a queue name with a lone surrogate

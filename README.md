@@ -167,7 +167,7 @@ for totals in metrics.snapshot():
 
 The observer runs on the worker's thread after the job has been acked or failed, so keep it quick. If it raises an `Exception`, that is logged and the worker carries on; the job is unaffected. It reports what workers saw: a job that the reaper marks dead because its worker crashed is not reported ([D032](DECISIONS.md)).
 
-To get them in the Prometheus text format, render the snapshot (nothing serves it yet: `GET /metrics` and a worker metrics port are [#95](https://github.com/DanteKG05/taskq/issues/95) and [#96](https://github.com/DanteKG05/taskq/issues/96)):
+To get them in the Prometheus text format, render the snapshot (nothing serves it yet: `GET /metrics` serves job counts only, see [Metrics for Prometheus](#metrics-for-prometheus), and a worker metrics port is [#96](https://github.com/DanteKG05/taskq/issues/96)):
 
 ```python
 from taskq.prometheus import attempt_families, render
@@ -471,7 +471,7 @@ taskq_jobs{queue="mail",status="succeeded"} 120
 taskq_jobs{queue="mail",status="dead"} 0
 ```
 
-It needs the bearer token like every route except `/healthz`. A Prometheus scrape job sends it with `authorization`, here from a file that holds only the token:
+It needs the bearer token like every route except `/healthz`. A Prometheus scrape job sends it with `authorization`, here from a file that holds only the token, the same value as `TASKQ_API_TOKEN` above:
 
 ```yaml
 scrape_configs:
@@ -485,7 +485,7 @@ scrape_configs:
 ```
 
 - **A queue with no jobs has no series.** `stats()` lists only queues that have a job, so when the last job of a queue is deleted its series disappears, and a queue that never had one never appears. To alert on a metric that stops coming, use `absent()`. A queue's four statuses are always all there, zeros included.
-- **The counts are up to ten seconds old.** Counting reads the whole jobs table (0.6 s at five million jobs, [D029](DECISIONS.md)), so the API counts at most once every `stats_cache_seconds` (default 10; 0 counts on every scrape) and serves that count to every scrape in between, counting once when several arrive together. Give an alert a `for:` longer than that and than your scrape interval. A failed count is not replaced by an old one: the scrape fails (HTTP 500) and Prometheus sets `up` to 0. Every API process keeps its own count.
+- **The counts are up to ten seconds old.** Counting reads the whole jobs table (0.6 s at five million jobs, [D029](DECISIONS.md)), so the API counts at most once every `stats_cache_seconds` (default 10; 0 counts on every scrape) and serves that count to every scrape in between, counting once when several arrive together. Give an alert a `for:` longer than that and than your scrape interval. A failed count is not replaced by an old one: the scrape fails (HTTP 500) and Prometheus sets `up` to 0. Every API process keeps its own count. Scrapes that wait for a slow count each hold one of the server's worker threads, which every other route shares, so keep the scrape interval and timeout sensible.
 - **They are gauges.** `succeeded` goes down if you delete finished jobs and `dead` goes down when you re-drive them, so do not apply `rate()` to them. Series are four per queue that has a job: a queue per tenant means a series per tenant.
 - With `allow_unauthenticated=True` the page is as open as the rest of the API, and shows every queue's name.
 

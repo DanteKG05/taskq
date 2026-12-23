@@ -245,6 +245,29 @@ def test_a_failed_count_is_not_kept() -> None:
     assert backend.stats_calls == 2
 
 
+def test_a_failed_recount_does_not_serve_the_old_count_and_the_next_scrape_retries() -> None:
+    clock = _FakeClock()
+    backend = _CountingBackend()
+    backend.enqueue(Job(task="t", queue="q"))
+    failing = False
+    real_stats = backend.stats
+
+    def stats(queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
+        if failing:
+            raise ConnectionError("database is down")
+        return real_stats(queue)
+
+    backend.stats = stats  # type: ignore[method-assign]
+    app = create_app(backend, allow_unauthenticated=True, stats_cache_seconds=10, clock=clock)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert _queued(client.get("/metrics").text, "q") == 1
+        failing = True
+        clock.now += 10  # the count has expired and the database is down
+        assert client.get("/metrics").status_code == 500  # not the count of 10 s ago
+        failing = False
+        assert _queued(client.get("/metrics").text, "q") == 1  # counted again at once
+
+
 def test_concurrent_scrapes_of_an_expired_count_make_one_call() -> None:
     """While one request counts, the others wait for its answer instead of counting too."""
     entered, second_call, release = threading.Event(), threading.Event(), threading.Event()
@@ -284,7 +307,9 @@ def test_a_finite_interval_of_zero_or_more_is_accepted(seconds: float) -> None:
     create_app(InMemoryBackend(), allow_unauthenticated=True, stats_cache_seconds=seconds)
 
 
-@pytest.mark.parametrize("seconds", [-1, -0.001, math.inf, -math.inf, math.nan, True, "10", None])
+@pytest.mark.parametrize(
+    "seconds", [-1, -0.001, math.inf, -math.inf, math.nan, 10**400, True, "10", None]
+)
 def test_any_other_interval_is_refused_at_startup(seconds: Any) -> None:
     with pytest.raises(ValueError, match="stats_cache_seconds"):
         create_app(InMemoryBackend(), allow_unauthenticated=True, stats_cache_seconds=seconds)
