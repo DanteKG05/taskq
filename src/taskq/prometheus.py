@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal
 
+from taskq.job import JobStatus
 from taskq.metrics import AttemptTotals
 
 MetricType = Literal["counter", "gauge", "summary", "untyped"]
@@ -194,4 +195,28 @@ def attempt_families(totals: Iterable[AttemptTotals]) -> list[MetricFamily]:
             "Time the handlers of finished attempts ran, in seconds, by queue, task and outcome.",
             duration_samples,
         ),
+    ]
+
+
+def job_families(stats: Mapping[str, Mapping[JobStatus, int]]) -> list[MetricFamily]:
+    """The family for `Backend.stats()` (D029), in the order of `stats`.
+
+    `taskq_jobs{queue,status}` is a gauge: the number of jobs a queue has in a
+    status, `status` being a `JobStatus` value (`queued`, `running`, `succeeded`
+    or `dead`). A queue with no jobs is not in `stats`, so it has no series; the
+    family itself is always present. The metric and label names are an interface
+    (D041).
+    """
+    samples = [
+        Sample({"queue": queue, "status": status.value}, count)
+        for queue, counts in stats.items()
+        for status, count in counts.items()
+    ]
+    return [
+        MetricFamily(
+            "taskq_jobs",
+            "gauge",
+            "Jobs by queue and status, as of the last count.",
+            samples,
+        )
     ]

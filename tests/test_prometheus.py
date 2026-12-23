@@ -11,7 +11,7 @@ import uuid
 
 import pytest
 
-from taskq import AttemptMetrics, AttemptResult, AttemptTotals, Outcome
+from taskq import AttemptMetrics, AttemptResult, AttemptTotals, JobStatus, Outcome
 from taskq.prometheus import (
     MetricFamily,
     Sample,
@@ -19,6 +19,7 @@ from taskq.prometheus import (
     _escape_label_value,
     _format_value,
     attempt_families,
+    job_families,
     render,
 )
 
@@ -367,3 +368,49 @@ def test_queue_and_task_names_with_special_characters_are_escaped() -> None:
         'taskq_attempts_total{queue="a\\\\b\\"c\\nd\\\\n\\\\\\"e",task="say \\"hi\\"\\n",'
         'outcome="succeeded"} 1'
     ]
+
+
+# --- Backend.stats ---
+
+
+def _counts(
+    queued: int = 0, running: int = 0, succeeded: int = 0, dead: int = 0
+) -> dict[JobStatus, int]:
+    return {
+        JobStatus.QUEUED: queued,
+        JobStatus.RUNNING: running,
+        JobStatus.SUCCEEDED: succeeded,
+        JobStatus.DEAD: dead,
+    }
+
+
+def test_job_counts_render_as_one_gauge_per_queue_and_status() -> None:
+    text = render(job_families({"mail": _counts(queued=3, dead=1), "sms": _counts(succeeded=7)}))
+
+    assert text == (
+        "# HELP taskq_jobs Jobs by queue and status, as of the last count.\n"
+        "# TYPE taskq_jobs gauge\n"
+        'taskq_jobs{queue="mail",status="queued"} 3\n'
+        'taskq_jobs{queue="mail",status="running"} 0\n'
+        'taskq_jobs{queue="mail",status="succeeded"} 0\n'
+        'taskq_jobs{queue="mail",status="dead"} 1\n'
+        'taskq_jobs{queue="sms",status="queued"} 0\n'
+        'taskq_jobs{queue="sms",status="running"} 0\n'
+        'taskq_jobs{queue="sms",status="succeeded"} 7\n'
+        'taskq_jobs{queue="sms",status="dead"} 0\n'
+    )
+
+
+def test_without_any_jobs_the_family_is_there_without_samples() -> None:
+    assert render(job_families({})) == (
+        "# HELP taskq_jobs Jobs by queue and status, as of the last count.\n"
+        "# TYPE taskq_jobs gauge\n"
+    )
+
+
+def test_a_queue_name_with_special_characters_is_escaped_in_job_counts() -> None:
+    text = render(job_families({NASTY: _counts(queued=1)}))
+
+    sample_lines = [line for line in text.splitlines() if line.startswith("taskq_jobs{")]
+    assert len(sample_lines) == 4
+    assert sample_lines[0] == 'taskq_jobs{queue="a\\\\b\\"c\\nd\\\\n\\\\\\"e",status="queued"} 1'
