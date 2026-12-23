@@ -15,6 +15,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue; `stats` counts jobs by status, in total, for one queue or for each queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
 - **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, workers wait for the next token instead of polling past it, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
+- **M7, job counts for Prometheus:** the admin API's `GET /metrics` serves how many jobs each queue has in each status in the Prometheus text format, counted at most every ten seconds (see [Metrics for Prometheus](#metrics-for-prometheus)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -48,9 +49,9 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`, `token_due_at`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
-| `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds` |
+| `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, and `job_families`, which turns `Backend.stats()` into `taskq_jobs` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, with bearer-token authentication |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, job counts at `GET /metrics`, with bearer-token authentication |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -63,7 +64,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving them, #95 and #96, is not yet done)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, is done; serving the attempt metrics from a worker, #96, is not yet)
 
 ## Usage (so far)
 
@@ -268,7 +269,7 @@ for queue, counts in backend.stats().items():  # backend.stats("mail") for one q
     print(queue, counts[JobStatus.QUEUED], counts[JobStatus.DEAD])
 ```
 
-Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)).
+Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)). The admin API's `GET /metrics` caches it for you, for ten seconds by default.
 
 Counts say how much is waiting; `oldest_due_age()` says whether workers keep up, which makes it the number to alert on. For now it is available from Python only, not from the command line or the admin API:
 
@@ -380,7 +381,7 @@ A traceback is the JSON object's `exception` string; in the text format its line
 
 ## HTTP API
 
-A small admin API over a backend, for looking up, enqueuing and re-driving jobs and setting a queue's rate limit without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
+A small admin API over a backend, for looking up, enqueuing and re-driving jobs, setting a queue's rate limit and scraping job counts without database access. It needs the optional `api` extra (FastAPI) and an ASGI server of your choice, here uvicorn. With the Postgres backend, as below, `DATABASE_URL` must be set and the tables migrated (`python -m taskq.migrate`):
 
 ```bash
 pip install -e ".[api]" uvicorn   # from a checkout of this repository
@@ -421,6 +422,7 @@ curl -X POST -H "Authorization: Bearer $TASKQ_API_TOKEN" \
     http://127.0.0.1:8000/jobs/3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10/redrive
 curl -X PUT -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/json" \
     -d '{"rate": 10, "burst": 20}' http://127.0.0.1:8000/queues/mail/rate-limit
+curl -H "Authorization: Bearer $TASKQ_API_TOKEN" http://127.0.0.1:8000/metrics
 ```
 
 | Request | Response |
@@ -433,6 +435,7 @@ curl -X PUT -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: applic
 | `PUT /queues/{queue}/rate-limit` | Body `{"rate": 10, "burst": 20}`. 200 `{"queue": "mail", "rate": 10.0, "burst": 20}`, the limit the queue now has; 422 for a rate or burst `RateLimit` refuses (a rate above 0 and finite, a burst from 1 to 2147483647, both numbers, no other fields). |
 | `GET /queues/{queue}/rate-limit` | 200 in the same shape; 404 `{"detail": "queue 'mail' has no rate limit"}` if there is none. |
 | `DELETE /queues/{queue}/rate-limit` | 204 with no body, also if the queue had no limit. |
+| `GET /metrics` | 200 with `taskq_jobs{queue="…",status="…"}`, one gauge per queue and status, in the Prometheus text format (`text/plain; version=0.0.4`); see [Metrics for Prometheus](#metrics-for-prometheus). |
 
 `GET /jobs/dead` is the API's `python -m taskq dead`, and `POST /jobs/{id}/redrive` its `redrive`, with the same effect (D015). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
 
@@ -454,6 +457,41 @@ Values are not converted (`"3"` is not 3), unknown fields are refused, and no st
 A client that may retry a request (after a timeout, for example) should send an `idempotency_key`: without one, every request adds a job. taskq does not check that a worker has a handler for `task`, and does not limit the size of a body; set that limit in the server or proxy in front of it.
 
 If the backend fails (for example the database is down), the response is a 500 and the cause is in the server's log. The OpenAPI schema is at `/openapi.json` (it needs the token too, and does not describe the authentication); the interactive docs pages are turned off.
+
+### Metrics for Prometheus
+
+`GET /metrics` returns one gauge per queue and status, in the Prometheus text format ([D041](DECISIONS.md)):
+
+```
+# HELP taskq_jobs Jobs by queue and status, as of the last count.
+# TYPE taskq_jobs gauge
+taskq_jobs{queue="mail",status="queued"} 3
+taskq_jobs{queue="mail",status="running"} 1
+taskq_jobs{queue="mail",status="succeeded"} 120
+taskq_jobs{queue="mail",status="dead"} 0
+```
+
+It needs the bearer token like every route except `/healthz`. A Prometheus scrape job sends it with `authorization`, here from a file that holds only the token:
+
+```yaml
+scrape_configs:
+  - job_name: taskq-admin
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/taskq-token
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
+```
+
+- **A queue with no jobs has no series.** `stats()` lists only queues that have a job, so when the last job of a queue is deleted its series disappears, and a queue that never had one never appears. To alert on a metric that stops coming, use `absent()`. A queue's four statuses are always all there, zeros included.
+- **The counts are up to ten seconds old.** Counting reads the whole jobs table (0.6 s at five million jobs, [D029](DECISIONS.md)), so the API counts at most once every `stats_cache_seconds` (default 10; 0 counts on every scrape) and serves that count to every scrape in between, counting once when several arrive together. Give an alert a `for:` longer than that and than your scrape interval. A failed count is not replaced by an old one: the scrape fails (HTTP 500) and Prometheus sets `up` to 0. Every API process keeps its own count.
+- **They are gauges.** `succeeded` goes down if you delete finished jobs and `dead` goes down when you re-drive them, so do not apply `rate()` to them. Series are four per queue that has a job: a queue per tenant means a series per tenant.
+- With `allow_unauthenticated=True` the page is as open as the rest of the API, and shows every queue's name.
+
+```python
+app = create_app(backend, token=token, stats_cache_seconds=30)  # count every 30 s at most
+```
 
 ### Authentication
 

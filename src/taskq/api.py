@@ -19,6 +19,9 @@
                         the same shape; 404 if the queue has no limit
     DELETE /queues/{queue}/rate-limit
                         lift the limit; 204, also if there was none (D027)
+    GET /metrics        job counts as `taskq_jobs{queue,status}` in the Prometheus
+                        text format, from a `stats()` that is at most
+                        `stats_cache_seconds` old (D041)
 
 Needs the optional `api` extra (from a checkout, `pip install -e ".[api]"`).
 `taskq` itself does not import this module, so the core library works without
@@ -37,7 +40,10 @@ import hashlib
 import hmac
 import math
 import re
+import threading
+import time
 import uuid
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -57,9 +63,11 @@ from taskq.job import (
     MAX_PRIORITY,
     MIN_PRIORITY,
     Job,
+    JobStatus,
     _require_storable_text,
     job_to_dict,
 )
+from taskq.prometheus import job_families, render
 from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
 
 # Longest queue name `POST /jobs` accepts, in characters. Postgres keeps the queue
@@ -79,6 +87,14 @@ DEAD_LIMIT_MAX = 1000
 
 # The largest Postgres `integer`, the type of the `max_attempts` column.
 _MAX_POSTGRES_INTEGER = 2**31 - 1
+
+# How long `GET /metrics` reuses the job counts, unless `stats_cache_seconds` says otherwise.
+# Each count reads the whole jobs table (D029), and a Prometheus server scrapes every 15 s
+# to a minute, so most scrapes within a few seconds of each other share one count.
+STATS_CACHE_SECONDS = 10.0
+
+# What a Prometheus server expects of the text exposition format, version 0.0.4 (D036).
+_METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
 class EnqueueRequest(BaseModel):
@@ -136,8 +152,40 @@ class RateLimitRequest(BaseModel):
     burst: int = Field(ge=1, le=MAX_BURST)
 
 
+class _CachedStats:
+    """`backend.stats()`, reused for `ttl` seconds by whoever asks (D041).
+
+    One lock covers both the check and the refresh, so when many scrapes arrive
+    after the count has expired, one asks the backend and the rest wait for its
+    answer instead of each reading the whole jobs table. A failed `stats()` is not
+    kept: the next caller asks again. The result is shared, so callers must not
+    change it.
+    """
+
+    def __init__(self, backend: Backend, ttl: float, clock: Callable[[], float]) -> None:
+        self._backend = backend
+        self._ttl = ttl
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._counted_at: float | None = None
+        self._stats: Mapping[str, Mapping[JobStatus, int]] = {}
+
+    def get(self) -> Mapping[str, Mapping[JobStatus, int]]:
+        with self._lock:
+            if self._counted_at is None or self._clock() - self._counted_at >= self._ttl:
+                self._stats = self._backend.stats()
+                # After the call, not before: a slow count is as fresh as it ends.
+                self._counted_at = self._clock()
+            return self._stats
+
+
 def create_app(
-    backend: Backend, *, token: str | None = None, allow_unauthenticated: bool = False
+    backend: Backend,
+    *,
+    token: str | None = None,
+    allow_unauthenticated: bool = False,
+    stats_cache_seconds: float = STATS_CACHE_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """Return an app that reads, enqueues and re-drives the jobs in `backend`.
 
@@ -148,12 +196,24 @@ def create_app(
     other than printable ASCII without spaces, so that a missing or mangled
     secret stops the application at startup.
 
+    `GET /metrics` counts jobs with `backend.stats()`, which reads the whole jobs
+    table on Postgres, so it reuses a count for `stats_cache_seconds` (0: count on
+    every request). `clock` returns seconds from a monotonic clock; tests pass a
+    fake one.
+
     Serve it with any ASGI server. The backend is shared by concurrent
     requests, so it must be thread-safe, as `PostgresBackend` and
     `InMemoryBackend` are.
     """
     if (token is None) != (allow_unauthenticated is True):  # both, or neither
         raise ValueError("pass either token=... or allow_unauthenticated=True")
+    # `not x >= 0` also refuses NaN. Infinity would cache the first count for ever.
+    if (
+        isinstance(stats_cache_seconds, bool)
+        or not isinstance(stats_cache_seconds, int | float)
+        or not 0 <= stats_cache_seconds < math.inf
+    ):
+        raise ValueError("stats_cache_seconds must be a finite number, 0 or more")
     # The message must not quote the token: it may end up in a log.
     if token is not None and not re.fullmatch(r"[!-~]+", token):
         raise ValueError("token must be non-empty printable ASCII without spaces")
@@ -296,6 +356,24 @@ def create_app(
         _require_queue_name(queue)
         backend.set_rate_limit(queue, None)
         return Response(status_code=204)
+
+    stats = _CachedStats(backend, float(stats_cache_seconds), clock)
+
+    # The scrape target of a Prometheus server. A queue with no jobs has no series, and
+    # the counts can be `stats_cache_seconds` old (D041). A failure in `stats()` is a 500,
+    # which a Prometheus server records as a failed scrape (`up` 0).
+    @app.get(
+        "/metrics",
+        responses={200: {"description": "Job counts in the Prometheus text format"}},
+    )
+    def metrics() -> Response:
+        text = render(job_families(stats.get()))
+        # `replace`: the in-memory backend accepts a queue name with a lone surrogate
+        # that no UTF-8 text can hold (D036); Postgres cannot store one.
+        return Response(
+            text.encode("utf-8", errors="replace"),
+            headers={"Content-Type": _METRICS_CONTENT_TYPE},
+        )
 
     # FastAPI's own 422 includes the rejected input. NaN or a lone surrogate in it
     # cannot be written as JSON, which would turn the 422 into a 500. This replaces
