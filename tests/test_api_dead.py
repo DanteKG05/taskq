@@ -472,8 +472,9 @@ def test_concurrent_bulk_redrives_re_drive_each_death_once(backend: Backend) -> 
         assert sum(counts) <= len(dead) and all(0 <= count <= 5 for count in counts)
         assert sum(status == "queued" for status, _ in _statuses(backend, *dead)) == sum(counts)
         # Calling again takes whatever was skipped.
-        while client.post("/jobs/dead/redrive", params={"limit": 5}).json()["redriven"]:
-            pass
+        for _ in range(len(dead)):  # bounded: a bug that never reaches 0 fails, not hangs
+            if not client.post("/jobs/dead/redrive", params={"limit": 5}).json()["redriven"]:
+                break
     assert _statuses(backend, *dead) == [("queued", 0)] * len(dead)
 
 

@@ -642,6 +642,17 @@ def test_redrive_dead_takes_the_newest_up_to_the_limit_of_one_queue_or_all(
     assert run_json_list(capsys, "dead") == []
 
 
+def test_redrive_dead_with_an_empty_queue_names_the_queue_called_empty(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As for `dead`, `--queue ""` is the queue `""`, not every queue."""
+    dead = kill(cli_db, "in-default")
+    assert run_json(capsys, "redrive-dead", "--queue", "") == {"redriven": 0}
+    stored = cli_db.get(dead.id)
+    assert stored is not None and stored.status is JobStatus.DEAD
+    assert run_json(capsys, "redrive-dead") == {"redriven": 1}
+
+
 def test_redrive_dead_limits_to_100_by_default(
     cli_db: PostgresBackend, jobs_conninfo: str, capsys: pytest.CaptureFixture[str]
 ) -> None:

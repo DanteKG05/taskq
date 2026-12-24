@@ -90,8 +90,8 @@ DEAD_LIMIT_DEFAULT = 100
 DEAD_LIMIT_MAX = 1000
 
 # The `?queue=` and `?limit=` of `GET /jobs/dead` and `POST /jobs/dead/redrive` (D025, D042).
-DeadQueueFilter = Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)]
-DeadLimit = Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)]
+_DeadQueueFilter = Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)]
+_DeadLimit = Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)]
 
 # The largest Postgres `integer`, the type of the `max_attempts` column.
 _MAX_POSTGRES_INTEGER = 2**31 - 1
@@ -267,7 +267,7 @@ def create_app(
     # "" (as enqueue would), it does not mean "every queue": leave the parameter out.
     @app.get("/jobs/dead")
     def list_dead_jobs(
-        queue: DeadQueueFilter = None, limit: DeadLimit = DEAD_LIMIT_DEFAULT
+        queue: _DeadQueueFilter = None, limit: _DeadLimit = DEAD_LIMIT_DEFAULT
     ) -> JSONResponse:
         _require_storable_queue_filter(queue)
         return JSONResponse([job_to_dict(job) for job in backend.list_dead(queue, limit=limit)])
@@ -277,7 +277,7 @@ def create_app(
     # so nothing in the app stops a cross-site form post from making it: see D042.
     @app.post("/jobs/dead/redrive")
     def redrive_dead_jobs(
-        queue: DeadQueueFilter = None, limit: DeadLimit = DEAD_LIMIT_DEFAULT
+        queue: _DeadQueueFilter = None, limit: _DeadLimit = DEAD_LIMIT_DEFAULT
     ) -> JSONResponse:
         _require_storable_queue_filter(queue)
         # Fewer than `limit`, even 0, does not prove that no dead job is left: Postgres skips

@@ -333,7 +333,7 @@ python -m taskq redrive 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
 
 `redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything. A usage error exits 2, as for `get`.
 
-After an outage, `redrive-dead` sends up to `--limit` dead jobs (default 100, the newest first, of `--queue` or of every queue) back to the queue in one step and prints how many it re-drove, as `{"redriven": N}`. Each job is changed as `redrive` changes it, and several calls at once never re-drive the same death twice. Try a few before the rest:
+After an outage, `redrive-dead` sends up to `--limit` dead jobs (default 100, the newest first, of `--queue` or of every queue) back to the queue in one step and prints how many it re-drove, as `{"redriven": N}`. Each job is changed as `redrive` changes it, and several calls at once never re-drive the same death twice ([D039](DECISIONS.md)). Try a few before the rest:
 
 ```bash
 python -m taskq redrive-dead --queue mail --limit 10   # {"redriven": 10}
@@ -440,7 +440,7 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" http://127.0.0.1:8000/metrics
 | `GET /jobs/{id}` | 200 with the job, the same fields as `python -m taskq get`; 404 `{"detail": "no job <id>"}` if there is none; 422 if the id is not a UUID. |
 | `POST /jobs` | 201 with the job it added; 200 with the stored job, and nothing added, if the queue already has one with that `idempotency_key`; 422 if the body is not a valid job. |
 | `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; leave it out for every queue, an empty value names the queue `""`) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
-| `POST /jobs/{id}/redrive` | 200 with the job, now `queued`, due at once, `attempts` back to 0 and `last_error` kept; 404 `{"detail": "no job <id>"}` if there is none; 409 `{"detail": "…"}` if the job is not dead; 422 if the id is not a UUID. Takes no body. |
+| `POST /jobs/{id}/redrive` | (`POST /jobs/dead/redrive` below is the bulk route, not an id.) 200 with the job, now `queued`, due at once, `attempts` back to 0 and `last_error` kept; 404 `{"detail": "no job <id>"}` if there is none; 409 `{"detail": "…"}` if the job is not dead; 422 if the id is not a UUID. Takes no body. |
 | `POST /jobs/dead/redrive` | 200 `{"redriven": N}` after sending up to `?limit=` dead jobs, newest first, back to the queue in one step. Optional `?queue=` and `?limit=` (1 to 1000, default 100), checked exactly as for `GET /jobs/dead`; 422 for anything else, and nothing changes. Takes no body. |
 | `PUT /queues/{queue}/rate-limit` | Body `{"rate": 10, "burst": 20}`. 200 `{"queue": "mail", "rate": 10.0, "burst": 20}`, the limit the queue now has; 422 for a rate or burst `RateLimit` refuses (a rate above 0 and finite, a burst from 1 to 2147483647, both numbers, no other fields). |
 | `GET /queues/{queue}/rate-limit` | 200 in the same shape; 404 `{"detail": "queue 'mail' has no rate limit"}` if there is none. |
