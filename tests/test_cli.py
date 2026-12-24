@@ -108,6 +108,16 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["redrive"],
         ["redrive", "not-a-uuid"],
         ["redrive", str(uuid.uuid4()), "extra"],
+        ["redrive-dead", "extra"],
+        ["redrive-dead", "--limit"],
+        ["redrive-dead", "--limit", "many"],
+        ["redrive-dead", "--limit", "1.5"],
+        ["redrive-dead", "--limit", "1_000"],
+        ["redrive-dead", "--limit", "\uff15"],  # a full-width digit
+        ["redrive-dead", "--limit", "0"],
+        ["redrive-dead", "--limit", "-1"],
+        ["redrive-dead", "--limit", str(2**63)],  # more than Postgres accepts as a LIMIT
+        ["redrive-dead", "--queue"],
         ["stats", "extra"],
         ["stats", "--queue"],
         ["stats", "--by-queue", "extra"],
@@ -221,6 +231,7 @@ def test_enqueue_names_the_text_field_job_refuses(
         ["get", str(uuid.uuid4())],
         ["dead"],
         ["redrive", str(uuid.uuid4())],
+        ["redrive-dead"],
         ["stats"],
         ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
@@ -248,6 +259,7 @@ def test_a_missing_database_url_exits_2(
     "argv",
     [
         ["dead", "--queue", "\udcff"],
+        ["redrive-dead", "--queue", "\udcff"],
         ["stats", "--queue", "\udcff"],
         ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
         ["rate-limit", "show", "\udcff"],
@@ -271,6 +283,7 @@ def test_a_lone_surrogate_argument_exits_2(
         ["get", str(uuid.uuid4())],
         ["dead"],
         ["redrive", str(uuid.uuid4())],
+        ["redrive-dead"],
         ["stats"],
         ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
@@ -438,6 +451,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         ["get", str(uuid.uuid4())],
         ["dead"],
         ["redrive", str(uuid.uuid4())],
+        ["redrive-dead"],
         ["stats"],
         ["stats", "--by-queue"],
         ["rate-limit", "set", "q", "--rate", "5", "--burst", "5"],
@@ -449,6 +463,7 @@ def test_a_payload_postgres_cannot_store_exits_1_and_stores_nothing(
         "get",
         "dead",
         "redrive",
+        "redrive-dead",
         "stats",
         "stats-by-queue",
         "rate-limit-set",
@@ -469,7 +484,7 @@ def test_an_unmigrated_database_says_to_run_the_migrations(
         assert "python -m taskq.migrate" in err
 
 
-# --- dead letters: `dead` and `redrive` (D015, D019) ---
+# --- dead letters: `dead`, `redrive` and `redrive-dead` (D015, D019, D042) ---
 
 
 def kill(backend: PostgresBackend, task: str, *, queue: str = "default") -> Job:
@@ -583,6 +598,82 @@ def test_redriving_a_job_twice_fails_the_second_time(
     code, out, err = run(capsys, "redrive", str(dead.id))
     assert (code, out) == (1, "")
     assert "is not dead" in err and "no job" not in err
+
+
+def test_redrive_dead_requeues_every_dead_job_and_prints_the_count(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = kill(cli_db, "first")
+    second = kill(cli_db, "second", queue="mail")
+    queued = cli_db.enqueue(Job(task="queued"))  # not dead: left alone
+    code, out, err = run(capsys, "redrive-dead")
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {"redriven": 2}
+    for job in (first, second):
+        stored = cli_db.get(job.id)
+        assert stored is not None
+        assert (stored.status, stored.attempts, stored.last_error) == (JobStatus.QUEUED, 0, "boom")
+    assert cli_db.get(queued.id) == queued
+    assert run_json_list(capsys, "dead") == []
+    claimed = cli_db.claim("mail")
+    assert claimed is not None and claimed.id == second.id and claimed.attempts == 1
+
+
+def test_redrive_dead_with_no_dead_jobs_prints_zero_and_exits_0(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_db.enqueue(Job(task="still-queued"))
+    assert run_json(capsys, "redrive-dead") == {"redriven": 0}
+
+
+def test_redrive_dead_takes_the_newest_up_to_the_limit_of_one_queue_or_all(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kill(cli_db, "a")
+    kill(cli_db, "m1", queue="mail")
+    kill(cli_db, "m2", queue="mail")
+    kill(cli_db, "b")
+    assert run_json(capsys, "redrive-dead", "--queue", "nothing-here") == {"redriven": 0}
+    assert run_json(capsys, "redrive-dead", "--queue", "mail", "--limit", "1") == {"redriven": 1}
+    assert [j["task"] for j in run_json_list(capsys, "dead")] == ["b", "m1", "a"]  # m2 went
+    assert run_json(capsys, "redrive-dead", "--limit", "2") == {"redriven": 2}
+    assert [j["task"] for j in run_json_list(capsys, "dead")] == ["a"]  # b and m1 went
+    assert run_json(capsys, "redrive-dead") == {"redriven": 1}
+    assert run_json_list(capsys, "dead") == []
+
+
+def test_redrive_dead_with_an_empty_queue_names_the_queue_called_empty(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As for `dead`, `--queue ""` is the queue `""`, not every queue."""
+    dead = kill(cli_db, "in-default")
+    assert run_json(capsys, "redrive-dead", "--queue", "") == {"redriven": 0}
+    stored = cli_db.get(dead.id)
+    assert stored is not None and stored.status is JobStatus.DEAD
+    assert run_json(capsys, "redrive-dead") == {"redriven": 1}
+
+
+def test_redrive_dead_limits_to_100_by_default(
+    cli_db: PostgresBackend, jobs_conninfo: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with psycopg.connect(jobs_conninfo) as conn:
+        conn.execute(
+            "INSERT INTO taskq_jobs (id, queue, task, payload, status, attempts, max_attempts,"
+            " run_at) SELECT gen_random_uuid(), 'default', 't', '{}', 'dead', 1, 1, now()"
+            " FROM generate_series(1, 101)"
+        )
+    assert run_json(capsys, "redrive-dead") == {"redriven": 100}
+    assert len(run_json_list(capsys, "dead")) == 1
+    assert run_json(capsys, "redrive-dead", "--limit", "5") == {"redriven": 1}
+
+
+def test_redrive_dead_prints_only_the_count(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kill(cli_db, "boom")
+    code, out, err = run(capsys, "redrive-dead")
+    assert (code, err) == (0, "")
+    assert out == '{\n  "redriven": 1\n}\n'  # indented, like every other command (D016)
 
 
 # --- queue statistics: `stats` (D029, D030) ---

@@ -5,6 +5,7 @@
     python -m taskq get JOB_ID
     python -m taskq dead [--queue Q] [--limit N]
     python -m taskq redrive JOB_ID
+    python -m taskq redrive-dead [--queue Q] [--limit N]
     python -m taskq stats [--queue Q | --by-queue]
     python -m taskq rate-limit set QUEUE --rate R --burst B
     python -m taskq rate-limit show QUEUE
@@ -15,7 +16,8 @@
 
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
-`dead` prints a JSON array of them, newest first. `stats` prints one object of
+`dead` prints a JSON array of them, newest first. `redrive-dead` re-drives up to
+`--limit` of them in one step and prints `{"redriven": N}` (D042). `stats` prints one object of
 job counts by status, for one queue or summed over all of them (D030), or with
 `--by-queue` one such object for each queue that has jobs (D040).
 `rate-limit` prints `{"queue", "rate", "burst"}` (D027): `set` and `show` the
@@ -144,6 +146,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     redrive.add_argument("job_id", type=uuid.UUID, metavar="JOB_ID", help="the job's UUID")
     redrive.set_defaults(func=_redrive)
+
+    redrive_dead = commands.add_parser(
+        "redrive-dead",
+        help="send up to --limit dead jobs, newest first, back to the queue in one step; "
+        'print {"redriven": N}',
+    )
+    redrive_dead.add_argument("--queue", help="only this queue (default: every queue)")
+    redrive_dead.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=DEAD_LIMIT_DEFAULT,
+        help="at most this many jobs (default: %(default)s)",
+    )
+    redrive_dead.set_defaults(func=_redrive_dead)
 
     stats = commands.add_parser("stats", help="print job counts by status as a JSON object")
     stats_scope = stats.add_mutually_exclusive_group()
@@ -290,6 +306,14 @@ def _redrive(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     _print_job(job)
+    return 0
+
+
+def _redrive_dead(args: argparse.Namespace) -> int:
+    # Fewer than `--limit` (even 0) does not prove that no dead job is left: Postgres
+    # skips rows another call holds (D039).
+    count = _backend().redrive_dead(args.queue, limit=args.limit)
+    _print_json({"redriven": count})
     return 0
 
 
