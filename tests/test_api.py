@@ -161,6 +161,7 @@ def test_the_api_has_these_operations_and_no_others(memory_client: TestClient) -
         "/healthz": ["get"],
         "/jobs": ["post"],
         "/jobs/dead": ["get"],
+        "/jobs/dead/redrive": ["post"],
         "/jobs/{job_id}": ["get"],
         "/jobs/{job_id}/redrive": ["post"],
         "/metrics": ["get"],

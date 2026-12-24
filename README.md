@@ -12,8 +12,8 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)).
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts; `redrive_dead()` does the same for up to `limit` of them in one step.
-- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs and `redrive` sends one back to the queue; `stats` counts jobs by status, in total, for one queue or for each queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
-- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
+- **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs, `redrive` sends one back to the queue and `redrive-dead` sends up to `--limit` of them back in one step; `stats` counts jobs by status, in total, for one queue or for each queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
+- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive (one job or up to `limit` at once) and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, workers wait for the next token instead of polling past it, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 - **M7, job counts for Prometheus:** the admin API's `GET /metrics` serves how many jobs each queue has in each status in the Prometheus text format, counted at most every ten seconds (see [Metrics for Prometheus](#metrics-for-prometheus)).
 
@@ -42,7 +42,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), so the in-memory backend accepts the same jobs ([D038](DECISIONS.md)) |
 | `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
-| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead` and `redrive` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
+| `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead`, `redrive` and `redrive-dead` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
@@ -51,7 +51,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
 | `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, and `job_families`, which turns `Backend.stats()` into `taskq_jobs` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs, set, show and clear a queue's rate limit, job counts at `GET /metrics`, with bearer-token authentication |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs (one at a time or in bulk), set, show and clear a queue's rate limit, job counts at `GET /metrics`, with bearer-token authentication |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -62,7 +62,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
-- [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90)
+- [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, is done; serving the attempt metrics from a worker, #96, is not yet)
 
@@ -331,7 +331,16 @@ python -m taskq dead --queue mail --limit 20 | jq -r '.[] | "\(.id) \(.task) \(.
 python -m taskq redrive 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
 ```
 
-`redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything. The command line has no option to re-drive many jobs at once yet (#115; from Python, use `redrive_dead`); loop over `dead` instead, for example `python -m taskq dead --queue mail | jq -r '.[].id' | xargs -n1 python -m taskq redrive`. A usage error exits 2, as for `get`.
+`redrive` exits 1 with `no job <id>` if the id is unknown, and with `job <id> is not dead (status is now …)` if the job is not dead, for example because another operator re-drove it after you listed it. Neither changes anything. A usage error exits 2, as for `get`.
+
+After an outage, `redrive-dead` sends up to `--limit` dead jobs (default 100, the newest first, of `--queue` or of every queue) back to the queue in one step and prints how many it re-drove, as `{"redriven": N}`. Each job is changed as `redrive` changes it, and several calls at once never re-drive the same death twice. Try a few before the rest:
+
+```bash
+python -m taskq redrive-dead --queue mail --limit 10   # {"redriven": 10}
+python -m taskq redrive-dead --queue mail              # the next up to 100
+```
+
+A result below `--limit`, even 0, does not prove that no dead job is left: Postgres skips jobs that another call has locked, so run `dead` to check. Do not loop on it until it prints 0 while the cause is not fixed: jobs that die again are the newest, so each round takes them again ([D039](DECISIONS.md), [D042](DECISIONS.md)). `--limit` is checked like `dead --limit`; exit codes are as for `dead`.
 
 Count the jobs by status, for one queue or, without `--queue`, all queues added together. The output is one JSON object with a key for every status, 0 included:
 
@@ -432,12 +441,15 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" http://127.0.0.1:8000/metrics
 | `POST /jobs` | 201 with the job it added; 200 with the stored job, and nothing added, if the queue already has one with that `idempotency_key`; 422 if the body is not a valid job. |
 | `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; leave it out for every queue, an empty value names the queue `""`) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
 | `POST /jobs/{id}/redrive` | 200 with the job, now `queued`, due at once, `attempts` back to 0 and `last_error` kept; 404 `{"detail": "no job <id>"}` if there is none; 409 `{"detail": "…"}` if the job is not dead; 422 if the id is not a UUID. Takes no body. |
+| `POST /jobs/dead/redrive` | 200 `{"redriven": N}` after sending up to `?limit=` dead jobs, newest first, back to the queue in one step. Optional `?queue=` and `?limit=` (1 to 1000, default 100), checked exactly as for `GET /jobs/dead`; 422 for anything else, and nothing changes. Takes no body. |
 | `PUT /queues/{queue}/rate-limit` | Body `{"rate": 10, "burst": 20}`. 200 `{"queue": "mail", "rate": 10.0, "burst": 20}`, the limit the queue now has; 422 for a rate or burst `RateLimit` refuses (a rate above 0 and finite, a burst from 1 to 2147483647, both numbers, no other fields). |
 | `GET /queues/{queue}/rate-limit` | 200 in the same shape; 404 `{"detail": "queue 'mail' has no rate limit"}` if there is none. |
 | `DELETE /queues/{queue}/rate-limit` | 204 with no body, also if the queue had no limit. |
 | `GET /metrics` | 200 with `taskq_jobs{queue="…",status="…"}`, one gauge per queue and status, in the Prometheus text format (`text/plain; version=0.0.4`); see [Metrics for Prometheus](#metrics-for-prometheus). |
 
-`GET /jobs/dead` is the API's `python -m taskq dead`, and `POST /jobs/{id}/redrive` its `redrive`, with the same effect (D015). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
+`GET /jobs/dead` is the API's `python -m taskq dead`, `POST /jobs/{id}/redrive` its `redrive` and `POST /jobs/dead/redrive` its `redrive-dead`, with the same effect (D015, D039). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
+
+`POST /jobs/dead/redrive` re-drives up to `limit` jobs in one request, so a single call can make 1000 failed jobs run again. A `redriven` below `limit`, even 0, does not prove that no dead job is left (Postgres skips jobs that another call has locked; [D039](DECISIONS.md)), and a client that repeats the call until it returns 0 while the cause is not fixed takes the jobs that died again each time. Like `POST /jobs/{id}/redrive` it takes no body, so a cross-site form post can make the request. With a token nothing can: a page on another site cannot send the `Authorization` header. With `allow_unauthenticated=True`, nothing in taskq protects the route, and the proxy that authenticates callers must also refuse cross-site requests ([D042](DECISIONS.md)).
 
 The rate-limit routes are `set_rate_limit`, `get_rate_limit` and `set_rate_limit(queue, None)` with the semantics of [D026](DECISIONS.md): a limit replaced by the same one keeps its tokens, a limit set after a `DELETE` starts full. A queue name may contain `/` or other characters if the client escapes them as for any URL path (`/queues/tenant%2F42/rate-limit` or `/queues/tenant/42/rate-limit`), is at most 255 characters, and may not contain NUL (422). Whoever holds the token can slow a queue to a crawl or lift its limit, so it is as much an operator's power as re-driving.
 

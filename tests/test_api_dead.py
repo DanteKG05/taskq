@@ -1,4 +1,5 @@
-"""`GET /jobs/dead` and `POST /jobs/{id}/redrive` on the admin HTTP API (DECISIONS.md D025).
+"""`GET /jobs/dead`, `POST /jobs/{id}/redrive` and `POST /jobs/dead/redrive` on the admin HTTP API
+(DECISIONS.md D025, D042).
 
 Tests that take the `backend` fixture run against the in-memory backend and
 Postgres; the rest need no database.
@@ -39,6 +40,12 @@ class _RecordingBackend(InMemoryBackend):
     def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
         self.calls += 1
         return super().redrive(job_id, now=now)
+
+    def redrive_dead(
+        self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+    ) -> int:
+        self.calls += 1
+        return super().redrive_dead(queue, limit, now=now)
 
 
 def _client(backend: Backend) -> TestClient:
@@ -270,7 +277,8 @@ def test_concurrent_redrives_of_one_job_succeed_exactly_once(
     assert backend.claim("default") is None
 
 
-@pytest.mark.parametrize("job_id", ["42", "not-a-uuid", "dead", str(uuid.uuid4())[:-1]])
+# "dead" is not here: `POST /jobs/dead/redrive` is the bulk route (D042).
+@pytest.mark.parametrize("job_id", ["42", "not-a-uuid", "deadbeef", str(uuid.uuid4())[:-1]])
 def test_redrive_with_a_malformed_id_is_422_and_never_reaches_the_backend(job_id: str) -> None:
     backend = _RecordingBackend()
     with _client(backend) as client:
@@ -288,6 +296,185 @@ def test_only_the_documented_methods_are_allowed() -> None:
         assert client.put(f"/jobs/{uuid.uuid4()}/redrive").status_code == 405
         assert client.post("/jobs/dead").status_code == 405
         assert client.delete("/jobs/dead").status_code == 405
+        assert client.get("/jobs/dead/redrive").status_code == 405
+        assert client.put("/jobs/dead/redrive").status_code == 405
+        assert client.delete("/jobs/dead/redrive").status_code == 405
+
+
+# POST /jobs/dead/redrive (D042)
+
+
+def _statuses(backend: Backend, *jobs: Job) -> list[tuple[str, int]]:
+    return [
+        (_stored(backend, job.id)["status"], _stored(backend, job.id)["attempts"]) for job in jobs
+    ]
+
+
+def test_bulk_redrive_requeues_every_dead_job_and_a_worker_can_claim_them(
+    backend: Backend,
+) -> None:
+    first = _kill(backend, "first")
+    second = _kill(backend, "second", queue="mail")
+    backend.enqueue(Job(task="still-queued"))
+    with _client(backend) as client:
+        response = client.post("/jobs/dead/redrive")
+        listed_after = client.get("/jobs/dead").json()
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"redriven": 2}
+    assert _statuses(backend, first, second) == [("queued", 0), ("queued", 0)]
+    assert _stored(backend, first.id)["last_error"] == "boom"  # kept as history (D015)
+    assert listed_after == []
+    claimed = backend.claim("mail")
+    assert claimed is not None and claimed.id == second.id and claimed.attempts == 1
+
+
+def test_bulk_redrive_with_no_dead_jobs_is_zero(backend: Backend) -> None:
+    queued = backend.enqueue(Job(task="still-queued"))
+    with _client(backend) as client:
+        response = client.post("/jobs/dead/redrive")
+    assert (response.status_code, response.json()) == (200, {"redriven": 0})
+    assert _stored(backend, queued.id) == job_to_dict(queued)
+
+
+def test_bulk_redrive_takes_the_newest_up_to_the_limit_and_filters_by_queue(
+    backend: Backend,
+) -> None:
+    a = _kill(backend, "a")
+    m1 = _kill(backend, "m1", queue="mail")
+    m2 = _kill(backend, "m2", queue="mail")
+    b = _kill(backend, "b")
+    with _client(backend) as client:
+        assert client.post("/jobs/dead/redrive", params={"queue": "nothing-here"}).json() == {
+            "redriven": 0
+        }
+        assert client.post("/jobs/dead/redrive", params={"queue": "mail", "limit": 1}).json() == {
+            "redriven": 1
+        }
+        # The newest of the mail queue's two went, as `GET /jobs/dead?queue=mail&limit=1` shows.
+        assert _statuses(backend, a, m1, m2, b) == [
+            ("dead", 1),
+            ("dead", 1),
+            ("queued", 0),
+            ("dead", 1),
+        ]
+        assert client.post("/jobs/dead/redrive", params={"limit": 2}).json() == {"redriven": 2}
+        # Newest first among what is left: b and m1 (a is the oldest).
+        assert _statuses(backend, a, m1, m2, b) == [
+            ("dead", 1),
+            ("queued", 0),
+            ("queued", 0),
+            ("queued", 0),
+        ]
+        assert client.post("/jobs/dead/redrive").json() == {"redriven": 1}
+    assert _statuses(backend, a) == [("queued", 0)]
+
+
+def test_an_empty_queue_filter_names_the_queue_called_empty_for_bulk_redrive_too(
+    backend: Backend,
+) -> None:
+    dead = _kill(backend, "in-default")
+    with _client(backend) as client:
+        assert client.post("/jobs/dead/redrive", params={"queue": ""}).json() == {"redriven": 0}
+        assert _statuses(backend, dead) == [("dead", 1)]
+        assert client.post("/jobs/dead/redrive").json() == {"redriven": 1}
+
+
+def test_bulk_redrive_default_limit_is_the_backends(backend: Backend) -> None:
+    assert inspect.signature(backend.redrive_dead).parameters["limit"].default == DEAD_LIMIT_DEFAULT
+    for number in range(DEAD_LIMIT_DEFAULT + 1):
+        _kill(backend, f"t{number}")
+    with _client(backend) as client:
+        assert client.post("/jobs/dead/redrive").json() == {"redriven": DEAD_LIMIT_DEFAULT}
+        assert len(client.get("/jobs/dead").json()) == 1
+
+
+def test_the_largest_bulk_limit_is_accepted() -> None:
+    with _client(InMemoryBackend()) as client:
+        response = client.post("/jobs/dead/redrive", params={"limit": DEAD_LIMIT_MAX})
+    assert (response.status_code, response.json()) == (200, {"redriven": 0})
+
+
+@pytest.mark.parametrize(
+    "limit", ["0", "-1", str(DEAD_LIMIT_MAX + 1), str(2**63), "abc", "1.5", "1e2", ""]
+)
+def test_a_bulk_limit_out_of_range_is_422_and_never_reaches_the_backend(limit: str) -> None:
+    backend = _RecordingBackend()
+    dead = _kill(backend, "boom")
+    backend.calls = 0
+    with _client(backend) as client:
+        response = client.post("/jobs/dead/redrive", params={"limit": limit})
+    assert response.status_code == 422
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["query", "limit"]
+    assert sorted(error) == ["loc", "msg", "type"]  # not the input (D024)
+    assert backend.calls == 0
+    assert _stored(backend, dead.id)["status"] == "dead"
+
+
+@pytest.mark.parametrize(
+    "queue", ["a\x00b", "\x00", "x" * (MAX_QUEUE_LENGTH + 1)], ids=["nul", "only-nul", "too-long"]
+)
+def test_a_bulk_queue_filter_postgres_cannot_compare_with_is_422(queue: str) -> None:
+    backend = _RecordingBackend()
+    dead = _kill(backend, "boom")
+    backend.calls = 0
+    with _client(backend) as client:
+        response = client.post("/jobs/dead/redrive", params={"queue": queue})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["query", "queue"]
+    assert backend.calls == 0
+    assert _stored(backend, dead.id)["status"] == "dead"
+
+
+def test_the_longest_bulk_queue_filter_is_accepted(backend: Backend) -> None:
+    queue = "q" * MAX_QUEUE_LENGTH
+    dead = _kill(backend, "long-queue", queue=queue)
+    with _client(backend) as client:
+        response = client.post("/jobs/dead/redrive", params={"queue": queue})
+    assert response.json() == {"redriven": 1}
+    assert _statuses(backend, dead) == [("queued", 0)]
+
+
+def test_bulk_redrive_is_not_taken_for_a_job_redrive() -> None:
+    """`/jobs/{job_id}/redrive` would answer 422 to "dead" if it were matched first."""
+
+    class NoSingleRedrive(InMemoryBackend):
+        def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
+            raise AssertionError("POST /jobs/dead/redrive must not re-drive one job")
+
+    with _client(NoSingleRedrive()) as client:
+        bulk = client.post("/jobs/dead/redrive")
+        other = client.post("/jobs/not-a-uuid/redrive")
+    assert (bulk.status_code, bulk.json()) == (200, {"redriven": 0})
+    assert other.status_code == 422  # ordinary non-UUIDs are still refused
+
+
+def test_a_single_re_drive_still_works_next_to_the_bulk_route(backend: Backend) -> None:
+    dead = _kill(backend, "boom")
+    with _client(backend) as client:
+        response = client.post(f"/jobs/{dead.id}/redrive")
+    assert response.status_code == 200
+    assert response.json()["id"] == str(dead.id)
+
+
+def test_concurrent_bulk_redrives_re_drive_each_death_once(backend: Backend) -> None:
+    dead = [_kill(backend, f"t{number}") for number in range(12)]
+    clients = 4
+    with _client(backend) as client, ThreadPoolExecutor(clients) as threads:
+        requests = [
+            threads.submit(client.post, "/jobs/dead/redrive", params={"limit": 5})
+            for _ in range(clients)
+        ]
+        counts = [request.result(timeout=30).json()["redriven"] for request in requests]
+        # Postgres may skip rows another call holds, so the calls can add up to less than 12.
+        # A job taken twice would be counted twice, so the sum is never more than the jobs.
+        assert sum(counts) <= len(dead) and all(0 <= count <= 5 for count in counts)
+        assert sum(status == "queued" for status, _ in _statuses(backend, *dead)) == sum(counts)
+        # Calling again takes whatever was skipped.
+        while client.post("/jobs/dead/redrive", params={"limit": 5}).json()["redriven"]:
+            pass
+    assert _statuses(backend, *dead) == [("queued", 0)] * len(dead)
 
 
 # Failures and threads
@@ -300,9 +487,19 @@ class _UnreachableBackend(InMemoryBackend):
     def redrive(self, job_id: uuid.UUID, *, now: datetime | None = None) -> Job:
         raise ConnectionError("could not connect to postgresql://taskq:hunter2@db")
 
+    def redrive_dead(
+        self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+    ) -> int:
+        raise ConnectionError("could not connect to postgresql://taskq:hunter2@db")
+
 
 @pytest.mark.parametrize(
-    ("method", "path"), [("GET", "/jobs/dead"), ("POST", f"/jobs/{uuid.uuid4()}/redrive")]
+    ("method", "path"),
+    [
+        ("GET", "/jobs/dead"),
+        ("POST", f"/jobs/{uuid.uuid4()}/redrive"),
+        ("POST", "/jobs/dead/redrive"),
+    ],
 )
 def test_backend_failure_is_a_500_that_does_not_leak_the_error(method: str, path: str) -> None:
     app = create_app(_UnreachableBackend(), allow_unauthenticated=True)
@@ -333,10 +530,17 @@ def test_the_backend_is_called_off_the_event_loop() -> None:
             note()
             raise KeyError(job_id)
 
+        def redrive_dead(
+            self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
+        ) -> int:
+            note()
+            return 0
+
     with _client(Probe()) as client:
         client.get("/jobs/dead")
         client.post(f"/jobs/{uuid.uuid4()}/redrive")
-    assert on_event_loop == [False, False]
+        client.post("/jobs/dead/redrive")
+    assert on_event_loop == [False, False, False]
 
 
 # Authentication (D023)
@@ -348,6 +552,8 @@ def test_the_backend_is_called_off_the_event_loop() -> None:
         ("GET", "/jobs/dead"),
         ("GET", "/jobs/dead?limit=0"),
         ("POST", f"/jobs/{uuid.uuid4()}/redrive"),
+        ("POST", "/jobs/dead/redrive"),
+        ("POST", "/jobs/dead/redrive?limit=0"),
     ],
 )
 def test_the_dead_letter_routes_need_the_token(method: str, path: str) -> None:
@@ -359,12 +565,16 @@ def test_the_dead_letter_routes_need_the_token(method: str, path: str) -> None:
     assert backend.calls == 0
 
 
-def test_the_token_gives_access_to_both_routes() -> None:
+def test_the_token_gives_access_to_all_three_routes() -> None:
     backend = InMemoryBackend()
     dead = _kill(backend, "boom")
+    other = _kill(backend, "other")
     with TestClient(create_app(backend, token=TOKEN)) as client:
         listed = client.get("/jobs/dead", headers=AUTH)
         redriven = client.post(f"/jobs/{dead.id}/redrive", headers=AUTH)
-    assert listed.json() == [job_to_dict(dead)]
+        bulk = client.post("/jobs/dead/redrive", headers=AUTH)
+    assert listed.json() == [job_to_dict(other), job_to_dict(dead)]
     assert redriven.status_code == 200
     assert redriven.json()["status"] == "queued"
+    assert (bulk.status_code, bulk.json()) == (200, {"redriven": 1})  # `other`; `dead` is queued
+    assert _stored(backend, other.id)["status"] == "queued"

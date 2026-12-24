@@ -5,6 +5,10 @@
                         422 if `job_id` is not a UUID
     GET /jobs/dead      the dead jobs, newest first, as an array of `job_to_dict`
                         (`?queue=` and `?limit=`, 1 to 1000, default 100)
+    POST /jobs/dead/redrive
+                        send up to `?limit=` dead jobs (newest first, of `?queue=` or
+                        every queue) back to the queue in one step; 200 with
+                        {"redriven": N} (D042)
     POST /jobs/{job_id}/redrive
                         send a dead job back to the queue with fresh attempts and
                         return it; 404 if there is no such job, 409 if it is not dead
@@ -84,6 +88,10 @@ MAX_PAYLOAD_DEPTH = 100
 # of `Backend.list_dead`, as for `python -m taskq dead`), and at most MAX.
 DEAD_LIMIT_DEFAULT = 100
 DEAD_LIMIT_MAX = 1000
+
+# The `?queue=` and `?limit=` of `GET /jobs/dead` and `POST /jobs/dead/redrive` (D025, D042).
+DeadQueueFilter = Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)]
+DeadLimit = Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)]
 
 # The largest Postgres `integer`, the type of the `max_attempts` column.
 _MAX_POSTGRES_INTEGER = 2**31 - 1
@@ -259,16 +267,22 @@ def create_app(
     # "" (as enqueue would), it does not mean "every queue": leave the parameter out.
     @app.get("/jobs/dead")
     def list_dead_jobs(
-        queue: Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)] = None,
-        limit: Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)] = DEAD_LIMIT_DEFAULT,
+        queue: DeadQueueFilter = None, limit: DeadLimit = DEAD_LIMIT_DEFAULT
     ) -> JSONResponse:
-        # A NUL in the filter would reach Postgres, which cannot compare with it.
-        if queue is not None:
-            try:
-                _require_storable_text(queue, "queue")
-            except ValueError as exc:
-                raise _refusal(exc, "query", "queue") from None
+        _require_storable_queue_filter(queue)
         return JSONResponse([job_to_dict(job) for job in backend.list_dead(queue, limit=limit)])
+
+    # Also before `/jobs/{job_id}/redrive`, which would take "dead" for a job id and answer
+    # 422. The parameters and their checks are `GET /jobs/dead`'s. The route takes no body,
+    # so nothing in the app stops a cross-site form post from making it: see D042.
+    @app.post("/jobs/dead/redrive")
+    def redrive_dead_jobs(
+        queue: DeadQueueFilter = None, limit: DeadLimit = DEAD_LIMIT_DEFAULT
+    ) -> JSONResponse:
+        _require_storable_queue_filter(queue)
+        # Fewer than `limit`, even 0, does not prove that no dead job is left: Postgres skips
+        # rows another call holds (D039).
+        return JSONResponse({"redriven": backend.redrive_dead(queue, limit=limit)})
 
     @app.get("/jobs/{job_id}", responses={404: {"description": "No job with this id"}})
     def get_job(job_id: uuid.UUID) -> JSONResponse:
@@ -403,6 +417,15 @@ def _require_queue_name(queue: str) -> None:
 def _refusal(exc: ValueError, *loc: str) -> RequestValidationError:
     """The same 422 as for a body the model refuses."""
     return RequestValidationError([{"type": "value_error", "loc": loc, "msg": str(exc)}])
+
+
+def _require_storable_queue_filter(queue: str | None) -> None:
+    """Refuse (422) a `?queue=` that Postgres cannot compare with: a NUL would reach it."""
+    if queue is not None:
+        try:
+            _require_storable_text(queue, "queue")
+        except ValueError as exc:
+            raise _refusal(exc, "query", "queue") from None
 
 
 def _require_storable_payload(payload: dict[str, Any]) -> None:
