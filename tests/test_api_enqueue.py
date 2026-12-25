@@ -18,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from taskq import Backend, InMemoryBackend, Job
-from taskq.api import MAX_PAYLOAD_DEPTH, MAX_QUEUE_LENGTH, create_app
+from taskq.api import MAX_PAYLOAD_DEPTH, MAX_QUEUE_LENGTH, EnqueueRequest, create_app
 from taskq.job import (
     MAX_ATTEMPTS_LIMIT,
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -376,6 +376,16 @@ def test_enqueue_is_called_off_the_event_loop() -> None:
     with _client(Probe()) as client:
         client.post("/jobs", json={"task": "t"})
     assert on_event_loop == [False]
+
+
+def test_the_limits_of_a_job_and_of_the_api_are_the_same_numbers() -> None:
+    """`Job` and the request model share one definition of each limit (D043)."""
+    from taskq import job
+
+    assert MAX_QUEUE_LENGTH is job.MAX_QUEUE_LENGTH
+    fields = EnqueueRequest.model_json_schema()["properties"]
+    assert fields["queue"]["maxLength"] == job.MAX_QUEUE_LENGTH
+    assert fields["max_attempts"]["maximum"] == job.MAX_ATTEMPTS_LIMIT
 
 
 def test_the_schema_describes_the_request_and_both_successes() -> None:

@@ -796,7 +796,9 @@ def _insert_or_find(conn: psycopg.Connection[Any], job: Job) -> tuple[Job, bool]
 def _job_from_row(row: dict[str, Any]) -> Job:
     # A row written before `Job` limited the queue name's length (D043) may hold a
     # longer one that still fits the indexes. Reading it back must not fail, so the
-    # queue is set after construction, which skips its length check.
+    # queue is set after construction, which skips its length check. This needs `Job`
+    # to stay a plain mutable dataclass; the guard is
+    # `test_a_queue_name_longer_than_job_allows_still_reads_back_and_runs`.
     job = Job(
         id=row["id"],
         task=row["task"],

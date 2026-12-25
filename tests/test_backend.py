@@ -2219,6 +2219,12 @@ def test_oldest_due_age_with_a_job_scheduled_at_the_end_of_time(backend: Backend
     assert backend.oldest_due_age("default", now=T0) == timedelta(0)
 
 
+def test_the_limits_are_inclusive() -> None:
+    job = Job(task="t", queue="q" * MAX_QUEUE_LENGTH, max_attempts=MAX_ATTEMPTS_LIMIT)
+    assert (len(job.queue), job.max_attempts) == (MAX_QUEUE_LENGTH, MAX_ATTEMPTS_LIMIT)
+    assert Job(task="t", max_attempts=1).max_attempts == 1
+
+
 def test_the_largest_queue_name_and_max_attempts_round_trip(backend: Backend) -> None:
     """The limits are inclusive, and the longest name in bytes (4-byte characters) is stored."""
     queue = "\N{ROCKET}" * MAX_QUEUE_LENGTH
@@ -2232,12 +2238,3 @@ def test_the_largest_queue_name_and_max_attempts_round_trip(backend: Backend) ->
     backend.fail(claimed, "boom")  # attempts (1) < max_attempts: requeued, the update fits
     again = backend.get(stored.id)
     assert again is not None and again.status is JobStatus.QUEUED
-
-
-def test_the_limits_of_a_job_and_of_the_http_api_are_the_same_numbers() -> None:
-    from taskq import api
-
-    assert api.MAX_QUEUE_LENGTH is MAX_QUEUE_LENGTH
-    fields = api.EnqueueRequest.model_json_schema()["properties"]
-    assert fields["queue"]["maxLength"] == MAX_QUEUE_LENGTH
-    assert fields["max_attempts"]["maximum"] == MAX_ATTEMPTS_LIMIT
