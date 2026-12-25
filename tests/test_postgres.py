@@ -14,6 +14,8 @@ deadlock with a concurrent reap, uses the partial reap index, and logs each
 reaped job (D013).
 Dead letters: the dead-job listing is served by the partial dead index without a
 sort, and a re-drive is logged (D015).
+Long queue names: a row whose queue is longer than `Job` accepts still reads back and
+runs (D043).
 Rate limits: the bucket table refuses limits RateLimit refuses, claims on a limited
 queue wait on the bucket row and other queues do not, and a claim that hands out no
 job leaves the bucket's row untouched (D026).
@@ -37,6 +39,7 @@ from psycopg.pq import TransactionStatus
 
 from taskq import ClaimLostError, Job, JobStatus, PostgresBackend, RateLimit, postgres
 from taskq.backend import CLAIM_EXPIRED_ERROR
+from taskq.job import MAX_QUEUE_LENGTH
 from taskq.postgres import (
     _CLAIM,
     _LIST_DEAD,
@@ -948,3 +951,36 @@ def test_a_refused_claim_logs_when_the_next_token_arrives(
     [record] = [r for r in caplog.records if r.getMessage() == "queue is rate limited"]
     assert record.__dict__["queue"] == "default"
     assert record.__dict__["next_token_at"] == (RL_T0 + timedelta(seconds=1)).isoformat()
+
+
+def test_a_queue_name_longer_than_job_allows_still_reads_back_and_runs(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    """Rows written before `Job` limited the queue's length (D043) keep working.
+
+    1,000 ASCII characters fit the claim and idempotency-key indexes, so such a row can
+    exist. `Job` refuses to build one, but reading it back must not fail.
+    """
+    queue = "q" * 1000
+    assert len(queue) > MAX_QUEUE_LENGTH
+    with pytest.raises(ValueError, match="queue"):
+        Job(task="t", queue=queue)
+    job_id = uuid.uuid4()
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO taskq_jobs (id, queue, task, max_attempts) VALUES (%s, %s, 't', 2)",
+            (job_id, queue),
+        )
+
+    fetched = postgres_backend.get(job_id)
+    assert fetched is not None and fetched.queue == queue
+    claimed = postgres_backend.claim(queue)
+    assert claimed is not None and (claimed.id, claimed.queue) == (job_id, queue)
+    postgres_backend.fail(claimed, "boom")
+    claimed = postgres_backend.claim(queue)
+    assert claimed is not None
+    postgres_backend.fail(claimed, "boom again")  # the last attempt: dead
+    assert [job.id for job in postgres_backend.list_dead(queue)] == [job_id]
+    assert postgres_backend.stats(queue)[queue][JobStatus.DEAD] == 1
+    redriven = postgres_backend.redrive(job_id)
+    assert (redriven.queue, redriven.status) == (queue, JobStatus.QUEUED)

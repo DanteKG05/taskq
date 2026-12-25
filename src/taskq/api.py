@@ -63,8 +63,10 @@ from starlette.websockets import WebSocketClose
 
 from taskq.backend import Backend, NotDeadError
 from taskq.job import (
+    MAX_ATTEMPTS_LIMIT,
     MAX_IDEMPOTENCY_KEY_LENGTH,
     MAX_PRIORITY,
+    MAX_QUEUE_LENGTH,
     MIN_PRIORITY,
     Job,
     JobStatus,
@@ -73,11 +75,6 @@ from taskq.job import (
 )
 from taskq.prometheus import job_families, render
 from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
-
-# Longest queue name `POST /jobs` accepts, in characters. Postgres keeps the queue
-# in two btree indexes (claim, and idempotency key), whose entries must stay under
-# about 2.7 kB: 255 characters of queue and 255 of key are at most 2040 bytes.
-MAX_QUEUE_LENGTH = 255
 
 # How deeply objects and arrays may nest in a payload, counting the payload itself.
 # Storing a job and sending it back both recurse over the payload, so without a
@@ -92,9 +89,6 @@ DEAD_LIMIT_MAX = 1000
 # The `?queue=` and `?limit=` of `GET /jobs/dead` and `POST /jobs/dead/redrive` (D025, D042).
 _DeadQueueFilter = Annotated[str | None, Query(max_length=MAX_QUEUE_LENGTH)]
 _DeadLimit = Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)]
-
-# The largest Postgres `integer`, the type of the `max_attempts` column.
-_MAX_POSTGRES_INTEGER = 2**31 - 1
 
 # How long `GET /metrics` reuses the job counts, unless `stats_cache_seconds` says otherwise.
 # Each count reads the whole jobs table (D029), and a Prometheus server scrapes every 15 s
@@ -119,7 +113,7 @@ class EnqueueRequest(BaseModel):
     task: str = Field(min_length=1)
     queue: str = Field(Job.queue, max_length=MAX_QUEUE_LENGTH)
     payload: dict[str, Any] = Field(default_factory=dict)
-    max_attempts: int = Field(Job.max_attempts, ge=1, le=_MAX_POSTGRES_INTEGER)
+    max_attempts: int = Field(Job.max_attempts, ge=1, le=MAX_ATTEMPTS_LIMIT)
     priority: int = Field(Job.priority, ge=MIN_PRIORITY, le=MAX_PRIORITY)
     idempotency_key: str | None = Field(
         Job.idempotency_key, min_length=1, max_length=MAX_IDEMPOTENCY_KEY_LENGTH

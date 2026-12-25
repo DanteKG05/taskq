@@ -26,7 +26,14 @@ from taskq import (
     RateLimit,
 )
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
-from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, MAX_PRIORITY, MIN_PRIORITY, _now
+from taskq.job import (
+    MAX_ATTEMPTS_LIMIT,
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    MAX_PRIORITY,
+    MAX_QUEUE_LENGTH,
+    MIN_PRIORITY,
+    _now,
+)
 
 
 def _claim(backend: Backend, queue: str = "default", **kwargs: Any) -> Job:
@@ -838,6 +845,8 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
         {"task": "x", "idempotency_key": "a\ud800b"},
         {"task": "x", "priority": MAX_PRIORITY + 1},
         {"task": "x", "priority": MIN_PRIORITY - 1},
+        {"task": "x", "max_attempts": MAX_ATTEMPTS_LIMIT + 1},
+        {"task": "x", "queue": "q" * (MAX_QUEUE_LENGTH + 1)},
         {"task": "x", "priority": True},
         {"task": "x", "priority": 1.5},
     ],
@@ -857,6 +866,8 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
         "lone_surrogate_in_idempotency_key",
         "priority_above_the_integer_range",
         "priority_below_the_integer_range",
+        "max_attempts_above_the_integer_range",
+        "too_long_queue",
         "bool_priority",
         "float_priority",
     ],
@@ -864,6 +875,20 @@ def test_concurrent_enqueues_with_one_key_store_one_job(backend: Backend, same_j
 def test_job_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         Job(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("queue", "q" * (MAX_QUEUE_LENGTH + 1)),
+        ("max_attempts", MAX_ATTEMPTS_LIMIT + 1),
+        ("max_attempts", 0),
+    ],
+    ids=["queue_length", "max_attempts_above", "max_attempts_zero"],
+)
+def test_a_limit_postgres_enforces_is_refused_by_name(field: str, bad: object) -> None:
+    with pytest.raises(ValueError, match=field):
+        Job(**{"task": "t", field: bad})  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("field", ["task", "queue", "idempotency_key"])
@@ -2192,3 +2217,24 @@ def test_oldest_due_age_with_a_job_scheduled_at_the_end_of_time(backend: Backend
     assert backend.oldest_due_age("default", now=T0) is None
     backend.enqueue(Job(task="t", run_at=T0))
     assert backend.oldest_due_age("default", now=T0) == timedelta(0)
+
+
+def test_the_limits_are_inclusive() -> None:
+    job = Job(task="t", queue="q" * MAX_QUEUE_LENGTH, max_attempts=MAX_ATTEMPTS_LIMIT)
+    assert (len(job.queue), job.max_attempts) == (MAX_QUEUE_LENGTH, MAX_ATTEMPTS_LIMIT)
+    assert Job(task="t", max_attempts=1).max_attempts == 1
+
+
+def test_the_largest_queue_name_and_max_attempts_round_trip(backend: Backend) -> None:
+    """The limits are inclusive, and the longest name in bytes (4-byte characters) is stored."""
+    queue = "\N{ROCKET}" * MAX_QUEUE_LENGTH
+    stored = backend.enqueue(Job(task="t", queue=queue, max_attempts=MAX_ATTEMPTS_LIMIT))
+    assert (stored.queue, stored.max_attempts) == (queue, MAX_ATTEMPTS_LIMIT)
+    fetched = backend.get(stored.id)
+    assert fetched is not None
+    assert (fetched.queue, fetched.max_attempts) == (queue, MAX_ATTEMPTS_LIMIT)
+    claimed = backend.claim(queue)
+    assert claimed is not None and claimed.id == stored.id
+    backend.fail(claimed, "boom")  # attempts (1) < max_attempts: requeued, the update fits
+    again = backend.get(stored.id)
+    assert again is not None and again.status is JobStatus.QUEUED

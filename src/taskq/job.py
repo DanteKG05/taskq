@@ -21,7 +21,11 @@ highest-priority due job first (D020).
 
 `task`, `queue` and `idempotency_key` must be text that Postgres can store (no NUL,
 no lone surrogate), so the in-memory backend does not accept jobs that only fail
-once they reach Postgres (D014, D038).
+once they reach Postgres (D014, D038). For the same reason a `queue` has at most
+MAX_QUEUE_LENGTH characters and `max_attempts` at most MAX_ATTEMPTS_LIMIT (D043).
+These limits are checked when a `Job` is built, not on rows read back: a job read
+from Postgres may carry a longer queue name stored under an older rule, so
+`dataclasses.replace` on such a job raises (D043).
 """
 
 from __future__ import annotations
@@ -38,10 +42,22 @@ from typing import Any
 # D014). The migration enforces the same limit.
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
+# Longest queue name, in characters. Postgres keeps the queue in two btree indexes
+# (claim, and idempotency key), whose entries must stay under about 2.7 kB: 255
+# characters of queue and 255 of key are at most 2040 bytes in UTF-8 (D024, D043).
+# The admin API's limit is this one.
+MAX_QUEUE_LENGTH = 255
+
+# The largest Postgres `integer`, the type of the `max_attempts` and `priority` columns.
+_MAX_POSTGRES_INTEGER = 2**31 - 1
+
+# Largest `Job.max_attempts` (D043).
+MAX_ATTEMPTS_LIMIT = _MAX_POSTGRES_INTEGER
+
 # The range of `Job.priority`: a Postgres `integer`, so every backend stores the
 # same values (D020). The migration's column type enforces the same limits.
 MIN_PRIORITY = -(2**31)
-MAX_PRIORITY = 2**31 - 1
+MAX_PRIORITY = _MAX_POSTGRES_INTEGER
 
 
 class JobStatus(enum.StrEnum):
@@ -101,9 +117,11 @@ class Job:
             raise ValueError("task name must be non-empty")
         # Text every backend can store (D038); the module docstring says why.
         _require_storable_text(self.task, "task")
+        if len(self.queue) > MAX_QUEUE_LENGTH:  # before the scan below, which reads all of it
+            raise ValueError(f"queue must be at most {MAX_QUEUE_LENGTH} characters long")
         _require_storable_text(self.queue, "queue")
-        if self.max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1")
+        if not 1 <= self.max_attempts <= MAX_ATTEMPTS_LIMIT:
+            raise ValueError(f"max_attempts must be between 1 and {MAX_ATTEMPTS_LIMIT}")
         # A naive datetime has no single meaning: Postgres would read it in the
         # session's TimeZone, and claim() could not compare it with an aware `now`
         # (DECISIONS.md D008).
