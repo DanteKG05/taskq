@@ -39,7 +39,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 
 | Module | Responsibility |
 |---|---|
-| `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), so the in-memory backend accepts the same jobs ([D038](DECISIONS.md)) |
+| `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), a `queue` over 255 characters or a `max_attempts` over 2147483647, so the in-memory backend accepts the same jobs ([D038](DECISIONS.md), [D043](DECISIONS.md)) |
 | `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead`, `redrive` and `redrive-dead` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
@@ -322,7 +322,7 @@ python -m taskq enqueue send_email --payload '{"to": "a@example.com"}' \
 python -m taskq get 3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10 | jq .status
 ```
 
-`--payload` must be a JSON object (default `{}`). `--priority` (default 0, negative allowed, a 32-bit integer) sets the job's priority: within a queue, the higher one is claimed first ([D037](DECISIONS.md)). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error (including a priority that is not an integer or is out of range) or a missing `DATABASE_URL` exits 2.
+`--payload` must be a JSON object (default `{}`). `--priority` (default 0, negative allowed, a 32-bit integer) sets the job's priority: within a queue, the higher one is claimed first ([D037](DECISIONS.md)). If the queue already has a job with the idempotency key, `enqueue` prints that job, says so on stderr, and still exits 0, so a retrying script is safe. `get` exits 1 if there is no such job; a usage error (including a priority that is not an integer or is out of range, a `--queue` over 255 characters, or a `--max-attempts` outside 1 to 2147483647) or a missing `DATABASE_URL` exits 2.
 
 List the jobs that ran out of attempts and send one back to the queue, once the cause is fixed. `dead` prints a JSON array (newest first, `[]` if there are none) of every queue, or of `--queue`, at most `--limit` jobs (default 100, at least 1). `redrive` prints the re-driven job: `queued`, due at once, with `attempts` back to 0 and `last_error` kept:
 

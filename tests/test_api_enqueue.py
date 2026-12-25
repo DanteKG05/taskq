@@ -19,7 +19,13 @@ from fastapi.testclient import TestClient
 
 from taskq import Backend, InMemoryBackend, Job
 from taskq.api import MAX_PAYLOAD_DEPTH, MAX_QUEUE_LENGTH, create_app
-from taskq.job import MAX_IDEMPOTENCY_KEY_LENGTH, MAX_PRIORITY, MIN_PRIORITY, job_to_dict
+from taskq.job import (
+    MAX_ATTEMPTS_LIMIT,
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    MAX_PRIORITY,
+    MIN_PRIORITY,
+    job_to_dict,
+)
 
 JSON = {"Content-Type": "application/json"}
 
@@ -157,7 +163,7 @@ def test_the_largest_values_accepted_can_be_stored(backend: Backend) -> None:
                 "task": "t" * 10_000,
                 "queue": queue,
                 "payload": payload,
-                "max_attempts": MAX_PRIORITY,
+                "max_attempts": MAX_ATTEMPTS_LIMIT,
                 "priority": priority,
                 # A different key each time, still four bytes per character.
                 "idempotency_key": chr(0x30000 + (priority > 0)) + key[1:],
@@ -209,7 +215,7 @@ def test_the_largest_values_accepted_can_be_stored(backend: Backend) -> None:
         '{"task": "t", "idempotency_key": "a\\u0000b"}',
         '{"task": "t", "idempotency_key": "\\ud800"}',
         # Values Postgres cannot store.
-        f'{{"task": "t", "max_attempts": {MAX_PRIORITY + 1}}}',
+        f'{{"task": "t", "max_attempts": {MAX_ATTEMPTS_LIMIT + 1}}}',
         f'{{"task": "t", "queue": "{"q" * (MAX_QUEUE_LENGTH + 1)}"}}',
         '{"task": "a\\u0000b"}',
         '{"task": "\\udcff"}',
@@ -258,7 +264,7 @@ def test_a_surrogate_sent_as_raw_bytes_is_422() -> None:
         ({"payload": {"x": "a\x00b"}}, "payload"),
         ({"payload": _nested(MAX_PAYLOAD_DEPTH + 1)}, "payload"),
         ({"max_attempts": 0}, "max_attempts"),
-        ({"max_attempts": MAX_PRIORITY + 1}, "max_attempts"),
+        ({"max_attempts": MAX_ATTEMPTS_LIMIT + 1}, "max_attempts"),
         ({"priority": MIN_PRIORITY - 1}, "priority"),
         ({"idempotency_key": ""}, "idempotency_key"),
         ({"idempotency_key": "a\x00b"}, "idempotency_key"),
@@ -385,7 +391,7 @@ def test_the_schema_describes_the_request_and_both_successes() -> None:
     assert fields["queue"]["maxLength"] == MAX_QUEUE_LENGTH
     assert (fields["max_attempts"]["minimum"], fields["max_attempts"]["maximum"]) == (
         1,
-        MAX_PRIORITY,
+        MAX_ATTEMPTS_LIMIT,
     )
     assert (fields["priority"]["minimum"], fields["priority"]["maximum"]) == (
         MIN_PRIORITY,

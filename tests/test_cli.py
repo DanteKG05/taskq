@@ -188,6 +188,8 @@ def test_an_invalid_payload_exits_2(
     [
         ["enqueue", ""],
         ["enqueue", "t", "--max-attempts", "0"],
+        ["enqueue", "t", "--max-attempts", str(2**31)],
+        ["enqueue", "t", "--queue", "q" * 256],
         ["enqueue", "t", "--idempotency-key", ""],
         ["enqueue", "t", "--idempotency-key", "a\x00b"],
         ["enqueue", "t", "--idempotency-key", "k" * 256],
