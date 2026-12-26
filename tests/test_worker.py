@@ -617,6 +617,13 @@ def test_keyboard_interrupt_in_the_observer_propagates(backend: Backend) -> None
     assert _stored(backend, job.id).status is JobStatus.SUCCEEDED
 
 
+@pytest.mark.parametrize("queue", ["a\x00b", "\udcff"], ids=["nul", "lone-surrogate"])
+def test_a_queue_name_postgres_cannot_store_is_refused_at_construction(queue: str) -> None:
+    """Otherwise the first claim in the worker's thread raises it (D044)."""
+    with pytest.raises(ValueError, match="queue must"):
+        Worker(InMemoryBackend(), TaskRegistry(), queue=queue)
+
+
 def test_an_async_observer_is_refused() -> None:
     async def observer(attempt: AttemptResult) -> None:
         pass

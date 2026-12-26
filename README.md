@@ -39,7 +39,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 
 | Module | Responsibility |
 |---|---|
-| `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), a `queue` over 255 characters or a `max_attempts` over 2147483647, so the in-memory backend accepts the same jobs ([D038](DECISIONS.md), [D043](DECISIONS.md)) |
+| `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), a `queue` over 255 characters or a `max_attempts` over 2147483647, so the in-memory backend accepts the same jobs ([D038](DECISIONS.md), [D043](DECISIONS.md)); `require_storable_queue` and `require_storable_text` apply the same character rule to the queue argument of the `Backend` methods that take no `Job` ([D044](DECISIONS.md)) |
 | `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead`, `redrive` and `redrive-dead` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |

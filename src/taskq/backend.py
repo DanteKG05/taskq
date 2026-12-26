@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
+from taskq.job import Job, JobStatus, _require_aware, _require_aware_now, require_storable_queue
 from taskq.ratelimit import RateLimit, advance, change_limit, refill, token_due_at, try_take
 
 # How long a claim lasts unless the caller asks for another timeout. A job
@@ -68,6 +68,15 @@ class ClaimResult:
 
 
 class Backend(Protocol):
+    """The storage contract every backend implements and the shared tests check.
+
+    A method that takes a queue name without a `Job` (`claim`, `claim_or_next_token`,
+    `list_dead`, `redrive_dead`, `set_rate_limit`, `get_rate_limit`, `stats` and
+    `oldest_due_age`) raises ValueError, before it reads or changes anything, for a
+    name Postgres cannot store: one with a NUL or a lone surrogate, the rule `Job`
+    applies to its queue (D038, D044). A `None` filter means every queue and is fine.
+    """
+
     def enqueue(self, job: Job) -> Job:
         """Store `job` and return the job that now represents it.
 
@@ -397,6 +406,7 @@ class InMemoryBackend:
         *,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
     ) -> ClaimResult:
+        require_storable_queue(queue)
         now = _require_aware_now(now)
         locked_until = _claim_expiry(now, visibility_timeout)
         with self._lock:
@@ -459,6 +469,7 @@ class InMemoryBackend:
             return len(expired)
 
     def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
+        require_storable_queue(queue)
         _require_limit(limit)
         with self._lock:
             return [dataclasses.replace(j) for j in self._newest_dead(queue, limit)]
@@ -478,6 +489,7 @@ class InMemoryBackend:
     def redrive_dead(
         self, queue: str | None = None, limit: int = 100, *, now: datetime | None = None
     ) -> int:
+        require_storable_queue(queue)
         _require_limit(limit)
         now = _require_aware_now(now)
         with self._lock:
@@ -490,6 +502,7 @@ class InMemoryBackend:
     def set_rate_limit(
         self, queue: str, limit: RateLimit | None, *, now: datetime | None = None
     ) -> None:
+        require_storable_queue(queue)
         now = _require_aware_now(now)
         with self._lock:
             if limit is None:
@@ -503,11 +516,13 @@ class InMemoryBackend:
                 self._buckets[queue] = _Bucket(limit, tokens, last)
 
     def get_rate_limit(self, queue: str) -> RateLimit | None:
+        require_storable_queue(queue)
         with self._lock:
             bucket = self._buckets.get(queue)
             return None if bucket is None else bucket.limit
 
     def stats(self, queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
+        require_storable_queue(queue)
         with self._lock:
             counts = Counter(
                 (j.queue, j.status)
@@ -517,6 +532,7 @@ class InMemoryBackend:
         return _stats_from_counts((name, status, n) for (name, status), n in counts.items())
 
     def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+        require_storable_queue(queue)
         now = _require_aware_now(now)
         with self._lock:
             # Due is an age of zero or more: _due_age compares instants, not wall clocks.

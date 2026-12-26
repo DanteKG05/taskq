@@ -258,25 +258,48 @@ def test_a_missing_database_url_exits_2(
 
 
 @pytest.mark.parametrize(
-    "argv",
+    "template",
     [
-        ["dead", "--queue", "\udcff"],
-        ["redrive-dead", "--queue", "\udcff"],
-        ["stats", "--queue", "\udcff"],
-        ["rate-limit", "set", "\udcff", "--rate", "5", "--burst", "5"],
-        ["rate-limit", "show", "\udcff"],
-        ["rate-limit", "clear", "\udcff"],
+        ["dead", "--queue", "{}"],
+        ["redrive-dead", "--queue", "{}"],
+        ["stats", "--queue", "{}"],
+        ["rate-limit", "set", "{}", "--rate", "5", "--burst", "5"],
+        ["rate-limit", "show", "{}"],
+        ["rate-limit", "clear", "{}"],
     ],
+    ids=["dead", "redrive-dead", "stats", "rate-limit-set", "rate-limit-show", "rate-limit-clear"],
 )
-def test_a_lone_surrogate_argument_exits_2(
-    argv: list[str], cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("queue", "message"),
+    [
+        ("\udcff", "queue must be valid Unicode text"),  # how Python decodes undecodable bytes
+        ("a\x00b", "queue must not contain NUL characters"),
+    ],
+    ids=["lone-surrogate", "nul"],
+)
+def test_a_queue_name_postgres_cannot_store_exits_2(
+    template: list[str],
+    queue: str,
+    message: str,
+    no_database_url: None,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Python decodes undecodable command-line bytes this way, and psycopg cannot
-    # send the result. `enqueue` is refused earlier, by `Job` (D038); these commands
-    # pass the queue name straight to the backend, so the handler in `main` stays.
-    code, out, err = run(capsys, *argv)
+    """The backends refuse these (D044); the command says so as a usage error, one line,
+    before the database is looked at: no DATABASE_URL is set, and this still comes first."""
+    code, out, err = run(capsys, *(arg.format(queue) if arg == "{}" else arg for arg in template))
     assert (code, out) == (2, "")
-    assert err == "error: arguments must be valid Unicode text\n"
+    assert err == f"error: {message}\n"
+
+
+def test_a_lone_surrogate_in_database_url_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Python decodes undecodable environment bytes this way, and psycopg cannot encode
+    # the result when it connects.
+    monkeypatch.setenv("DATABASE_URL", "host=\udcff dbname=x")
+    code, out, err = run(capsys, "stats")
+    assert (code, out) == (2, "")
+    assert err == "error: DATABASE_URL must be valid Unicode text\n"
 
 
 @pytest.mark.parametrize(
@@ -1032,6 +1055,32 @@ def test_worker_rejects_invalid_settings(
     assert code == 2
     assert "Traceback" not in err
     assert "error" in err
+
+
+@pytest.mark.parametrize(
+    ("queue", "message"),
+    [
+        ("\udcff", "queue must be valid Unicode text"),
+        ("a\x00b", "queue must not contain NUL characters"),
+    ],
+    ids=["lone-surrogate", "nul"],
+)
+def test_worker_refuses_a_queue_name_postgres_cannot_store(
+    capsys: pytest.CaptureFixture[str],
+    memory_backend: InMemoryBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    queue: str,
+    message: str,
+) -> None:
+    """Exit 2 before any worker starts, not a thread that fails on its first claim (D044)."""
+
+    def run_pool(self: WorkerPool) -> bool:
+        raise AssertionError("the pool must not start")  # a real run would never return
+
+    monkeypatch.setattr(WorkerPool, "run", run_pool)
+    code, out, err = run(capsys, "worker", "--registry", "worker_app:registry", "--queue", queue)
+    assert (code, out) == (2, "")
+    assert err == f"error: {message}\n"
 
 
 def test_worker_needs_a_registry_and_a_database_url(

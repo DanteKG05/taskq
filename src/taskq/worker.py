@@ -39,7 +39,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError, ClaimResult
-from taskq.job import Job, JobStatus
+from taskq.job import Job, JobStatus, require_storable_queue
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
 
@@ -184,6 +184,8 @@ class Worker:
     ) -> None:
         if inspect.iscoroutinefunction(observer):
             raise TypeError("async observers are not supported; pass a regular function")
+        # Refused here, once, rather than by every claim in a worker thread (D044).
+        require_storable_queue(queue)
         if idle_wait <= 0:
             # Zero would turn an empty queue into a busy loop of claims.
             raise ValueError("idle_wait must be > 0")

@@ -21,8 +21,10 @@ highest-priority due job first (D020).
 
 `task`, `queue` and `idempotency_key` must be text that Postgres can store (no NUL,
 no lone surrogate), so the in-memory backend does not accept jobs that only fail
-once they reach Postgres (D014, D038). For the same reason a `queue` has at most
-MAX_QUEUE_LENGTH characters and `max_attempts` at most MAX_ATTEMPTS_LIMIT (D043).
+once they reach Postgres (D014, D038). The backend methods that take a queue name
+without a `Job` apply the same rule to it (`require_storable_queue`, D044). For the
+same reason a `queue` has at most MAX_QUEUE_LENGTH characters and `max_attempts` at
+most MAX_ATTEMPTS_LIMIT (D043).
 These limits are checked when a `Job` is built, not on rows read back: a job read
 from Postgres may carry a longer queue name stored under an older rule, so
 `dataclasses.replace` on such a job raises (D043).
@@ -116,10 +118,10 @@ class Job:
         if not self.task:
             raise ValueError("task name must be non-empty")
         # Text every backend can store (D038); the module docstring says why.
-        _require_storable_text(self.task, "task")
+        require_storable_text(self.task, "task")
         if len(self.queue) > MAX_QUEUE_LENGTH:  # before the scan below, which reads all of it
             raise ValueError(f"queue must be at most {MAX_QUEUE_LENGTH} characters long")
-        _require_storable_text(self.queue, "queue")
+        require_storable_text(self.queue, "queue")
         if not 1 <= self.max_attempts <= MAX_ATTEMPTS_LIMIT:
             raise ValueError(f"max_attempts must be between 1 and {MAX_ATTEMPTS_LIMIT}")
         # A naive datetime has no single meaning: Postgres would read it in the
@@ -144,15 +146,16 @@ def _require_storable_key(key: str) -> None:
         raise ValueError(
             f"idempotency_key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters long"
         )
-    _require_storable_text(key, "idempotency_key")
+    require_storable_text(key, "idempotency_key")
 
 
-def _require_storable_text(text: str, name: str) -> None:
+def require_storable_text(text: str, name: str) -> None:
     """Raise ValueError, calling the value `name`, unless Postgres can hold `text`.
 
     Postgres `text` and `jsonb` cannot hold NUL, and psycopg cannot encode a
     lone surrogate as UTF-8; the in-memory backend would accept both, so the
-    backends would disagree about which values work.
+    backends would disagree about which values work. This is the one rule for
+    `Job`'s text fields, the backends' queue arguments and the admin API (D038, D044).
     """
     if "\x00" in text:
         raise ValueError(f"{name} must not contain NUL characters")
@@ -160,6 +163,18 @@ def _require_storable_text(text: str, name: str) -> None:
         text.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError(f"{name} must be valid Unicode text") from None
+
+
+def require_storable_queue(queue: str | None) -> None:
+    """Raise ValueError naming `queue` unless it is a queue name every backend can store.
+
+    For the `Backend` methods that take a queue name without a `Job` (D044). None
+    passes: the methods that filter by queue read it as "every queue". Only the
+    character rule of `Job` applies, not its length limit, so a queue stored under
+    an older rule can still be named here (D043).
+    """
+    if queue is not None:
+        require_storable_text(queue, "queue")
 
 
 def job_to_dict(job: Job) -> dict[str, Any]:

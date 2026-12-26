@@ -457,6 +457,12 @@ def test_invalid_settings_are_rejected(kwargs: dict[str, object]) -> None:
         WorkerPool(InMemoryBackend(), TaskRegistry(), **kwargs)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("queue", ["a\x00b", "\udcff"], ids=["nul", "lone-surrogate"])
+def test_a_queue_name_postgres_cannot_store_is_refused_at_construction(queue: str) -> None:
+    with pytest.raises(ValueError, match="queue must"):
+        WorkerPool(InMemoryBackend(), TaskRegistry(), queue=queue)
+
+
 # --- rate limits (D028) ---
 
 
