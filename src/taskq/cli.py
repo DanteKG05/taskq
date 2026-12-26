@@ -360,11 +360,11 @@ def _stats(args: argparse.Namespace) -> int:
 
 
 def _rate_limit_set(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)
     try:
         limit = RateLimit(rate=args.rate, burst=args.burst)
     except ValueError as exc:  # e.g. a burst above what the column holds, or 1e999 for the rate
         raise _UsageError(str(exc)) from None
-    _check_queue(args.queue)
     # The backend keeps the bucket's tokens when the same limit is set again (D026).
     _backend().set_rate_limit(args.queue, limit)
     _print_json(rate_limit_to_dict(args.queue, limit))
@@ -389,6 +389,7 @@ def _rate_limit_clear(args: argparse.Namespace) -> int:
 
 
 def _worker(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)  # before `--registry` is imported or the database is looked at
     registry = _load_registry(args.registry)
     try:
         pool = WorkerPool(

@@ -171,7 +171,8 @@ def require_storable_queue(queue: str | None) -> None:
     For the `Backend` methods that take a queue name without a `Job` (D044). None
     passes: the methods that filter by queue read it as "every queue". Only the
     character rule of `Job` applies, not its length limit, so a queue stored under
-    an older rule can still be named here (D043).
+    an older rule can still be named here (D043). Like `require_storable_text`, an
+    internal helper shared by the modules of this package, not re-exported from `taskq`.
     """
     if queue is not None:
         require_storable_text(queue, "queue")

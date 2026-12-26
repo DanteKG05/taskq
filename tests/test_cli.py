@@ -1067,12 +1067,13 @@ def test_worker_rejects_invalid_settings(
 )
 def test_worker_refuses_a_queue_name_postgres_cannot_store(
     capsys: pytest.CaptureFixture[str],
-    memory_backend: InMemoryBackend,
+    no_database_url: None,
     monkeypatch: pytest.MonkeyPatch,
     queue: str,
     message: str,
 ) -> None:
-    """Exit 2 before any worker starts, not a thread that fails on its first claim (D044)."""
+    """Exit 2 before the registry is imported, the database is looked at or any worker starts,
+    not a thread that fails on its first claim (D044)."""
 
     def run_pool(self: WorkerPool) -> bool:
         raise AssertionError("the pool must not start")  # a real run would never return
