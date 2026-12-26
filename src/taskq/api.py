@@ -70,8 +70,8 @@ from taskq.job import (
     MIN_PRIORITY,
     Job,
     JobStatus,
-    _require_storable_text,
     job_to_dict,
+    require_storable_text,
 )
 from taskq.prometheus import job_families, render
 from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
@@ -124,7 +124,7 @@ class EnqueueRequest(BaseModel):
     @classmethod
     def _storable(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is not None:
-            _require_storable_text(value, str(info.field_name))
+            require_storable_text(value, str(info.field_name))
         return value
 
     def new_job(self) -> Job:
@@ -403,7 +403,7 @@ def create_app(
 def _require_queue_name(queue: str) -> None:
     """Raise the 422 for a queue name in the path that Postgres cannot store (a NUL, say)."""
     try:
-        _require_storable_text(queue, "queue")
+        require_storable_text(queue, "queue")
     except ValueError as exc:
         raise _refusal(exc, "path", "queue") from None
 
@@ -417,7 +417,7 @@ def _require_storable_queue_filter(queue: str | None) -> None:
     """Refuse (422) a `?queue=` that Postgres cannot compare with: a NUL would reach it."""
     if queue is not None:
         try:
-            _require_storable_text(queue, "queue")
+            require_storable_text(queue, "queue")
         except ValueError as exc:
             raise _refusal(exc, "query", "queue") from None
 
@@ -433,7 +433,7 @@ def _require_storable_payload(payload: dict[str, Any]) -> None:
     while pending:
         value, depth = pending.pop()
         if isinstance(value, str):
-            _require_storable_text(value, "payload strings")
+            require_storable_text(value, "payload strings")
         elif isinstance(value, float) and not math.isfinite(value):
             raise ValueError("payload numbers must be finite")
         elif isinstance(value, dict | list):

@@ -6,13 +6,16 @@ The `backend` fixture (tests/conftest.py) is parametrized over all backends.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import random
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import psycopg
 import pytest
 
 from taskq import (
@@ -23,6 +26,7 @@ from taskq import (
     Job,
     JobStatus,
     NotDeadError,
+    PostgresBackend,
     RateLimit,
 )
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
@@ -33,6 +37,7 @@ from taskq.job import (
     MAX_QUEUE_LENGTH,
     MIN_PRIORITY,
     _now,
+    require_storable_queue,
 )
 
 
@@ -2238,3 +2243,138 @@ def test_the_largest_queue_name_and_max_attempts_round_trip(backend: Backend) ->
     backend.fail(claimed, "boom")  # attempts (1) < max_attempts: requeued, the update fits
     again = backend.get(stored.id)
     assert again is not None and again.status is JobStatus.QUEUED
+
+
+# --- queue names Postgres cannot store, in the methods that take no Job (D044) ---
+
+_LIMIT = RateLimit(rate=5, burst=5)
+
+# Every Backend method that takes a queue name without a Job, by name.
+_QUEUE_CALLS: dict[str, Callable[[Backend, str], object]] = {
+    "claim": lambda backend, queue: backend.claim(queue),
+    "claim_or_next_token": lambda backend, queue: backend.claim_or_next_token(queue),
+    "list_dead": lambda backend, queue: backend.list_dead(queue),
+    "redrive_dead": lambda backend, queue: backend.redrive_dead(queue),
+    "set_rate_limit": lambda backend, queue: backend.set_rate_limit(queue, _LIMIT),
+    "clear_rate_limit": lambda backend, queue: backend.set_rate_limit(queue, None),
+    "get_rate_limit": lambda backend, queue: backend.get_rate_limit(queue),
+    "stats": lambda backend, queue: backend.stats(queue),
+    "oldest_due_age": lambda backend, queue: backend.oldest_due_age(queue),
+}
+
+_UNSTORABLE_QUEUES = [
+    ("a\x00b", "queue must not contain NUL characters"),
+    ("\x00", "queue must not contain NUL characters"),
+    ("a\ud800b", "queue must be valid Unicode text"),
+    ("\udcff", "queue must be valid Unicode text"),
+]
+
+
+@pytest.mark.parametrize("call", _QUEUE_CALLS)
+@pytest.mark.parametrize(
+    ("queue", "message"), _UNSTORABLE_QUEUES, ids=[q for q, _ in _UNSTORABLE_QUEUES]
+)
+def test_a_queue_name_postgres_cannot_store_is_refused_by_every_method_that_takes_one(
+    backend: Backend, call: str, queue: str, message: str
+) -> None:
+    """The same ValueError `Job` raises for its queue, on every backend (D038, D044)."""
+    with pytest.raises(ValueError) as exc_info:
+        _QUEUE_CALLS[call](backend, queue)
+    assert str(exc_info.value) == message
+
+
+def test_the_table_covers_every_method_that_takes_a_queue_name() -> None:
+    """A new `Backend` method with a `queue` argument must be added to `_QUEUE_CALLS`."""
+    with_a_queue = {
+        name
+        for name, member in vars(Backend).items()
+        if callable(member)
+        and not name.startswith("_")
+        and "queue"
+        in inspect.signature(member).parameters  # the convention: the argument is `queue`
+    }
+    assert with_a_queue == set(_QUEUE_CALLS) - {"clear_rate_limit"}
+
+
+def test_a_refused_queue_name_changes_nothing(backend: Backend) -> None:
+    dead = backend.enqueue(Job(task="t", queue="q", status=JobStatus.DEAD, attempts=3))
+    with pytest.raises(ValueError):
+        backend.redrive_dead("a\x00b")
+    stored = backend.get(dead.id)
+    assert stored is not None and stored.status is JobStatus.DEAD
+    job = backend.enqueue(Job(task="t", queue="q"))
+    with pytest.raises(ValueError):
+        backend.claim("a\x00b")
+    with pytest.raises(ValueError):
+        backend.set_rate_limit("a\x00b", _LIMIT)
+    assert backend.get_rate_limit("q") is None
+    counts = {**dict.fromkeys(JobStatus, 0), JobStatus.QUEUED: 1, JobStatus.DEAD: 1}
+    assert backend.stats() == {"q": counts}
+    claimed = backend.claim("q")
+    assert claimed is not None and claimed.id == job.id
+
+
+@pytest.mark.parametrize("call", ["list_dead", "redrive_dead", "stats"])
+def test_no_queue_filter_still_means_every_queue(backend: Backend, call: str) -> None:
+    """`None` is not a queue name: the filters keep reading it as "every queue"."""
+    backend.enqueue(Job(task="t"))
+    getattr(backend, call)(None)
+    getattr(backend, call)()
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [
+        "tab\there",
+        "caf\u00e9",
+        "rocket \U0001f680",
+        "",
+        "\ud7ff",
+        "\ue000",
+        "q" * (MAX_QUEUE_LENGTH + 1),
+    ],
+    ids=["tab", "accent", "astral", "empty", "before-surrogates", "after-surrogates", "too-long"],
+)
+@pytest.mark.parametrize("call", _QUEUE_CALLS)
+def test_any_other_queue_name_is_not_refused(backend: Backend, call: str, queue: str) -> None:
+    """Only the character rule applies, not the length limit, so an older, longer name works."""
+    _QUEUE_CALLS[call](backend, queue)
+
+
+def test_a_queue_name_postgres_cannot_store_is_refused_before_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Postgres the refusal is Python's: no connection is opened for it."""
+
+    def no_connection() -> psycopg.Connection[Any]:
+        raise AssertionError("connected for a queue name that is refused")
+
+    backend = PostgresBackend("host=127.0.0.1 port=1 connect_timeout=1")
+    monkeypatch.setattr(backend, "_connect", no_connection)
+    for call in _QUEUE_CALLS.values():
+        with pytest.raises(ValueError):
+            call(backend, "a\x00b")
+
+
+def test_the_queue_name_is_checked_before_the_other_arguments(backend: Backend) -> None:
+    """A bad name wins over a bad `limit` or a naive `now`, as D044 says."""
+    naive = datetime(2030, 1, 1)
+    calls: list[Callable[[], object]] = [
+        lambda: backend.list_dead("a\x00b", limit=0),
+        lambda: backend.redrive_dead("a\x00b", limit=0),
+        lambda: backend.redrive_dead("a\x00b", now=naive),
+        lambda: backend.claim("a\x00b", now=naive),
+        lambda: backend.claim("a\x00b", visibility_timeout=timedelta(0)),
+        lambda: backend.set_rate_limit("a\x00b", _LIMIT, now=naive),
+        lambda: backend.oldest_due_age("a\x00b", now=naive),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError, match="queue must not contain NUL"):
+            call()
+
+
+def test_require_storable_queue_names_the_queue_and_passes_none() -> None:
+    require_storable_queue(None)
+    require_storable_queue("ok")
+    with pytest.raises(ValueError, match="queue must not contain NUL"):
+        require_storable_queue("\x00")

@@ -46,7 +46,7 @@ from taskq.backend import (
     _require_limit,
     _stats_from_counts,
 )
-from taskq.job import Job, JobStatus, _require_aware, _require_aware_now
+from taskq.job import Job, JobStatus, _require_aware, _require_aware_now, require_storable_queue
 from taskq.ratelimit import RateLimit, advance, change_limit, refill, token_due_at, try_take
 
 if TYPE_CHECKING:
@@ -459,6 +459,7 @@ class PostgresBackend:
         The next token's time comes out of the transaction that refused the
         claim, so it costs no further query (D028).
         """
+        require_storable_queue(queue)
         now = _require_aware_now(now)
         params = {
             "queue": queue,
@@ -551,6 +552,7 @@ class PostgresBackend:
 
     def list_dead(self, queue: str | None = None, limit: int = 100) -> list[Job]:
         """See `Backend.list_dead`. Reads committed state; `updated_at` is the database's clock."""
+        require_storable_queue(queue)
         _require_limit(limit)
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cur:
             rows = cur.execute(_LIST_DEAD, {"queue": queue, "limit": limit}).fetchall()
@@ -583,6 +585,7 @@ class PostgresBackend:
         One statement, so all the jobs it picks are re-driven or none is. Each
         is logged at INFO, as `redrive` logs one.
         """
+        require_storable_queue(queue)
         _require_limit(limit)
         now = _require_aware_now(now)
         with self._connect() as conn:
@@ -601,6 +604,7 @@ class PostgresBackend:
         that are running on the queue and they wait for it; each sees the
         bucket either before the change or after it.
         """
+        require_storable_queue(queue)
         now = _require_aware_now(now)
         with self._connect() as conn:
             if limit is None:
@@ -618,6 +622,7 @@ class PostgresBackend:
 
     def get_rate_limit(self, queue: str) -> RateLimit | None:
         """See `Backend.get_rate_limit`. Reads committed state."""
+        require_storable_queue(queue)
         with self._connect() as conn:
             row = conn.execute(_SELECT_LIMIT, (queue,)).fetchone()
         return None if row is None else RateLimit(rate=row[0], burst=row[1])
@@ -628,6 +633,7 @@ class PostgresBackend:
         The cost grows with the number of jobs in the table, finished ones
         included, also when `queue` is given (D029).
         """
+        require_storable_queue(queue)
         with self._connect() as conn:
             rows = conn.execute(_STATS, {"queue": queue}).fetchall()
         return _stats_from_counts(rows)
@@ -640,6 +646,7 @@ class PostgresBackend:
         uses a handful of priorities and not for one that uses a different one
         for every job (D034).
         """
+        require_storable_queue(queue)
         now = _require_aware_now(now)
         with self._connect() as conn:
             row = conn.execute(_OLDEST_DUE, {"queue": queue, "now": now}).fetchone()

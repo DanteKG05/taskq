@@ -54,7 +54,14 @@ from typing import Any
 import psycopg
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
-from taskq.job import MAX_PRIORITY, MIN_PRIORITY, Job, JobStatus, job_to_dict
+from taskq.job import (
+    MAX_PRIORITY,
+    MIN_PRIORITY,
+    Job,
+    JobStatus,
+    job_to_dict,
+    require_storable_queue,
+)
 from taskq.logformat import JsonFormatter, TextFormatter
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
@@ -87,10 +94,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: database error: {_first_line(str(exc))}", file=sys.stderr)
         return 1
     except UnicodeEncodeError:
-        # A lone surrogate in an argument: Python decodes undecodable command-line
-        # bytes that way, and psycopg cannot send it. `enqueue` never gets here (`Job`
-        # refuses it, D038); `dead`, `stats` and `rate-limit` pass the queue name on.
-        print("error: arguments must be valid Unicode text", file=sys.stderr)
+        # A lone surrogate in DATABASE_URL: Python decodes undecodable environment bytes
+        # that way, and psycopg cannot encode it when it connects. A queue name or a task
+        # is refused earlier, by `Job` or `_check_queue` (D038, D044).
+        print("error: DATABASE_URL must be valid Unicode text", file=sys.stderr)
         return 2
 
 
@@ -289,7 +296,21 @@ def _get(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_queue(queue: str | None) -> None:
+    """Exit 2 with the backend's message if `queue` has a NUL or a lone surrogate.
+
+    Python decodes undecodable command-line bytes as lone surrogates, so this is
+    reachable from a shell. The backends refuse the same names (D044); checking here
+    keeps the error a usage error, printed before the database is looked at.
+    """
+    try:
+        require_storable_queue(queue)
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+
+
 def _dead(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)
     jobs = _backend().list_dead(args.queue, limit=args.limit)
     _print_json([job_to_dict(job) for job in jobs])
     return 0
@@ -312,12 +333,14 @@ def _redrive(args: argparse.Namespace) -> int:
 def _redrive_dead(args: argparse.Namespace) -> int:
     # Fewer than `--limit` (even 0) does not prove that no dead job is left: Postgres
     # skips rows another call holds (D039).
+    _check_queue(args.queue)
     count = _backend().redrive_dead(args.queue, limit=args.limit)
     _print_json({"redriven": count})
     return 0
 
 
 def _stats(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)
     per_queue = _backend().stats(args.queue)
     if args.by_queue:
         # The parser refuses `--queue` together with `--by-queue`, so this is every queue.
@@ -337,6 +360,7 @@ def _stats(args: argparse.Namespace) -> int:
 
 
 def _rate_limit_set(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)
     try:
         limit = RateLimit(rate=args.rate, burst=args.burst)
     except ValueError as exc:  # e.g. a burst above what the column holds, or 1e999 for the rate
@@ -348,6 +372,7 @@ def _rate_limit_set(args: argparse.Namespace) -> int:
 
 
 def _rate_limit_show(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)
     limit = _backend().get_rate_limit(args.queue)
     if limit is None:
         print(f"error: queue {args.queue!r} has no rate limit", file=sys.stderr)
@@ -357,12 +382,14 @@ def _rate_limit_show(args: argparse.Namespace) -> int:
 
 
 def _rate_limit_clear(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)
     _backend().set_rate_limit(args.queue, None)
     _print_json(rate_limit_to_dict(args.queue, None))
     return 0
 
 
 def _worker(args: argparse.Namespace) -> int:
+    _check_queue(args.queue)  # before `--registry` is imported or the database is looked at
     registry = _load_registry(args.registry)
     try:
         pool = WorkerPool(
