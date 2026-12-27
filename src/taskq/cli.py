@@ -13,6 +13,7 @@
     python -m taskq worker --registry MODULE:ATTR [--queue Q] [--workers N]
                            [--visibility-timeout S] [--reap-interval S]
                            [--shutdown-timeout S] [--log-format text|json]
+                           [--metrics-port PORT [--metrics-host HOST]]
 
 All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `enqueue`, `get` and `redrive` print the job as JSON on stdout (`job_to_dict`);
@@ -24,12 +25,13 @@ job counts by status, for one queue or summed over all of them (D030), or with
 limit the queue now has, `clear` the same with `rate` and `burst` null. `worker`
 runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish. It
 logs to stderr with each record's fields, as text or one JSON object per line
-(D035).
+(D035), and with `--metrics-port` serves its attempt totals at `GET /metrics` for
+Prometheus (D045).
 Exit codes: 0 success (for `worker`: shut down with every job finished); 1 the
 job does not exist (or, for `redrive`, is not dead; for `rate-limit show`, the
 queue has no limit), the database refused or could not be reached, or `worker`
-gave up on jobs still running at its shutdown timeout; 2 the command line or
-`DATABASE_URL` is wrong.
+gave up on jobs still running at its shutdown timeout or could not listen on its
+metrics port; 2 the command line or `DATABASE_URL` is wrong.
 """
 
 from __future__ import annotations
@@ -63,6 +65,8 @@ from taskq.job import (
     require_storable_queue,
 )
 from taskq.logformat import JsonFormatter, TextFormatter
+from taskq.metrics import AttemptMetrics
+from taskq.metrics_server import DEFAULT_HOST, MetricsServer
 from taskq.pool import DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WORKERS, WorkerPool
 from taskq.postgres import PostgresBackend
 from taskq.ratelimit import RateLimit, rate_limit_to_dict
@@ -259,6 +263,19 @@ def _parser() -> argparse.ArgumentParser:
         help="how log records and their fields are written to stderr: text, or one JSON "
         "object per line (default: text)",
     )
+    worker.add_argument(
+        "--metrics-port",
+        type=_port,
+        metavar="PORT",
+        help="serve this process's attempt totals at http://HOST:PORT/metrics for Prometheus "
+        "(default: off; 0 picks a free port and logs it)",
+    )
+    worker.add_argument(
+        "--metrics-host",
+        metavar="HOST",
+        help="the address the metrics endpoint listens on; it has no authentication "
+        f"(default: {DEFAULT_HOST}; needs --metrics-port)",
+    )
     worker.set_defaults(func=_worker)
     return parser
 
@@ -390,7 +407,12 @@ def _rate_limit_clear(args: argparse.Namespace) -> int:
 
 def _worker(args: argparse.Namespace) -> int:
     _check_queue(args.queue)  # before `--registry` is imported or the database is looked at
+    if args.metrics_host is not None:
+        if args.metrics_port is None:
+            raise _UsageError("--metrics-host needs --metrics-port")
+        _check_metrics_host(args.metrics_host)
     registry = _load_registry(args.registry)
+    metrics = AttemptMetrics() if args.metrics_port is not None else None
     try:
         pool = WorkerPool(
             _backend(),
@@ -400,12 +422,31 @@ def _worker(args: argparse.Namespace) -> int:
             visibility_timeout=timedelta(seconds=args.visibility_timeout),
             reap_interval=args.reap_interval,
             shutdown_timeout=args.shutdown_timeout,
+            observer=metrics,
         )
     except (ValueError, OverflowError) as exc:
         # OverflowError: timedelta cannot hold an absurdly large --visibility-timeout.
         raise _UsageError(str(exc) or "a setting is out of range") from None
     _configure_logging(args.log_format)
-    with _stop_on_signals(pool):
+    with contextlib.ExitStack() as stack:
+        if metrics is not None:
+            # Bound before the pool starts, so an address that is taken stops the command
+            # before any job has been claimed (D045).
+            host = DEFAULT_HOST if args.metrics_host is None else args.metrics_host
+            try:
+                server = MetricsServer(metrics, host=host, port=args.metrics_port)
+            except (
+                OSError,
+                UnicodeError,
+            ) as exc:  # UnicodeError: a host name part over 63 characters
+                print(
+                    f"error: cannot listen on {host}:{args.metrics_port} for metrics: "
+                    f"{_first_line(str(exc))}",
+                    file=sys.stderr,
+                )
+                return 1
+            stack.enter_context(server)  # serves until the pool has stopped
+        stack.enter_context(_stop_on_signals(pool))
         drained = pool.run()
     if not drained:
         print(
@@ -415,6 +456,20 @@ def _worker(args: argparse.Namespace) -> int:
         )
         return 1
     return 0
+
+
+def _check_metrics_host(host: str) -> None:
+    """Refuse a `--metrics-host` that would not mean what it says (D045)."""
+    if not host:
+        # An empty host binds every interface, the opposite of the loopback default, and
+        # `--metrics-host "$UNSET"` is an easy way to write one.
+        raise _UsageError(
+            "--metrics-host must not be empty; use 0.0.0.0 to listen on every interface"
+        )
+    try:
+        host.encode()
+    except UnicodeEncodeError:  # undecodable command-line bytes arrive as lone surrogates
+        raise _UsageError("--metrics-host must be valid Unicode text") from None
 
 
 def _configure_logging(log_format: str | None) -> None:
@@ -490,6 +545,17 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if not 1 <= value <= _MAX_LIMIT:
         raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
+    return value
+
+
+def _port(text: str) -> int:
+    """argparse `type=` for a TCP port, 0 meaning "any free port"."""
+    try:
+        value = int(text)
+    except ValueError:  # not an integer, or more digits than int() converts
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"{text!r} must be between 0 and 65535")
     return value
 
 

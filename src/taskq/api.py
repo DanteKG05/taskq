@@ -73,7 +73,7 @@ from taskq.job import (
     job_to_dict,
     require_storable_text,
 )
-from taskq.prometheus import job_families, render
+from taskq.prometheus import CONTENT_TYPE, job_families, render
 from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
 
 # How deeply objects and arrays may nest in a payload, counting the payload itself.
@@ -94,9 +94,6 @@ _DeadLimit = Annotated[int, Query(ge=1, le=DEAD_LIMIT_MAX)]
 # Each count reads the whole jobs table (D029), and a Prometheus server scrapes every 15 s
 # to a minute, so most scrapes within a few seconds of each other share one count.
 STATS_CACHE_SECONDS = 10.0
-
-# What a Prometheus server expects of the text exposition format, version 0.0.4 (D036).
-_METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
 class EnqueueRequest(BaseModel):
@@ -386,7 +383,7 @@ def create_app(
         # that no UTF-8 text can hold (D036); Postgres cannot store one.
         return Response(
             text.encode("utf-8", errors="replace"),
-            headers={"Content-Type": _METRICS_CONTENT_TYPE},
+            headers={"Content-Type": CONTENT_TYPE},
         )
 
     # FastAPI's own 422 includes the rejected input. NaN or a lone surrogate in it

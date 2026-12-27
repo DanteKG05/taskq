@@ -16,6 +16,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive (one job or up to `limit` at once) and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, workers wait for the next token instead of polling past it, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 - **M7, job counts for Prometheus:** the admin API's `GET /metrics` serves how many jobs each queue has in each status in the Prometheus text format, counted at most every ten seconds (see [Metrics for Prometheus](#metrics-for-prometheus)).
+- **M7, attempt metrics for Prometheus:** `python -m taskq worker --metrics-port 9100` serves the worker's attempt counts and handler durations at `GET /metrics` (see [Attempt metrics from a worker](#attempt-metrics-from-a-worker)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
 
@@ -49,6 +50,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`, `token_due_at`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
+| `taskq.metrics_server` | `MetricsServer`: serves an `AttemptMetrics` at `GET /metrics` from a thread, on the standard library's HTTP server; what `python -m taskq worker --metrics-port` starts |
 | `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, and `job_families`, which turns `Backend.stats()` into `taskq_jobs` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
 | `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs (one at a time or in bulk), set, show and clear a queue's rate limit, job counts at `GET /metrics`, with bearer-token authentication |
@@ -64,7 +66,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, is done; serving the attempt metrics from a worker, #96, is not yet)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, and the attempt metrics from a worker, `--metrics-port`, #96, are done; the age of the oldest due job and the monitoring guide are still open)
 
 ## Usage (so far)
 
@@ -167,7 +169,7 @@ for totals in metrics.snapshot():
 
 The observer runs on the worker's thread after the job has been acked or failed, so keep it quick. If it raises an `Exception`, that is logged and the worker carries on; the job is unaffected. It reports what workers saw: a job that the reaper marks dead because its worker crashed is not reported ([D032](DECISIONS.md)).
 
-To get them in the Prometheus text format, render the snapshot (nothing serves it yet: `GET /metrics` serves job counts only, see [Metrics for Prometheus](#metrics-for-prometheus), and a worker metrics port is [#96](https://github.com/DanteKG05/taskq/issues/96)):
+`python -m taskq worker --metrics-port` serves them for you (see [Attempt metrics from a worker](#attempt-metrics-from-a-worker)). To get them in the Prometheus text format from your own code, render the snapshot:
 
 ```python
 from taskq.prometheus import attempt_families, render
@@ -374,7 +376,7 @@ Run a worker process from the shell. `--registry` names a `TaskRegistry` as `mod
 python -m taskq worker --registry myapp.tasks:registry --queue mail --workers 8
 ```
 
-On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
+On SIGINT or SIGTERM it stops claiming jobs, lets the running ones finish (up to `--shutdown-timeout`, default 30 s) and exits 0. A second signal aborts at once (Ctrl-C raises `KeyboardInterrupt`, SIGTERM ends the process) without those exit codes. It exits 1 if jobs were still running at the timeout (they stay RUNNING until their claims expire and are reaped). Other options: `--visibility-timeout` and `--reap-interval` (seconds), and `--metrics-port` (see [Attempt metrics from a worker](#attempt-metrics-from-a-worker)). It uses `DATABASE_URL`, and the tables must exist (`python -m taskq.migrate`).
 
 The worker logs INFO and above to stderr, with each record's fields. By default they follow the message as `key=value`, for reading by eye: a value is quoted, as a JSON string, if it is empty or has spaces, double quotes, `=` or non-printing characters. `--log-format json` writes one JSON object per line instead, for anything that parses the logs (both shown for a job that succeeded; `text` times are local, `json` times are UTC):
 
@@ -387,6 +389,38 @@ The worker logs INFO and above to stderr, with each record's fields. By default 
 ```
 
 A traceback is the JSON object's `exception` string; in the text format its lines are indented under the record. Fields your handlers pass with `extra=` are printed the same way. The command's own `warning:` and `error:` messages, also on stderr, stay plain text. If importing the `--registry` module configures the root logger, that configuration is used instead and `--log-format` is reported as ignored. The library itself installs no handlers ([D035](DECISIONS.md)).
+
+### Attempt metrics from a worker
+
+Attempt counts and handler durations are kept in the worker process, so the worker serves them. With `--metrics-port`, `python -m taskq worker` also listens on that port and answers `GET /metrics` with the totals its pool has seen, in the Prometheus text format ([D045](DECISIONS.md)):
+
+```bash
+python -m taskq worker --registry myapp.tasks:registry --metrics-port 9100
+curl http://127.0.0.1:9100/metrics
+```
+
+```
+# HELP taskq_attempts_total Finished job attempts, by queue, task and outcome.
+# TYPE taskq_attempts_total counter
+taskq_attempts_total{queue="default",task="send_email",outcome="succeeded"} 3
+# HELP taskq_attempt_duration_seconds Time the handlers of finished attempts ran, in seconds, by queue, task and outcome.
+# TYPE taskq_attempt_duration_seconds summary
+taskq_attempt_duration_seconds_sum{queue="default",task="send_email",outcome="succeeded"} 1.5
+taskq_attempt_duration_seconds_count{queue="default",task="send_email",outcome="succeeded"} 3
+```
+
+`outcome` is `succeeded`, `retrying`, `dead` or `claim_lost`; `rate(taskq_attempt_duration_seconds_sum[5m]) / rate(taskq_attempt_duration_seconds_count[5m])` is the mean handler time. The job counts per status come from the admin API's `GET /metrics` instead ([Metrics for Prometheus](#metrics-for-prometheus)).
+
+- **Off by default, and open to whoever can reach it.** The endpoint has no authentication and shows the names of your queues and tasks, so it listens on `127.0.0.1` only. `--metrics-host 0.0.0.0` (or an address of one interface) makes it reachable from other machines: do that only on a network that Prometheus alone can reach, or put a proxy in front. `--metrics-host` needs `--metrics-port`, and a host that is an IPv6 address is not supported.
+- **Port `0` picks a free port** and the worker logs it (`metrics server listening host=… port=…`). A port that is already taken (another worker on the same machine, say: give each its own) or that you may not use makes the command print one `error:` line and exit 1 before it claims a job.
+- **The numbers belong to this process.** They start from zero when it restarts, which `rate()` copes with, and each worker process needs its own scrape target. An attempt whose worker died is not counted ([D032](DECISIONS.md)). The endpoint stays up while the pool finishes its running jobs after a signal, and goes away when the command exits.
+
+```yaml
+scrape_configs:
+  - job_name: taskq-worker
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+```
 
 ## HTTP API
 
@@ -500,6 +534,7 @@ scrape_configs:
 - **The counts are up to ten seconds old.** Counting reads the whole jobs table (0.6 s at five million jobs, [D029](DECISIONS.md)), so the API counts at most once every `stats_cache_seconds` (default 10; 0 counts on every scrape) and serves that count to every scrape in between, counting once when several arrive together. Give an alert a `for:` longer than that and than your scrape interval. A failed count is not replaced by an old one: the scrape fails (HTTP 500) and Prometheus sets `up` to 0. Every API process keeps its own count. Scrapes that wait for a slow count each hold one of the server's worker threads, which every other route shares, so keep the scrape interval and timeout sensible.
 - **They are gauges.** `succeeded` goes down if you delete finished jobs and `dead` goes down when you re-drive them, so do not apply `rate()` to them. Series are four per queue that has a job: a queue per tenant means a series per tenant.
 - With `allow_unauthenticated=True` the page is as open as the rest of the API, and shows every queue's name.
+- **Attempts are not here.** How many attempts succeeded or failed, and how long handlers ran, is known only to the worker processes; they serve it themselves (see [Attempt metrics from a worker](#attempt-metrics-from-a-worker)).
 
 ```python
 app = create_app(backend, token=token, stats_cache_seconds=30)  # count every 30 s at most

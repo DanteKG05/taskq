@@ -13,6 +13,7 @@ import logging
 import os
 import runpy
 import signal
+import socket
 import sys
 import threading
 import uuid
@@ -22,6 +23,7 @@ from typing import Any
 import psycopg
 import pytest
 import worker_app
+from http_utils import request
 from pg_env import fresh_schema
 from thread_utils import join_taskq_threads
 
@@ -37,6 +39,8 @@ from taskq import (
 )
 from taskq.cli import main
 from taskq.job import MAX_PRIORITY, MIN_PRIORITY, job_to_dict
+from taskq.metrics_server import MetricsServer
+from taskq.prometheus import CONTENT_TYPE
 from taskq.ratelimit import MAX_BURST
 
 # Rates and bursts argparse refuses; a burst of 2**31 it accepts and `RateLimit` refuses (below).
@@ -1362,3 +1366,236 @@ def test_worker_rejects_an_unknown_log_format(capsys: pytest.CaptureFixture[str]
 
     assert exc_info.value.code == 2
     assert "invalid choice: 'yaml'" in capsys.readouterr().err
+
+
+# --- worker metrics endpoint ---
+
+
+@pytest.fixture
+def metrics_servers(monkeypatch: pytest.MonkeyPatch) -> list[MetricsServer]:
+    """Every `MetricsServer` the command creates, so a test can find the port it got."""
+    created: list[MetricsServer] = []
+
+    class Recording(MetricsServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(cli, "MetricsServer", Recording)
+    return created
+
+
+def metrics_thread_names() -> list[str]:
+    return [t.name for t in threading.enumerate() if t.name == "taskq-metrics"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "host"),
+    [
+        (["--metrics-port", "0"], "127.0.0.1"),
+        (["--metrics-port", "0", "--metrics-host", "0.0.0.0"], "0.0.0.0"),
+    ],
+    ids=["default-host", "other-host"],
+)
+def test_worker_serves_its_attempt_totals_while_it_runs(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+    metrics_servers: list[MetricsServer],
+    argv: list[str],
+    host: str,
+) -> None:
+    scraped: list[tuple[int, str, str]] = []
+    original = WorkerPool.__init__
+
+    def init(self: WorkerPool, *args: Any, **kwargs: Any) -> None:
+        counted = kwargs.pop("observer")
+        assert counted is not None  # the command's own AttemptMetrics
+
+        def scrape_then_stop(attempt: AttemptResult) -> None:
+            counted(attempt)
+            _, port = metrics_servers[0].address
+            status, headers, body = request(("127.0.0.1", port))
+            scraped.append((status, headers["Content-Type"], body.decode()))
+            self.stop()
+
+        original(self, *args, **kwargs, observer=scrape_then_stop)
+
+    monkeypatch.setattr(WorkerPool, "__init__", init)
+    memory_backend.enqueue(Job(task="work"))
+
+    with root_logging():
+        code, _, err = run(
+            capsys, "worker", "--registry", "worker_app:registry", "--workers", "1", *argv
+        )
+
+    assert code == 0, err
+    ((status, content_type, body),) = scraped
+    assert status == 200
+    assert content_type == CONTENT_TYPE
+    assert 'taskq_attempts_total{queue="default",task="work",outcome="succeeded"} 1\n' in body
+    assert 'taskq_attempt_duration_seconds_count{queue="default",task="work",' in body
+    (server,) = metrics_servers
+    assert server.address[0] == host
+    # It says where it listens, since port 0 is a choice made by the system.
+    assert f"metrics server listening host={host} port={server.address[1]}" in err
+    # It went away with the pool: no thread, no listener.
+    assert metrics_thread_names() == []
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", server.address[1]), timeout=TIMEOUT)
+
+
+def test_worker_serves_no_metrics_unless_asked(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+    metrics_servers: list[MetricsServer],
+) -> None:
+    given: list[object] = []
+    original = WorkerPool.__init__
+
+    def init(self: WorkerPool, *args: Any, **kwargs: Any) -> None:
+        given.append(kwargs.pop("observer", "not passed"))
+        original(self, *args, **kwargs, observer=lambda attempt: self.stop())
+
+    monkeypatch.setattr(WorkerPool, "__init__", init)
+    memory_backend.enqueue(Job(task="work"))
+
+    code, _, err = run(capsys, "worker", "--registry", "worker_app:registry", "--workers", "1")
+
+    assert code == 0, err
+    assert metrics_servers == []
+    assert given == [None]  # not even an AttemptMetrics is kept
+
+
+def test_worker_exits_1_before_claiming_anything_when_the_metrics_port_is_taken(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+) -> None:
+    def run_pool(self: WorkerPool) -> bool:
+        raise AssertionError("the pool must not start")  # a real run would never return
+
+    monkeypatch.setattr(WorkerPool, "run", run_pool)
+    job = memory_backend.enqueue(Job(task="work"))
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+
+        code, out, err = run(
+            capsys, "worker", "--registry", "worker_app:registry", "--metrics-port", str(port)
+        )
+
+    assert (code, out) == (1, "")
+    (line,) = err.splitlines()
+    assert line.startswith(f"error: cannot listen on 127.0.0.1:{port} for metrics: ")
+    assert "in use" in line
+    stored = memory_backend.get(job.id)
+    assert stored is not None
+    assert (stored.status, stored.attempts) == (JobStatus.QUEUED, 0)
+    assert metrics_thread_names() == []
+
+
+def test_worker_exits_1_when_the_metrics_host_cannot_be_used(
+    capsys: pytest.CaptureFixture[str], memory_backend: InMemoryBackend
+) -> None:
+    host = "x" * 300  # a host name label is at most 63 characters
+    code, out, err = run(
+        capsys,
+        "worker",
+        "--registry",
+        "worker_app:registry",
+        "--metrics-port",
+        "0",
+        "--metrics-host",
+        host,
+    )
+
+    assert (code, out) == (1, "")
+    (line,) = err.splitlines()
+    assert line.startswith(f"error: cannot listen on {host}:0 for metrics: ")
+
+
+def test_worker_stops_the_metrics_server_when_the_pool_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    memory_backend: InMemoryBackend,
+    metrics_servers: list[MetricsServer],
+) -> None:
+    def run_pool(self: WorkerPool) -> bool:
+        raise RuntimeError("pool failed")
+
+    monkeypatch.setattr(WorkerPool, "run", run_pool)
+
+    with pytest.raises(RuntimeError, match="pool failed"):
+        main(["worker", "--registry", "worker_app:registry", "--metrics-port", "0"])
+
+    (server,) = metrics_servers
+    assert metrics_thread_names() == []
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(server.address, timeout=TIMEOUT)
+
+
+@pytest.mark.parametrize(
+    ("host", "message"),
+    [
+        ("", "--metrics-host must not be empty; use 0.0.0.0 to listen on every interface"),
+        ("\udcff", "--metrics-host must be valid Unicode text"),
+    ],
+    ids=["empty", "lone-surrogate"],
+)
+def test_worker_refuses_a_metrics_host_that_does_not_mean_what_it_says(
+    capsys: pytest.CaptureFixture[str],
+    no_database_url: None,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    message: str,
+) -> None:
+    """Exit 2 before the registry is imported or any socket is opened (D045)."""
+    opened: list[object] = []
+
+    class Unused(MetricsServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            opened.append(args)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "MetricsServer", Unused)
+    code, out, err = run(
+        capsys,
+        "worker",
+        "--registry",
+        "no_such_module_xyz:registry",  # would be exit 2 for another reason if it were reached
+        "--metrics-port",
+        "0",
+        "--metrics-host",
+        host,
+    )
+
+    assert (code, out) == (2, "")
+    assert err == f"error: {message}\n"
+    assert opened == []
+
+
+def test_worker_refuses_a_metrics_host_without_a_metrics_port(
+    capsys: pytest.CaptureFixture[str], no_database_url: None
+) -> None:
+    code, out, err = run(
+        capsys, "worker", "--registry", "worker_app:registry", "--metrics-host", "0.0.0.0"
+    )
+
+    assert (code, out) == (2, "")
+    assert err == "error: --metrics-host needs --metrics-port\n"
+
+
+@pytest.mark.parametrize(
+    "port", ["-1", "65536", "abc", "", "1.5", "1e3", " ", str(2**64), "9" * 5000]
+)
+def test_worker_rejects_a_metrics_port_that_is_not_a_port(
+    capsys: pytest.CaptureFixture[str], port: str
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["worker", "--registry", "worker_app:registry", f"--metrics-port={port}"])
+
+    assert exc_info.value.code == 2
+    assert "argument --metrics-port:" in capsys.readouterr().err

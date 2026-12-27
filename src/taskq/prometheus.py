@@ -20,6 +20,9 @@ from typing import Literal
 from taskq.job import JobStatus
 from taskq.metrics import AttemptTotals
 
+#: The `Content-Type` of a scrape response: the text format, version 0.0.4, as UTF-8.
+CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
 MetricType = Literal["counter", "gauge", "summary", "untyped"]
 
 _METRIC_TYPES: frozenset[str] = frozenset({"counter", "gauge", "summary", "untyped"})
