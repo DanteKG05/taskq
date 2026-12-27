@@ -407,8 +407,10 @@ def _rate_limit_clear(args: argparse.Namespace) -> int:
 
 def _worker(args: argparse.Namespace) -> int:
     _check_queue(args.queue)  # before `--registry` is imported or the database is looked at
-    if args.metrics_host is not None and args.metrics_port is None:
-        raise _UsageError("--metrics-host needs --metrics-port")
+    if args.metrics_host is not None:
+        if args.metrics_port is None:
+            raise _UsageError("--metrics-host needs --metrics-port")
+        _check_metrics_host(args.metrics_host)
     registry = _load_registry(args.registry)
     metrics = AttemptMetrics() if args.metrics_port is not None else None
     try:
@@ -433,7 +435,10 @@ def _worker(args: argparse.Namespace) -> int:
             host = DEFAULT_HOST if args.metrics_host is None else args.metrics_host
             try:
                 server = MetricsServer(metrics, host=host, port=args.metrics_port)
-            except (OSError, UnicodeError) as exc:  # UnicodeError: a host that cannot be encoded
+            except (
+                OSError,
+                UnicodeError,
+            ) as exc:  # UnicodeError: a host name part over 63 characters
                 print(
                     f"error: cannot listen on {host}:{args.metrics_port} for metrics: "
                     f"{_first_line(str(exc))}",
@@ -451,6 +456,20 @@ def _worker(args: argparse.Namespace) -> int:
         )
         return 1
     return 0
+
+
+def _check_metrics_host(host: str) -> None:
+    """Refuse a `--metrics-host` that would not mean what it says (D045)."""
+    if not host:
+        # An empty host binds every interface, the opposite of the loopback default, and
+        # `--metrics-host "$UNSET"` is an easy way to write one.
+        raise _UsageError(
+            "--metrics-host must not be empty; use 0.0.0.0 to listen on every interface"
+        )
+    try:
+        host.encode()
+    except UnicodeEncodeError:  # undecodable command-line bytes arrive as lone surrogates
+        raise _UsageError("--metrics-host must be valid Unicode text") from None
 
 
 def _configure_logging(log_format: str | None) -> None:

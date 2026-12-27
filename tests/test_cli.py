@@ -1537,6 +1537,46 @@ def test_worker_stops_the_metrics_server_when_the_pool_fails(
         socket.create_connection(server.address, timeout=TIMEOUT)
 
 
+@pytest.mark.parametrize(
+    ("host", "message"),
+    [
+        ("", "--metrics-host must not be empty; use 0.0.0.0 to listen on every interface"),
+        ("\udcff", "--metrics-host must be valid Unicode text"),
+    ],
+    ids=["empty", "lone-surrogate"],
+)
+def test_worker_refuses_a_metrics_host_that_does_not_mean_what_it_says(
+    capsys: pytest.CaptureFixture[str],
+    no_database_url: None,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    message: str,
+) -> None:
+    """Exit 2 before the registry is imported or any socket is opened (D045)."""
+    opened: list[object] = []
+
+    class Unused(MetricsServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            opened.append(args)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "MetricsServer", Unused)
+    code, out, err = run(
+        capsys,
+        "worker",
+        "--registry",
+        "no_such_module_xyz:registry",  # would be exit 2 for another reason if it were reached
+        "--metrics-port",
+        "0",
+        "--metrics-host",
+        host,
+    )
+
+    assert (code, out) == (2, "")
+    assert err == f"error: {message}\n"
+    assert opened == []
+
+
 def test_worker_refuses_a_metrics_host_without_a_metrics_port(
     capsys: pytest.CaptureFixture[str], no_database_url: None
 ) -> None:
