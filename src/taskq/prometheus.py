@@ -14,6 +14,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from types import MappingProxyType
 from typing import Literal
 
@@ -220,6 +221,27 @@ def job_families(stats: Mapping[str, Mapping[JobStatus, int]]) -> list[MetricFam
             "taskq_jobs",
             "gauge",
             "Jobs by queue and status, as of the last count.",
+            samples,
+        )
+    ]
+
+
+def oldest_due_age_families(ages: Mapping[str, timedelta]) -> list[MetricFamily]:
+    """The family for `taskq.backend.oldest_due_ages` (D034, D046), in the order of `ages`.
+
+    `taskq_oldest_due_age_seconds{queue}` is a gauge: how long the oldest due
+    job of the queue has been due, in seconds, and 0 for a queue that has jobs
+    but none due. It is always a float, so a series reads `0.0`, not `0`. A
+    queue that is not in `ages` has no series; the family itself is always
+    present. The metric and label names are an interface (D046).
+    """
+    samples = [Sample({"queue": queue}, age.total_seconds()) for queue, age in ages.items()]
+    return [
+        MetricFamily(
+            "taskq_oldest_due_age_seconds",
+            "gauge",
+            "Seconds the oldest due job of the queue has been due, as of the last count; "
+            "0 if none is due.",
             samples,
         )
     ]

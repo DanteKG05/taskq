@@ -20,7 +20,8 @@ All use a `PostgresBackend` on `DATABASE_URL`, like `python -m taskq.migrate`.
 `dead` prints a JSON array of them, newest first. `redrive-dead` re-drives up to
 `--limit` of them in one step and prints `{"redriven": N}` (D042). `stats` prints one object of
 job counts by status, for one queue or summed over all of them (D030), or with
-`--by-queue` one such object for each queue that has jobs (D040).
+`--by-queue` one such object for each queue that has jobs (D040); each also has
+`oldest_due_age_seconds`, how long the oldest due job has waited (D046).
 `rate-limit` prints `{"queue", "rate", "burst"}` (D027): `set` and `show` the
 limit the queue now has, `clear` the same with `rate` and `burst` null. `worker`
 runs a `WorkerPool` until SIGINT or SIGTERM, then lets running jobs finish. It
@@ -55,7 +56,7 @@ from typing import Any
 
 import psycopg
 
-from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError
+from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, NotDeadError, oldest_due_ages
 from taskq.job import (
     MAX_PRIORITY,
     MIN_PRIORITY,
@@ -76,6 +77,8 @@ from taskq.registry import TaskRegistry
 DEAD_LIMIT_DEFAULT = 100
 # Postgres takes a LIMIT as a bigint; `list_dead` is only implemented on Postgres here.
 _MAX_LIMIT = 2**63 - 1
+# The key `stats` adds after the status counts: seconds as a float, 0.0 if none is due (D046).
+_OLDEST_DUE_AGE_KEY = "oldest_due_age_seconds"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -172,7 +175,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     redrive_dead.set_defaults(func=_redrive_dead)
 
-    stats = commands.add_parser("stats", help="print job counts by status as a JSON object")
+    stats = commands.add_parser(
+        "stats", help="print job counts by status, and how long the oldest due job has waited"
+    )
     stats_scope = stats.add_mutually_exclusive_group()
     stats_scope.add_argument(
         "--queue", help="only this queue (default: the total over every queue)"
@@ -358,7 +363,12 @@ def _redrive_dead(args: argparse.Namespace) -> int:
 
 def _stats(args: argparse.Namespace) -> int:
     _check_queue(args.queue)
-    per_queue = _backend().stats(args.queue)
+    backend = _backend()
+    per_queue = backend.stats(args.queue)
+    # One cheap probe for each queue that has jobs, named by the counts just read (D034, D046).
+    # A queue with none due, or with no jobs at all, has age 0.
+    # (`per_queue` is iterated for its keys, the queues that have jobs.)
+    ages = oldest_due_ages(backend, per_queue)
     if args.by_queue:
         # The parser refuses `--queue` together with `--by-queue`, so this is every queue.
         # The backend lists them in name order and leaves out a queue with no jobs (D029), so
@@ -366,13 +376,18 @@ def _stats(args: argparse.Namespace) -> int:
         _print_json(
             {
                 queue: {status.value: counts[status] for status in JobStatus}
+                | {_OLDEST_DUE_AGE_KEY: ages[queue].total_seconds()}
                 for queue, counts in per_queue.items()
             }
         )
         return 0
-    # The sum also gives the zeros for an unknown queue or an empty table.
+    # The sum also gives the zeros for an unknown queue or an empty table. The oldest due job
+    # of all the queues is the oldest of their oldest.
     totals = per_queue.values()
-    _print_json({status.value: sum(counts[status] for counts in totals) for status in JobStatus})
+    _print_json(
+        {status.value: sum(counts[status] for counts in totals) for status in JobStatus}
+        | {_OLDEST_DUE_AGE_KEY: max(ages.values(), default=timedelta(0)).total_seconds()}
+    )
     return 0
 
 

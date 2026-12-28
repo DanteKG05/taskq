@@ -23,9 +23,10 @@
                         the same shape; 404 if the queue has no limit
     DELETE /queues/{queue}/rate-limit
                         lift the limit; 204, also if there was none (D027)
-    GET /metrics        job counts as `taskq_jobs{queue,status}` in the Prometheus
-                        text format, from a `stats()` that is at most
-                        `stats_cache_seconds` old (D041)
+    GET /metrics        job counts as `taskq_jobs{queue,status}` and the age of each
+                        queue's oldest due job as `taskq_oldest_due_age_seconds{queue}`,
+                        in the Prometheus text format, from a count that is at most
+                        `stats_cache_seconds` old (D041, D046)
 
 Needs the optional `api` extra (from a checkout, `pip install -e ".[api]"`).
 `taskq` itself does not import this module, so the core library works without
@@ -48,6 +49,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -61,7 +64,7 @@ from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
-from taskq.backend import Backend, NotDeadError
+from taskq.backend import Backend, NotDeadError, oldest_due_ages
 from taskq.job import (
     MAX_ATTEMPTS_LIMIT,
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -73,7 +76,7 @@ from taskq.job import (
     job_to_dict,
     require_storable_text,
 )
-from taskq.prometheus import CONTENT_TYPE, job_families, render
+from taskq.prometheus import CONTENT_TYPE, job_families, oldest_due_age_families, render
 from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
 
 # How deeply objects and arrays may nest in a payload, counting the payload itself.
@@ -151,14 +154,26 @@ class RateLimitRequest(BaseModel):
     burst: int = Field(ge=1, le=MAX_BURST)
 
 
-class _CachedStats:
-    """`backend.stats()`, reused for `ttl` seconds by whoever asks (D041).
+@dataclass(frozen=True)
+class _Snapshot:
+    """What one refresh of `_CachedCounts` read: job counts and, for the same queues, ages."""
+
+    jobs: Mapping[str, Mapping[JobStatus, int]]
+    ages: Mapping[str, timedelta]
+
+
+class _CachedCounts:
+    """`backend.stats()` and the age of each listed queue's oldest due job, kept for `ttl` seconds.
 
     One lock covers both the check and the refresh, so when many scrapes arrive
     after the count has expired, one asks the backend and the rest wait for its
-    answer instead of each reading the whole jobs table. A failed `stats()` is not
-    kept: the next caller asks again. The result is shared, so callers must not
-    change it.
+    answer instead of each reading the whole jobs table. The queue names for the
+    age probes come from that `stats()`, so a scrape never lists them again
+    (D034); the ages are as old as the counts. The probes run one after another,
+    each on its own connection (D007), so a refresh takes as many round trips as
+    there are queues plus one, and the scrapes waiting on the lock wait for all of
+    them. A failed `stats()` or probe is not kept: the next caller asks again. The
+    result is shared, so callers must not change it.
     """
 
     def __init__(self, backend: Backend, ttl: float, clock: Callable[[], float]) -> None:
@@ -167,15 +182,19 @@ class _CachedStats:
         self._clock = clock
         self._lock = threading.Lock()
         self._counted_at: float | None = None
-        self._stats: Mapping[str, Mapping[JobStatus, int]] = {}
+        self._snapshot = _Snapshot({}, {})
 
-    def get(self) -> Mapping[str, Mapping[JobStatus, int]]:
+    def get(self) -> _Snapshot:
         with self._lock:
             if self._counted_at is None or self._clock() - self._counted_at >= self._ttl:
-                self._stats = self._backend.stats()
-                # After the call, not before: a slow count is as fresh as it ends.
+                jobs = self._backend.stats()
+                # Kept only when both succeeded, so a failed probe does not leave new counts
+                # next to ages from an earlier refresh. `oldest_due_ages` takes the queue
+                # names from the keys of `jobs`: the count names them, nothing lists them again.
+                self._snapshot = _Snapshot(jobs, oldest_due_ages(self._backend, jobs))
+                # After the calls, not before: a slow count is as fresh as it ends.
                 self._counted_at = self._clock()
-            return self._stats
+            return self._snapshot
 
 
 def _cache_seconds(value: object) -> float:
@@ -211,9 +230,9 @@ def create_app(
     secret stops the application at startup.
 
     `GET /metrics` counts jobs with `backend.stats()`, which reads the whole jobs
-    table on Postgres, so it reuses a count for `stats_cache_seconds` (0: count on
-    every request). `clock` returns seconds from a monotonic clock; tests pass a
-    fake one.
+    table on Postgres, and asks `backend.oldest_due_age` of each queue it lists, so
+    it reuses both for `stats_cache_seconds` (0: count on every request). `clock`
+    returns seconds from a monotonic clock; tests pass a fake one.
 
     Serve it with any ASGI server. The backend is shared by concurrent
     requests, so it must be thread-safe, as `PostgresBackend` and
@@ -371,14 +390,16 @@ def create_app(
         backend.set_rate_limit(queue, None)
         return Response(status_code=204)
 
-    stats = _CachedStats(backend, cache_ttl, clock)
+    counts_cache = _CachedCounts(backend, cache_ttl, clock)
 
     # The scrape target of a Prometheus server. A queue with no jobs has no series, and
-    # the counts can be `stats_cache_seconds` old (D041). A failure in `stats()` is a 500,
-    # which a Prometheus server records as a failed scrape (`up` 0).
+    # the counts and ages can be `stats_cache_seconds` old (D041, D046). A failure in
+    # `stats()` or in an age probe is a 500, which a Prometheus server records as a failed
+    # scrape (`up` 0).
     @app.get("/metrics")
     def metrics() -> Response:
-        text = render(job_families(stats.get()))
+        snapshot = counts_cache.get()
+        text = render(job_families(snapshot.jobs) + oldest_due_age_families(snapshot.ages))
         # `replace`: the in-memory backend accepts a queue name with a lone surrogate
         # that no UTF-8 text can hold (D036); Postgres cannot store one.
         return Response(

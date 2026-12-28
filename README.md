@@ -16,6 +16,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive (one job or up to `limit` at once) and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, workers wait for the next token instead of polling past it, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 - **M7, job counts for Prometheus:** the admin API's `GET /metrics` serves how many jobs each queue has in each status in the Prometheus text format, counted at most every ten seconds (see [Metrics for Prometheus](#metrics-for-prometheus)).
+- **M7, how long the oldest due job has waited:** `python -m taskq stats` prints it as `oldest_due_age_seconds`, and `GET /metrics` serves it as `taskq_oldest_due_age_seconds{queue}`, the number to alert on (see [Queue statistics](#queue-statistics)).
 - **M7, attempt metrics for Prometheus:** `python -m taskq worker --metrics-port 9100` serves the worker's attempt counts and handler durations at `GET /metrics` (see [Attempt metrics from a worker](#attempt-metrics-from-a-worker)).
 
 Both backends pass the same contract test suite. See the [roadmap](#roadmap) and open issues.
@@ -41,7 +42,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | Module | Responsibility |
 |---|---|
 | `taskq.job` | `Job` model and status enum. `Job` raises `ValueError` for a `task`, `queue` or `idempotency_key` that Postgres cannot store (a NUL or a lone surrogate), a `queue` over 255 characters or a `max_attempts` over 2147483647, so the in-memory backend accepts the same jobs ([D038](DECISIONS.md), [D043](DECISIONS.md)); `require_storable_queue` and `require_storable_text` apply the same character rule to the queue argument of the `Backend` methods that take no `Job` ([D044](DECISIONS.md)) |
-| `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `InMemoryBackend` reference impl. Every method that takes a queue name without a `Job` raises `ValueError` for one Postgres cannot store ([D044](DECISIONS.md)) |
+| `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `oldest_due_ages` (the age of each queue's oldest due job, 0 where none is due), `InMemoryBackend` reference impl. Every method that takes a queue name without a `Job` raises `ValueError` for one Postgres cannot store ([D044](DECISIONS.md)) |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead`, `redrive` and `redrive-dead` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
 | `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
@@ -51,9 +52,9 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
 | `taskq.metrics_server` | `MetricsServer`: serves an `AttemptMetrics` at `GET /metrics` from a thread, on the standard library's HTTP server; what `python -m taskq worker --metrics-port` starts |
-| `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, and `job_families`, which turns `Backend.stats()` into `taskq_jobs` |
+| `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, `job_families`, which turns `Backend.stats()` into `taskq_jobs`, and `oldest_due_age_families`, which turns `taskq.backend.oldest_due_ages` into `taskq_oldest_due_age_seconds` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs (one at a time or in bulk), set, show and clear a queue's rate limit, job counts at `GET /metrics`, with bearer-token authentication |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs (one at a time or in bulk), set, show and clear a queue's rate limit, job counts and the age of each queue's oldest due job at `GET /metrics`, with bearer-token authentication |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -66,7 +67,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, and the attempt metrics from a worker, `--metrics-port`, #96, are done; the age of the oldest due job and the monitoring guide are still open)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, the attempt metrics from a worker, `--metrics-port`, #96, and the age of the oldest due job in `stats` and `GET /metrics`, #103, are done; the monitoring guide is still open)
 
 ## Usage (so far)
 
@@ -273,7 +274,7 @@ for queue, counts in backend.stats().items():  # backend.stats("mail") for one q
 
 Every status is present, with 0 where a queue has no such job, and a queue with no jobs is not in the result (`backend.stats("mail")` is then `{}`). `QUEUED` includes jobs scheduled for later, such as retries waiting out their backoff. With `PostgresBackend` each call reads the whole jobs table, finished jobs included: on a 2-core machine, about 0.1 s at a million jobs and 0.6 s at five million, so cache the result or call it at most about once a minute, not on every request ([D029](DECISIONS.md)). The admin API's `GET /metrics` caches it for you, for ten seconds by default.
 
-Counts say how much is waiting; `oldest_due_age()` says whether workers keep up, which makes it the number to alert on. For now it is available from Python only, not from the command line or the admin API:
+Counts say how much is waiting; `oldest_due_age()` says whether workers keep up, which makes it the number to alert on. From Python:
 
 ```python
 age = backend.oldest_due_age("mail")  # a timedelta, or None if no job is due
@@ -283,7 +284,7 @@ if age is not None and age > timedelta(minutes=5):
 
 It is `now - run_at` for the due, queued job with the earliest `run_at`, whatever its priority. Jobs scheduled for later do not count, so a retry's age starts at the end of its backoff. A job requeued by `reap` (or by `fail` without `retry_at`) keeps its old `run_at`, so after a worker dies the age includes the time the job sat with it, at least the visibility timeout: a threshold below that timeout can fire after a single crash. On a rate-limited queue the age grows while jobs wait for tokens. With `PostgresBackend` the cost grows with the number of different priorities among the queue's queued jobs, not with the number of jobs, so keep a queue to a handful of priority levels if you read this often: with a different priority on every job, it grows with the number of jobs ([D034](DECISIONS.md)).
 
-From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one, and `--by-queue` prints them for each queue (see [Command line](#command-line)).
+From a shell, `python -m taskq stats` prints the same counts, added together over all queues unless `--queue` names one, and `--by-queue` prints them for each queue, each with the age of the oldest due job as `oldest_due_age_seconds` (see [Command line](#command-line)). The admin API's `GET /metrics` serves both numbers to Prometheus (see [Metrics for Prometheus](#metrics-for-prometheus)). To get the age for several queues from your own code, `taskq.backend.oldest_due_ages(backend, queues)` asks each one at the same instant and gives a zero age where none is due ([D046](DECISIONS.md)).
 
 ### Rate limits
 
@@ -344,16 +345,19 @@ python -m taskq redrive-dead --queue mail              # the next up to 100
 
 A result below `--limit`, even 0, does not prove that no dead job is left: Postgres skips jobs that another call has locked, so run `dead` to check. Do not loop on it until it prints 0 while the cause is not fixed: jobs that die again are the newest, so each round takes them again ([D039](DECISIONS.md), [D042](DECISIONS.md)). `--limit` is checked like `dead --limit`; exit codes are as for `dead`.
 
-Count the jobs by status, for one queue or, without `--queue`, all queues added together. The output is one JSON object with a key for every status, 0 included:
+Count the jobs by status, for one queue or, without `--queue`, all queues added together. The output is one JSON object with a key for every status, 0 included, and `oldest_due_age_seconds`, how long the oldest due job has waited ([D046](DECISIONS.md)):
 
 ```bash
-python -m taskq stats --queue mail   # {"queued": 3, "running": 1, "succeeded": 40, "dead": 0}, indented
+python -m taskq stats --queue mail   # {"queued": 3, "running": 1, "succeeded": 40, "dead": 0, "oldest_due_age_seconds": 12.5}, indented
 python -m taskq stats | jq .dead     # dead jobs across all queues
+python -m taskq stats | jq '.oldest_due_age_seconds > 300'   # has any queue waited over five minutes?
 ```
+
+`oldest_due_age_seconds` is a number of seconds, `0.0` when no job is due (all running, scheduled for later, finished or dead, or no jobs at all), and the longest wait over all queues, not a sum, when there is no `--queue`. It counts from `run_at` and reads like `oldest_due_age()` ([Queue statistics](#queue-statistics)). The command asks for it once per queue that has jobs, after counting. The four counts keep their names and order; the age comes after them.
 
 As for `stats()`, `queued` includes jobs that are not due yet, such as retries waiting out their backoff, and `running` includes jobs whose claim has expired but that have not been reaped. A queue with no jobs, including a misspelled name, prints all zeros and exits 0. Each call reads the whole jobs table, so do not run it in a tight loop (see [Queue statistics](#queue-statistics); [D030](DECISIONS.md)).
 
-When the total is not what you need, for example a large `queued` and no idea which queue is behind it, `--by-queue` prints one such object for each queue that has jobs, keyed by queue name and listed in name order, with every status in each. Without any job it prints `{}`, since taskq keeps no list of queues. It cannot be combined with `--queue` (exit 2), and it reads the table once, like the total ([D040](DECISIONS.md)):
+When the total is not what you need, for example a large `queued` and no idea which queue is behind it, `--by-queue` prints one such object for each queue that has jobs, keyed by queue name and listed in name order, with every status in each, and that queue's own `oldest_due_age_seconds`. Without any job it prints `{}`, since taskq keeps no list of queues. It cannot be combined with `--queue` (exit 2), and it reads the table once, like the total, then probes once per queue for the age ([D040](DECISIONS.md), [D046](DECISIONS.md)):
 
 ```bash
 python -m taskq stats --by-queue | jq 'to_entries[] | select(.value.dead > 0) | .key'  # queues with dead jobs
@@ -479,7 +483,7 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" http://127.0.0.1:8000/metrics
 | `PUT /queues/{queue}/rate-limit` | Body `{"rate": 10, "burst": 20}`. 200 `{"queue": "mail", "rate": 10.0, "burst": 20}`, the limit the queue now has; 422 for a rate or burst `RateLimit` refuses (a rate above 0 and finite, a burst from 1 to 2147483647, both numbers, no other fields). |
 | `GET /queues/{queue}/rate-limit` | 200 in the same shape; 404 `{"detail": "queue 'mail' has no rate limit"}` if there is none. |
 | `DELETE /queues/{queue}/rate-limit` | 204 with no body, also if the queue had no limit. |
-| `GET /metrics` | 200 with `taskq_jobs{queue="…",status="…"}`, one gauge per queue and status, in the Prometheus text format (`text/plain; version=0.0.4`); see [Metrics for Prometheus](#metrics-for-prometheus). |
+| `GET /metrics` | 200 with `taskq_jobs{queue="…",status="…"}`, one gauge per queue and status, and `taskq_oldest_due_age_seconds{queue="…"}`, in the Prometheus text format (`text/plain; version=0.0.4`); see [Metrics for Prometheus](#metrics-for-prometheus). |
 
 `GET /jobs/dead` is the API's `python -m taskq dead`, `POST /jobs/{id}/redrive` its `redrive` and `POST /jobs/dead/redrive` its `redrive-dead`, with the same effect (D015, D039). The list is a snapshot: a job in it can be re-driven by someone else before you act, and `redrive` then answers 409. Of several requests to re-drive one job, exactly one gets 200 and the others 409, so a client that retries after a timeout and sees a 409 should `GET /jobs/{id}` to find out whether the job is now queued. The list shows each job's payload and last error, and a re-driven task runs again (delivery is at-least-once), so it must tolerate that.
 
@@ -506,7 +510,7 @@ If the backend fails (for example the database is down), the response is a 500 a
 
 ### Metrics for Prometheus
 
-`GET /metrics` returns one gauge per queue and status, in the Prometheus text format ([D041](DECISIONS.md)):
+`GET /metrics` returns one gauge per queue and status, and one per queue for how long its oldest due job has waited, in the Prometheus text format ([D041](DECISIONS.md), [D046](DECISIONS.md)):
 
 ```
 # HELP taskq_jobs Jobs by queue and status, as of the last count.
@@ -515,6 +519,9 @@ taskq_jobs{queue="mail",status="queued"} 3
 taskq_jobs{queue="mail",status="running"} 1
 taskq_jobs{queue="mail",status="succeeded"} 120
 taskq_jobs{queue="mail",status="dead"} 0
+# HELP taskq_oldest_due_age_seconds Seconds the oldest due job of the queue has been due, as of the last count; 0 if none is due.
+# TYPE taskq_oldest_due_age_seconds gauge
+taskq_oldest_due_age_seconds{queue="mail"} 12.5
 ```
 
 It needs the bearer token like every route except `/healthz`. A Prometheus scrape job sends it with `authorization`, here from a file that holds only the token, the same value as `TASKQ_API_TOKEN` above:
@@ -530,9 +537,10 @@ scrape_configs:
       - targets: ["127.0.0.1:8000"]
 ```
 
-- **A queue with no jobs has no series.** `stats()` lists only queues that have a job, so when the last job of a queue is deleted its series disappears, and a queue that never had one never appears. To alert on a metric that stops coming, use `absent()`. A queue's four statuses are always all there, zeros included.
-- **The counts are up to ten seconds old.** Counting reads the whole jobs table (0.6 s at five million jobs, [D029](DECISIONS.md)), so the API counts at most once every `stats_cache_seconds` (default 10; 0 counts on every scrape) and serves that count to every scrape in between, counting once when several arrive together. Give an alert a `for:` longer than that and than your scrape interval. A failed count is not replaced by an old one: the scrape fails (HTTP 500) and Prometheus sets `up` to 0. Every API process keeps its own count. Scrapes that wait for a slow count each hold one of the server's worker threads, which every other route shares, so keep the scrape interval and timeout sensible.
-- **They are gauges.** `succeeded` goes down if you delete finished jobs and `dead` goes down when you re-drive them, so do not apply `rate()` to them. Series are four per queue that has a job: a queue per tenant means a series per tenant.
+- **A queue with no jobs has no series.** `stats()` lists only queues that have a job, so when the last job of a queue is deleted its series disappear, and a queue that never had one never appears. To alert on a metric that stops coming, use `absent()`. A queue's four statuses are always all there, zeros included.
+- **`taskq_oldest_due_age_seconds` is the number to alert on.** It is how long the queue's oldest due job has been due, so it says whether workers keep up where the counts only say how much is waiting. It is `0.0`, not missing, for a queue that has jobs but none due. It counts from `run_at`: after a worker dies, a requeued job's age includes the time it sat with that worker, at least the visibility timeout, so a threshold below the timeout can fire after one crash, and on a rate-limited queue it grows while jobs wait for tokens (see [Queue statistics](#queue-statistics), [D034](DECISIONS.md)).
+- **The counts and ages are up to ten seconds old.** Counting reads the whole jobs table (0.6 s at five million jobs, [D029](DECISIONS.md)), so the API counts at most once every `stats_cache_seconds` (default 10; 0 counts on every scrape) and serves that count to every scrape in between, counting once when several arrive together. The ages are read in the same refresh, one cheap query for each queue the count listed, so an age is too small by up to that interval for a job that went on waiting. The refresh takes one round trip for the count and one for each queue, and scrapes that arrive meanwhile wait for all of them, so with very many queues keep the scrape timeout above that time ([D046](DECISIONS.md)). Give an alert a `for:` longer than that and than your scrape interval. A failed count is not replaced by an old one: the scrape fails (HTTP 500) and Prometheus sets `up` to 0. Every API process keeps its own count. Scrapes that wait for a slow count each hold one of the server's worker threads, which every other route shares, so keep the scrape interval and timeout sensible.
+- **They are gauges.** `succeeded` goes down if you delete finished jobs and `dead` goes down when you re-drive them, so do not apply `rate()` to them. Series are five per queue that has a job (four counts and the age): a queue per tenant means a series per tenant.
 - With `allow_unauthenticated=True` the page is as open as the rest of the API, and shows every queue's name.
 - **Attempts are not here.** How many attempts succeeded or failed, and how long handlers ran, is known only to the worker processes; they serve it themselves (see [Attempt metrics from a worker](#attempt-metrics-from-a-worker)).
 
