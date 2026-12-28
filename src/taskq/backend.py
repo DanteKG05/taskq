@@ -296,6 +296,27 @@ class Backend(Protocol):
     def get(self, job_id: uuid.UUID) -> Job | None: ...
 
 
+def oldest_due_ages(
+    backend: Backend, queues: Iterable[str], now: datetime | None = None
+) -> dict[str, timedelta]:
+    """`backend.oldest_due_age` for each of `queues`, in their order; 0 where no job is due.
+
+    The command line and the admin API both report the age of every queue that
+    `stats()` lists (D046), as a number: a queue whose jobs are all running or
+    scheduled for later has nothing waiting, which is an age of zero here and
+    None in `oldest_due_age`. One `now` is used for every queue, so the ages
+    describe one instant. One probe per queue, so pass names you already have
+    (the keys of a `stats()` result) and not a fresh `stats()`, which reads the
+    whole jobs table (D029, D034).
+    """
+    now = _require_aware_now(now)
+    ages = {}
+    for queue in queues:
+        age = backend.oldest_due_age(queue, now)
+        ages[queue] = timedelta(0) if age is None else age
+    return ages
+
+
 def _require_limit(limit: int) -> None:
     if limit < 1:
         raise ValueError("limit must be at least 1")

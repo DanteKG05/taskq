@@ -8,6 +8,7 @@ from __future__ import annotations
 import random
 import re
 import uuid
+from datetime import timedelta
 
 import pytest
 
@@ -20,6 +21,7 @@ from taskq.prometheus import (
     _format_value,
     attempt_families,
     job_families,
+    oldest_due_age_families,
     render,
 )
 
@@ -414,3 +416,60 @@ def test_a_queue_name_with_special_characters_is_escaped_in_job_counts() -> None
     sample_lines = [line for line in text.splitlines() if line.startswith("taskq_jobs{")]
     assert len(sample_lines) == 4
     assert sample_lines[0] == 'taskq_jobs{queue="a\\\\b\\"c\\nd\\\\n\\\\\\"e",status="queued"} 1'
+
+
+# --- the age of the oldest due job (D046) ---
+
+
+def test_oldest_due_ages_render_as_one_gauge_per_queue_in_seconds() -> None:
+    text = render(
+        oldest_due_age_families(
+            {"mail": timedelta(minutes=2, milliseconds=500), "sms": timedelta(0)}
+        )
+    )
+
+    assert text == (
+        "# HELP taskq_oldest_due_age_seconds Seconds the oldest due job of the queue has been "
+        "due, as of the last count; 0 if none is due.\n"
+        "# TYPE taskq_oldest_due_age_seconds gauge\n"
+        'taskq_oldest_due_age_seconds{queue="mail"} 120.5\n'
+        'taskq_oldest_due_age_seconds{queue="sms"} 0.0\n'
+    )
+
+
+def test_a_whole_number_of_seconds_and_zero_are_still_floats() -> None:
+    # `0.0`, not `0`, so the sample does not change type when a job becomes due (D046).
+    text = render(oldest_due_age_families({"a": timedelta(seconds=3), "b": timedelta(0)}))
+    assert 'taskq_oldest_due_age_seconds{queue="a"} 3.0\n' in text
+    assert 'taskq_oldest_due_age_seconds{queue="b"} 0.0\n' in text
+
+
+def test_a_microsecond_survives_and_the_order_of_the_input_is_kept() -> None:
+    ages = {"z": timedelta(microseconds=1), "a": timedelta(days=2)}
+    text = render(oldest_due_age_families(ages))
+    samples = [line for line in text.splitlines() if not line.startswith("#")]
+    assert samples == [
+        'taskq_oldest_due_age_seconds{queue="z"} 1e-06',
+        'taskq_oldest_due_age_seconds{queue="a"} 172800.0',
+    ]
+
+
+def test_without_any_queue_the_age_family_is_there_without_samples() -> None:
+    (family,) = oldest_due_age_families({})
+    assert family.name == "taskq_oldest_due_age_seconds" and family.type == "gauge"
+    assert render([family]).count("\n") == 2  # HELP and TYPE only
+
+
+def test_a_queue_name_with_special_characters_is_escaped_in_the_ages() -> None:
+    text = render(oldest_due_age_families({NASTY: timedelta(seconds=1)}))
+    (sample,) = [line for line in text.splitlines() if line.startswith("taskq_oldest")]
+    assert sample == 'taskq_oldest_due_age_seconds{queue="a\\\\b\\"c\\nd\\\\n\\\\\\"e"} 1.0'
+
+
+def test_job_counts_and_ages_are_two_families_that_render_together() -> None:
+    counts = {"mail": dict.fromkeys(JobStatus, 0)}
+    text = render(job_families(counts) + oldest_due_age_families({"mail": timedelta(seconds=9)}))
+    assert text.index("# TYPE taskq_jobs gauge") < text.index(
+        "# TYPE taskq_oldest_due_age_seconds gauge"
+    )
+    assert text.endswith('taskq_oldest_due_age_seconds{queue="mail"} 9.0\n')

@@ -18,6 +18,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -714,10 +715,29 @@ def status_counts(
     return {"queued": queued, "running": running, "succeeded": succeeded, "dead": dead}
 
 
+AGE_KEY = "oldest_due_age_seconds"
+
+
+def counts_only(stats: dict[str, Any]) -> dict[str, int]:
+    """What `stats` printed minus its age (D046), after checking the age is a number >= 0.
+
+    Jobs that are due have an age that grows with the clock, so most tests of the counts
+    compare these and leave the age to the tests below.
+    """
+    age = stats[AGE_KEY]
+    assert isinstance(age, float) and age >= 0
+    return {key: value for key, value in stats.items() if key != AGE_KEY}
+
+
+def with_age(counts: dict[str, int], age: float = 0.0) -> dict[str, Any]:
+    """`counts` as `stats` prints them: the age comes last (D046)."""
+    return {**counts, AGE_KEY: age}
+
+
 def test_stats_on_an_empty_database_prints_every_status_as_zero(
     cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert run_json(capsys, "stats") == status_counts()
+    assert run_json(capsys, "stats") == with_age(status_counts())
 
 
 def test_stats_sums_every_queue_unless_one_is_named(
@@ -735,11 +755,13 @@ def test_stats_sums_every_queue_unless_one_is_named(
     for task in ("m1", "m2"):
         cli_db.enqueue(Job(task=task, queue="mail"))
 
-    assert run_json(capsys, "stats") == status_counts(queued=3, running=1, succeeded=1, dead=2)
-    assert run_json(capsys, "stats", "--queue", "default") == status_counts(
-        queued=1, running=1, succeeded=1, dead=1
+    total = counts_only(run_json(capsys, "stats"))
+    assert total == status_counts(queued=3, running=1, succeeded=1, dead=2)
+    default = counts_only(run_json(capsys, "stats", "--queue", "default"))
+    assert default == status_counts(queued=1, running=1, succeeded=1, dead=1)
+    assert counts_only(run_json(capsys, "stats", "--queue", "mail")) == status_counts(
+        queued=2, dead=1
     )
-    assert run_json(capsys, "stats", "--queue", "mail") == status_counts(queued=2, dead=1)
 
 
 def test_stats_for_a_queue_with_no_jobs_prints_zeros_and_succeeds(
@@ -748,7 +770,7 @@ def test_stats_for_a_queue_with_no_jobs_prints_zeros_and_succeeds(
     cli_db.enqueue(Job(task="t"))
     code, out, err = run(capsys, "stats", "--queue", "nothing-here")
     assert (code, err) == (0, "")
-    assert json.loads(out) == status_counts()
+    assert json.loads(out) == with_age(status_counts())
 
 
 def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
@@ -757,7 +779,7 @@ def test_stats_treats_an_empty_queue_name_as_a_queue_not_as_all_queues(
     cli_db.enqueue(Job(task="t"))
     cli_db.enqueue(Job(task="t", queue=""))
     cli_db.enqueue(Job(task="t", queue=""))
-    assert run_json(capsys, "stats", "--queue", "") == status_counts(queued=2)
+    assert counts_only(run_json(capsys, "stats", "--queue", "")) == status_counts(queued=2)
 
 
 def test_stats_by_queue_on_an_empty_database_prints_an_empty_object(
@@ -786,7 +808,7 @@ def test_stats_by_queue_prints_every_status_for_each_queue_that_has_jobs(
 
     code, out, err = run(capsys, "stats", "--by-queue")
     assert (code, err) == (0, "")
-    by_queue = json.loads(out)
+    by_queue = {queue: counts_only(entry) for queue, entry in json.loads(out).items()}
     assert by_queue == {
         "default": status_counts(queued=1, running=1, succeeded=1, dead=1),
         "mail": status_counts(queued=2, dead=1),
@@ -795,10 +817,10 @@ def test_stats_by_queue_prints_every_status_for_each_queue_that_has_jobs(
     # Every status is a key even where its count is 0, in the order of the plain `stats`.
     assert [list(counts) for counts in by_queue.values()] == [list(status_counts())] * 2
     # What the other forms print is these counts added up, or one entry of them.
-    assert run_json(capsys, "stats") == {
+    assert counts_only(run_json(capsys, "stats")) == {
         status: sum(counts[status] for counts in by_queue.values()) for status in status_counts()
     }
-    assert run_json(capsys, "stats", "--queue", "mail") == by_queue["mail"]
+    assert counts_only(run_json(capsys, "stats", "--queue", "mail")) == by_queue["mail"]
 
 
 def test_stats_by_queue_lists_the_queues_in_name_order(
@@ -808,7 +830,8 @@ def test_stats_by_queue_lists_the_queues_in_name_order(
     # in that order: "Zebra" before "alpha", the empty name first.
     names = ["mail", "Zebra", "alpha", "", "mail2", "\u00e9clair", "a/b"]
     for name in reversed(names):
-        cli_db.enqueue(Job(task="t", queue=name))
+        # Not due, so every age is 0.0 and two runs print the same text.
+        cli_db.enqueue(Job(task="t", queue=name, run_at=datetime.now(UTC) + timedelta(days=1)))
     code, out, err = run(capsys, "stats", "--by-queue")
     assert (code, err) == (0, "")
     assert list(json.loads(out)) == sorted(names)
@@ -820,7 +843,8 @@ def test_stats_by_queue_keeps_the_empty_queue_name_as_a_key(
 ) -> None:
     cli_db.enqueue(Job(task="t"))
     cli_db.enqueue(Job(task="t", queue=""))
-    assert run_json(capsys, "stats", "--by-queue") == {
+    by_queue = run_json(capsys, "stats", "--by-queue")
+    assert {queue: counts_only(entry) for queue, entry in by_queue.items()} == {
         "": status_counts(queued=1),
         "default": status_counts(queued=1),
     }
@@ -837,6 +861,106 @@ def test_stats_by_queue_and_queue_together_are_refused_before_the_database_is_us
     assert "not allowed with argument" in err
     assert "--by-queue" in err and "--queue" in err
     assert "DATABASE_URL" not in err
+
+
+# --- the age of the oldest due job in `stats` (D034, D046) ---
+
+
+def enqueue_due(backend: PostgresBackend, queue: str, minutes_ago: float, **fields: Any) -> None:
+    run_at = datetime.now(UTC) - timedelta(minutes=minutes_ago)
+    backend.enqueue(Job(task="t", queue=queue, run_at=run_at, **fields))
+
+
+def assert_age(actual: float, minutes: float) -> None:
+    """`actual` seconds is `minutes` plus the little that passed since the job was enqueued."""
+    assert minutes * 60 <= actual < minutes * 60 + 300
+
+
+def test_stats_reports_how_long_the_oldest_due_job_has_waited(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    enqueue_due(cli_db, "mail", 120)
+    enqueue_due(cli_db, "mail", 60, priority=9)  # newer and more urgent: not the oldest
+    enqueue_due(cli_db, "images", 30)
+
+    assert_age(run_json(capsys, "stats", "--queue", "mail")[AGE_KEY], 120)
+    assert_age(run_json(capsys, "stats", "--queue", "images")[AGE_KEY], 30)
+    # Over every queue it is the oldest of them, not their sum.
+    assert_age(run_json(capsys, "stats")[AGE_KEY], 120)
+    by_queue = run_json(capsys, "stats", "--by-queue")
+    assert list(by_queue) == ["images", "mail"]
+    assert_age(by_queue["images"][AGE_KEY], 30)
+    assert_age(by_queue["mail"][AGE_KEY], 120)
+
+
+def test_stats_age_is_zero_where_no_job_is_due(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    enqueue_due(cli_db, "later", -60)  # due in an hour
+    enqueue_due(cli_db, "busy", 10)
+    assert cli_db.claim("busy") is not None  # running: nothing waits
+    kill(cli_db, "dead-job", queue="gone")
+    cli_db.enqueue(Job(task="t", queue="done"))
+    done = cli_db.claim("done")
+    assert done is not None
+    cli_db.ack(done)
+
+    by_queue = run_json(capsys, "stats", "--by-queue")
+    assert list(by_queue) == ["busy", "done", "gone", "later"]
+    assert [entry[AGE_KEY] for entry in by_queue.values()] == [0.0] * 4
+    assert run_json(capsys, "stats")[AGE_KEY] == 0.0
+    assert run_json(capsys, "stats", "--queue", "later")[AGE_KEY] == 0.0
+    assert run_json(capsys, "stats", "--queue", "nothing-here")[AGE_KEY] == 0.0
+
+
+def test_stats_age_is_a_json_number_after_the_unchanged_counts(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    enqueue_due(cli_db, "mail", 5)
+    code, out, err = run(capsys, "stats")
+    assert (code, err) == (0, "")
+    printed = json.loads(out)
+    # The four counts keep their names and order (D016, D030); the age follows them.
+    assert list(printed) == ["queued", "running", "succeeded", "dead", AGE_KEY]
+    assert isinstance(printed[AGE_KEY], float)
+    assert f'"{AGE_KEY}": ' in out and f'"{AGE_KEY}": "' not in out  # a number, not a string
+    assert_age(printed[AGE_KEY], 5)
+    by_queue = run_json(capsys, "stats", "--by-queue")
+    assert list(by_queue["mail"]) == ["queued", "running", "succeeded", "dead", AGE_KEY]
+
+
+def test_stats_age_counts_a_requeued_job_from_its_run_at(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `fail` without `retry_at` keeps `run_at`, so the time the attempt ran is in the age (D034).
+    enqueue_due(cli_db, "mail", 45)
+    claimed = cli_db.claim("mail")
+    assert claimed is not None
+    cli_db.fail(claimed, "boom")
+    printed = run_json(capsys, "stats", "--queue", "mail")
+    assert printed["queued"] == 1
+    assert_age(printed[AGE_KEY], 45)
+
+
+def test_stats_by_queue_reads_each_queue_once_and_no_more_than_the_counts_name(
+    cli_db: PostgresBackend, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Queue names come from the one `stats()` read; a probe is made for each of them only.
+    for queue in ("a", "b"):
+        enqueue_due(cli_db, queue, 1)
+    probed: list[str] = []
+    real = PostgresBackend.oldest_due_age
+
+    def spy(self: PostgresBackend, queue: str, now: datetime | None = None) -> timedelta | None:
+        probed.append(queue)
+        return real(self, queue, now)
+
+    monkeypatch.setattr(PostgresBackend, "oldest_due_age", spy)
+    run_json(capsys, "stats", "--by-queue")
+    assert probed == ["a", "b"]
+    probed.clear()
+    run_json(capsys, "stats", "--queue", "nothing-here")  # no jobs: no probe
+    assert probed == []
 
 
 # --- rate limits: `rate-limit set`, `show` and `clear` (D026, D027) ---

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -22,9 +23,16 @@ TOKEN = "s3cret-Token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
-HEADER = (
+JOBS_HEADER = (
     "# HELP taskq_jobs Jobs by queue and status, as of the last count.\n# TYPE taskq_jobs gauge\n"
 )
+AGE_HEADER = (
+    "# HELP taskq_oldest_due_age_seconds Seconds the oldest due job of the queue has been due, "
+    "as of the last count; 0 if none is due.\n"
+    "# TYPE taskq_oldest_due_age_seconds gauge\n"
+)
+# The page of an empty database: both families, no series.
+HEADER = JOBS_HEADER + AGE_HEADER
 
 
 class _FakeClock:
@@ -36,15 +44,20 @@ class _FakeClock:
 
 
 class _CountingBackend(InMemoryBackend):
-    """Counts `stats()` calls: each one reads the whole jobs table on Postgres (D029)."""
+    """Counts `stats()` calls (each reads the whole jobs table on Postgres, D029) and age probes."""
 
     def __init__(self) -> None:
         super().__init__()
         self.stats_calls = 0
+        self.age_calls: list[str] = []  # the queue of each `oldest_due_age` call
 
     def stats(self, queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
         self.stats_calls += 1
         return super().stats(queue)
+
+    def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+        self.age_calls.append(queue)
+        return super().oldest_due_age(queue, now)
 
 
 def _client(backend: Backend, **options: Any) -> TestClient:
@@ -60,6 +73,13 @@ def _queued(text: str, queue: str) -> int:
 
 def _samples(text: str) -> list[str]:
     return [line for line in text.splitlines() if not line.startswith("#")]
+
+
+def _age(text: str, queue: str) -> float:
+    """The `taskq_oldest_due_age_seconds` of `queue` in a scrape."""
+    prefix = f'taskq_oldest_due_age_seconds{{queue="{queue}"}} '
+    (line,) = (line for line in text.splitlines() if line.startswith(prefix))
+    return float(line.removeprefix(prefix))
 
 
 # The response
@@ -78,7 +98,8 @@ def test_every_queue_and_status_is_a_series_with_its_count(backend: Backend) -> 
     for _ in range(4):
         backend.enqueue(Job(task="send", queue="mail"))
     backend.enqueue(Job(task="doomed", queue="mail", max_attempts=1, priority=-1))
-    backend.enqueue(Job(task="send", queue="sms"))
+    # Not due for a day, so its age is exactly 0 (a job that is due has an age that grows).
+    backend.enqueue(Job(task="send", queue="sms", run_at=datetime.now(UTC) + timedelta(days=1)))
     acked = backend.claim("mail")
     assert acked is not None
     backend.ack(acked)
@@ -93,8 +114,8 @@ def test_every_queue_and_status_is_a_series_with_its_count(backend: Backend) -> 
 
     assert response.status_code == 200
     assert response.headers["content-type"] == CONTENT_TYPE
-    assert response.text == HEADER + (
-        'taskq_jobs{queue="mail",status="queued"} 0\n'
+    assert response.text == (
+        JOBS_HEADER + 'taskq_jobs{queue="mail",status="queued"} 0\n'
         'taskq_jobs{queue="mail",status="running"} 3\n'
         'taskq_jobs{queue="mail",status="succeeded"} 1\n'
         'taskq_jobs{queue="mail",status="dead"} 1\n'
@@ -102,6 +123,9 @@ def test_every_queue_and_status_is_a_series_with_its_count(backend: Backend) -> 
         'taskq_jobs{queue="sms",status="running"} 0\n'
         'taskq_jobs{queue="sms",status="succeeded"} 0\n'
         'taskq_jobs{queue="sms",status="dead"} 0\n'
+        + AGE_HEADER
+        + 'taskq_oldest_due_age_seconds{queue="mail"} 0.0\n'
+        'taskq_oldest_due_age_seconds{queue="sms"} 0.0\n'
     )
 
 
@@ -112,9 +136,11 @@ def test_a_queue_name_with_a_quote_a_backslash_and_a_line_feed_is_escaped(backen
 
     # Backslash, quote and line feed, each as the format escapes it.
     assert _samples(text)[0] == 'taskq_jobs{queue="a\\"b\\\\c\\nd",status="queued"} 1'
-    # The line feed did not start a new line: all four series are whole lines.
-    assert len(_samples(text)) == 4
-    assert all(line.startswith("taskq_jobs{") for line in _samples(text))
+    # The line feed did not start a new line: the four counts and the age are whole lines.
+    samples = _samples(text)
+    assert len(samples) == 5
+    assert all(line.startswith("taskq_jobs{") for line in samples[:4])
+    assert samples[4].startswith('taskq_oldest_due_age_seconds{queue="a\\"b\\\\c\\nd"} ')
 
 
 def test_a_queue_with_no_jobs_has_no_series(backend: Backend) -> None:
@@ -134,11 +160,15 @@ def test_a_count_the_backend_returns_with_a_lone_surrogate_is_still_served() -> 
         def stats(self, queue: str | None = None) -> dict[str, dict[JobStatus, int]]:
             return {"a\ud800b": dict.fromkeys(JobStatus, 0), "ok": dict.fromkeys(JobStatus, 1)}
 
+        def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+            return None  # the real one refuses a name it cannot store (D044)
+
     with _client(Odd()) as client:
         response = client.get("/metrics")
 
     assert response.status_code == 200
     assert 'taskq_jobs{queue="ok",status="dead"} 1' in response.text
+    assert _age(response.text, "ok") == 0.0
 
 
 # Authentication (D023)
@@ -149,7 +179,7 @@ def test_metrics_needs_the_token_and_a_refused_scrape_does_not_count_jobs() -> N
     with TestClient(create_app(backend, token=TOKEN)) as client:
         assert client.get("/metrics").status_code == 401
         assert client.get("/metrics", headers={"Authorization": "Bearer nope"}).status_code == 401
-        assert backend.stats_calls == 0
+        assert backend.stats_calls == 0 and backend.age_calls == []
         # What a Prometheus `authorization:` block sends.
         response = client.get("/metrics", headers=AUTH)
     assert response.status_code == 200
@@ -297,6 +327,106 @@ def test_concurrent_scrapes_of_an_expired_count_make_one_call() -> None:
     assert [response.status_code for response in responses] == [200] * 8
     assert {response.text for response in responses} == {HEADER}
     assert calls == 1
+
+
+# The age of the oldest due job (D046)
+
+
+def test_the_age_of_the_oldest_due_job_is_a_series_for_each_queue(backend: Backend) -> None:
+    now = datetime.now(UTC)
+    # "late": the oldest due job is not the newest, nor the highest priority.
+    backend.enqueue(Job(task="t", queue="late", run_at=now - timedelta(hours=2)))
+    backend.enqueue(Job(task="t", queue="late", run_at=now - timedelta(hours=1), priority=9))
+    backend.enqueue(Job(task="t", queue="later", run_at=now + timedelta(days=1)))
+    backend.enqueue(Job(task="t", queue="busy", run_at=now - timedelta(hours=3)))
+    assert backend.claim("busy") is not None  # running: nothing is waiting there
+    backend.set_rate_limit("limit-only", RateLimit(rate=1, burst=1))  # no job: no series
+
+    with _client(backend) as client:
+        text = client.get("/metrics").text
+
+    # The time between enqueueing and the scrape is small next to the five minutes allowed.
+    assert 7200 <= _age(text, "late") < 7200 + 300
+    assert _age(text, "later") == 0.0
+    assert _age(text, "busy") == 0.0
+    assert "limit-only" not in text
+    ages = [line for line in _samples(text) if line.startswith("taskq_oldest_due_age_seconds")]
+    assert [line.split('"')[1] for line in ages] == ["busy", "late", "later"]  # name order
+
+
+def test_ages_are_probed_with_the_counts_and_not_on_every_scrape() -> None:
+    backend, clock = _CountingBackend(), _FakeClock()
+    backend.enqueue(Job(task="t", queue="a"))
+    backend.enqueue(Job(task="t", queue="b"))
+    with _client(backend, stats_cache_seconds=10, clock=clock) as client:
+        for _ in range(3):
+            client.get("/metrics")
+        # One count, and one probe per queue it listed, however many scrapes: the names
+        # come from that count and are not listed again (D034).
+        assert (backend.stats_calls, backend.age_calls) == (1, ["a", "b"])
+        clock.now += 10
+        client.get("/metrics")
+        assert (backend.stats_calls, backend.age_calls) == (2, ["a", "b", "a", "b"])
+
+
+def test_a_queue_that_is_not_in_the_count_is_not_probed() -> None:
+    backend = _CountingBackend()
+    backend.set_rate_limit("limit-only", RateLimit(rate=1, burst=1))
+    with _client(backend) as client:
+        assert client.get("/metrics").text == HEADER
+    assert backend.age_calls == []
+
+
+def test_an_interval_of_zero_probes_the_ages_on_every_scrape() -> None:
+    backend = _CountingBackend()
+    backend.enqueue(Job(task="t", queue="q"))
+    with _client(backend, stats_cache_seconds=0, clock=_FakeClock()) as client:
+        client.get("/metrics")
+        client.get("/metrics")
+    assert backend.age_calls == ["q", "q"]
+
+
+def test_the_ages_are_as_old_as_the_counts() -> None:
+    ages = {"q": timedelta(seconds=5)}
+
+    class Scripted(_CountingBackend):
+        def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+            return ages[queue]
+
+    backend, clock = Scripted(), _FakeClock()
+    backend.enqueue(Job(task="t", queue="q"))
+    with _client(backend, stats_cache_seconds=10, clock=clock) as client:
+        assert _age(client.get("/metrics").text, "q") == 5.0
+        ages["q"] = timedelta(seconds=99)
+        clock.now += 9.9
+        assert _age(client.get("/metrics").text, "q") == 5.0  # the reading of 9.9 s ago
+        clock.now += 0.1
+        assert _age(client.get("/metrics").text, "q") == 99.0
+
+
+def test_a_failed_age_probe_fails_the_scrape_and_is_not_kept() -> None:
+    failing = True
+
+    class Flaky(_CountingBackend):
+        def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+            if failing:
+                raise ConnectionError("could not connect to postgresql://taskq:hunter2@db")
+            return super().oldest_due_age(queue, now)
+
+    backend, clock = Flaky(), _FakeClock()
+    backend.enqueue(Job(task="t", queue="q"))
+    app = create_app(backend, allow_unauthenticated=True, stats_cache_seconds=10, clock=clock)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        failed = client.get("/metrics")
+        failing = False
+        retried = client.get("/metrics")  # the clock has not moved: nothing was kept
+        failing = True
+        clock.now += 10  # expired, and the probe fails again
+        failed_again = client.get("/metrics")  # not the page of 10 s ago
+    assert failed.status_code == 500 and "hunter2" not in failed.text
+    assert retried.status_code == 200 and _age(retried.text, "q") >= 0.0
+    assert failed_again.status_code == 500
+    assert backend.stats_calls == 3
 
 
 # The setting

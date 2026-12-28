@@ -29,7 +29,7 @@ from taskq import (
     PostgresBackend,
     RateLimit,
 )
-from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
+from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT, oldest_due_ages
 from taskq.job import (
     MAX_ATTEMPTS_LIMIT,
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -2222,6 +2222,59 @@ def test_oldest_due_age_with_a_job_scheduled_at_the_end_of_time(backend: Backend
     assert backend.oldest_due_age("default", now=T0) is None
     backend.enqueue(Job(task="t", run_at=T0))
     assert backend.oldest_due_age("default", now=T0) == timedelta(0)
+
+
+# --- oldest_due_ages: the helper behind `stats` and `GET /metrics` (D046) ---------
+
+
+def test_oldest_due_ages_is_the_age_per_queue_with_zero_where_none_is_due(
+    backend: Backend,
+) -> None:
+    backend.enqueue(Job(task="t", queue="late", run_at=T0 - _minutes(30)))
+    backend.enqueue(Job(task="t", queue="late", run_at=T0 - _minutes(5)))
+    backend.enqueue(Job(task="t", queue="later", run_at=T0 + _minutes(5)))  # not due yet
+    backend.enqueue(Job(task="t", queue="running", run_at=T0 - _minutes(9)))
+    _claim(backend, "running", now=T0)  # nothing is waiting there now
+    ages = oldest_due_ages(backend, ["late", "later", "running", "never-used"], now=T0)
+    assert ages == {
+        "late": _minutes(30),
+        "later": timedelta(0),
+        "running": timedelta(0),
+        "never-used": timedelta(0),
+    }
+    assert list(ages) == ["late", "later", "running", "never-used"]  # the order it was given
+
+
+def test_oldest_due_ages_takes_the_names_of_a_stats_result(backend: Backend) -> None:
+    backend.enqueue(Job(task="t", queue="b", run_at=T0 - _minutes(2)))
+    backend.enqueue(Job(task="t", queue="a", run_at=T0 - _minutes(1)))
+    assert oldest_due_ages(backend, backend.stats(), now=T0) == {"a": _minutes(1), "b": _minutes(2)}
+
+
+def test_oldest_due_ages_of_no_queues_is_empty_and_asks_nothing(backend: Backend) -> None:
+    assert oldest_due_ages(backend, [], now=T0) == {}
+    assert oldest_due_ages(backend, {}) == {}
+
+
+def test_oldest_due_ages_reads_every_queue_at_one_instant(backend: Backend) -> None:
+    seen: list[datetime] = []
+    real = backend.oldest_due_age
+
+    def spy(queue: str, now: datetime | None = None) -> timedelta | None:
+        assert now is not None
+        seen.append(now)
+        return real(queue, now)
+
+    backend.oldest_due_age = spy  # type: ignore[method-assign]
+    backend.enqueue(Job(task="t", queue="a", run_at=T0 - _minutes(1)))
+    backend.enqueue(Job(task="t", queue="b", run_at=T0 - _minutes(1)))
+    oldest_due_ages(backend, ["a", "b", "c"])  # no `now`: one is taken and shared
+    assert len(seen) == 3 and len(set(seen)) == 1 and seen[0].tzinfo is not None
+
+
+def test_oldest_due_ages_rejects_a_naive_now_before_reading(backend: Backend) -> None:
+    with pytest.raises(ValueError, match="now"):
+        oldest_due_ages(backend, [], now=datetime(2030, 1, 1))  # even with no queue to ask
 
 
 def test_the_limits_are_inclusive() -> None:
