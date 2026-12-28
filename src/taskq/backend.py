@@ -290,6 +290,9 @@ class Backend(Protocol):
         re-driven job from its re-drive. A job requeued by `reap`, or by `fail`
         without `retry_at`, keeps its `run_at`, so its age includes the time it
         spent running (DECISIONS.md D034).
+
+        For several queues at one instant, with 0 instead of None, see the
+        module-level `oldest_due_ages` (D046).
         """
         ...
 

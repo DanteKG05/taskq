@@ -155,23 +155,25 @@ class RateLimitRequest(BaseModel):
 
 
 @dataclass(frozen=True)
-class _Counts:
-    """What one refresh of `_CachedStats` read: job counts and, for the same queues, ages."""
+class _Snapshot:
+    """What one refresh of `_CachedCounts` read: job counts and, for the same queues, ages."""
 
-    stats: Mapping[str, Mapping[JobStatus, int]]
+    jobs: Mapping[str, Mapping[JobStatus, int]]
     ages: Mapping[str, timedelta]
 
 
-class _CachedStats:
+class _CachedCounts:
     """`backend.stats()` and the age of each listed queue's oldest due job, kept for `ttl` seconds.
 
     One lock covers both the check and the refresh, so when many scrapes arrive
     after the count has expired, one asks the backend and the rest wait for its
     answer instead of each reading the whole jobs table. The queue names for the
     age probes come from that `stats()`, so a scrape never lists them again
-    (D034); the ages are as old as the counts. A failed `stats()` or probe is not
-    kept: the next caller asks again. The result is shared, so callers must not
-    change it.
+    (D034); the ages are as old as the counts. The probes run one after another,
+    each on its own connection (D007), so a refresh takes as many round trips as
+    there are queues plus one, and the scrapes waiting on the lock wait for all of
+    them. A failed `stats()` or probe is not kept: the next caller asks again. The
+    result is shared, so callers must not change it.
     """
 
     def __init__(self, backend: Backend, ttl: float, clock: Callable[[], float]) -> None:
@@ -180,18 +182,19 @@ class _CachedStats:
         self._clock = clock
         self._lock = threading.Lock()
         self._counted_at: float | None = None
-        self._counts = _Counts({}, {})
+        self._snapshot = _Snapshot({}, {})
 
-    def get(self) -> _Counts:
+    def get(self) -> _Snapshot:
         with self._lock:
             if self._counted_at is None or self._clock() - self._counted_at >= self._ttl:
-                stats = self._backend.stats()
+                jobs = self._backend.stats()
                 # Kept only when both succeeded, so a failed probe does not leave new counts
-                # next to ages from an earlier refresh.
-                self._counts = _Counts(stats, oldest_due_ages(self._backend, stats))
+                # next to ages from an earlier refresh. `oldest_due_ages` takes the queue
+                # names from the keys of `jobs`: the count names them, nothing lists them again.
+                self._snapshot = _Snapshot(jobs, oldest_due_ages(self._backend, jobs))
                 # After the calls, not before: a slow count is as fresh as it ends.
                 self._counted_at = self._clock()
-            return self._counts
+            return self._snapshot
 
 
 def _cache_seconds(value: object) -> float:
@@ -387,7 +390,7 @@ def create_app(
         backend.set_rate_limit(queue, None)
         return Response(status_code=204)
 
-    stats = _CachedStats(backend, cache_ttl, clock)
+    counts_cache = _CachedCounts(backend, cache_ttl, clock)
 
     # The scrape target of a Prometheus server. A queue with no jobs has no series, and
     # the counts and ages can be `stats_cache_seconds` old (D041, D046). A failure in
@@ -395,8 +398,8 @@ def create_app(
     # scrape (`up` 0).
     @app.get("/metrics")
     def metrics() -> Response:
-        counts = stats.get()
-        text = render(job_families(counts.stats) + oldest_due_age_families(counts.ages))
+        snapshot = counts_cache.get()
+        text = render(job_families(snapshot.jobs) + oldest_due_age_families(snapshot.ages))
         # `replace`: the in-memory backend accepts a queue name with a lone surrogate
         # that no UTF-8 text can hold (D036); Postgres cannot store one.
         return Response(

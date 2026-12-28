@@ -367,6 +367,7 @@ def _stats(args: argparse.Namespace) -> int:
     per_queue = backend.stats(args.queue)
     # One cheap probe for each queue that has jobs, named by the counts just read (D034, D046).
     # A queue with none due, or with no jobs at all, has age 0.
+    # (`per_queue` is iterated for its keys, the queues that have jobs.)
     ages = oldest_due_ages(backend, per_queue)
     if args.by_queue:
         # The parser refuses `--queue` together with `--by-queue`, so this is every queue.

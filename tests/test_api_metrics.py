@@ -161,7 +161,9 @@ def test_a_count_the_backend_returns_with_a_lone_surrogate_is_still_served() -> 
             return {"a\ud800b": dict.fromkeys(JobStatus, 0), "ok": dict.fromkeys(JobStatus, 1)}
 
         def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
-            return None  # the real one refuses a name it cannot store (D044)
+            # The real one refuses a name it cannot store (D044); a backend that raised here
+            # would fail the whole scrape with a 500, like any other failed probe.
+            return None
 
     with _client(Odd()) as client:
         response = client.get("/metrics")
@@ -427,6 +429,35 @@ def test_a_failed_age_probe_fails_the_scrape_and_is_not_kept() -> None:
     assert retried.status_code == 200 and _age(retried.text, "q") >= 0.0
     assert failed_again.status_code == 500
     assert backend.stats_calls == 3
+
+
+def test_concurrent_scrapes_of_an_expired_count_make_one_probe_per_queue() -> None:
+    """A slow probe holds the others back too: they wait for it instead of probing."""
+    entered, second_probe, release = threading.Event(), threading.Event(), threading.Event()
+    probes: list[str] = []
+
+    class SlowProbe(InMemoryBackend):
+        def oldest_due_age(self, queue: str, now: datetime | None = None) -> timedelta | None:
+            probes.append(queue)
+            if len(probes) > 1:
+                second_probe.set()  # only reached if a request did not wait for the first
+            entered.set()
+            assert release.wait(10)  # bounded, so a failing run cannot hang the suite
+            return super().oldest_due_age(queue, now)
+
+    backend = SlowProbe()
+    backend.enqueue(Job(task="t", queue="only"))
+    app = create_app(backend, allow_unauthenticated=True, clock=_FakeClock())
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=8) as pool:
+        scrapes = [pool.submit(client.get, "/metrics") for _ in range(8)]
+        assert entered.wait(10)
+        assert not second_probe.wait(0.5)  # as in the test above: a pass is never a false alarm
+        release.set()
+        responses = [scrape.result(10) for scrape in scrapes]
+
+    assert [response.status_code for response in responses] == [200] * 8
+    assert len({response.text for response in responses}) == 1
+    assert probes == ["only"]
 
 
 # The setting
