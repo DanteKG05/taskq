@@ -53,7 +53,10 @@ class ClaimHeartbeat:
 
     - `ClaimLostError` (the claim was reaped, or the job was claimed again) or
       `KeyError` (the job is gone) ends the heartbeat for good: there is nothing
-      left to extend. It is logged once at WARNING, and `claim_lost` is True.
+      left to extend. It is logged once at WARNING, and `claim_lost` is True
+      (for callers that use this class directly; `Worker` learns the same thing
+      from its refused `ack`/`fail` and logs it as `claim_lost`). Any `KeyError`
+      counts, so one raised by a faulty backend ends the heartbeat too.
       The handler keeps running and its `ack`/`fail` is refused as usual.
     - Any other `Exception` (the database is unreachable, say) is logged and the
       next beat tries again, so a short outage costs one beat, not the claim.
@@ -61,7 +64,9 @@ class ClaimHeartbeat:
     `__exit__` stops the thread and waits for it, so no beat is in flight, or can
     start, once the `with` block has ended: the caller's `ack`/`fail` never races
     an extend, and a handler that raises (even `SystemExit`) does not leave a
-    thread extending a claim nobody is working on.
+    thread extending a claim nobody is working on. The wait has no time limit: a
+    beat stuck in a database call that never returns delays the `ack`/`fail`
+    that follows, which would wait on the same database anyway (D047).
     """
 
     def __init__(
