@@ -564,6 +564,218 @@ def test_an_expired_claim_can_still_finish_until_the_job_is_reaped(backend: Back
     assert stored is not None and stored.status is JobStatus.SUCCEEDED
 
 
+# --- extending a claim (D047) -----------------------------------------------------
+
+
+def test_extend_claim_moves_the_expiry_and_keeps_the_claim(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(minutes=1))
+
+    later = T0 + timedelta(seconds=40)
+    extended = backend.extend_claim(claimed, now=later, visibility_timeout=timedelta(minutes=1))
+
+    # Only locked_until changed: same claim_id, status and attempts.
+    assert extended == dataclasses.replace(claimed, locked_until=later + timedelta(minutes=1))
+    assert backend.get(job.id) == extended
+    # The job object claim() returned is still the claim's identity.
+    backend.ack(claimed)
+    acked = backend.get(job.id)
+    assert acked is not None and acked.status is JobStatus.SUCCEEDED
+
+
+def test_extend_claim_uses_the_default_timeout(backend: Backend) -> None:
+    backend.enqueue(Job(task="t", run_at=T0))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=1))
+    extended = backend.extend_claim(claimed, now=T0)
+    assert extended.locked_until == T0 + DEFAULT_VISIBILITY_TIMEOUT
+
+
+def test_an_extended_claim_is_not_reaped_until_its_new_expiry(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(minutes=1))
+    backend.extend_claim(
+        claimed, now=T0 + timedelta(seconds=50), visibility_timeout=timedelta(minutes=1)
+    )
+    new_expiry = T0 + timedelta(seconds=110)
+
+    # The original expiry passes without a reap taking the job...
+    assert backend.reap(now=T0 + timedelta(minutes=1)) == 0
+    still_running = backend.get(job.id)
+    assert still_running is not None and still_running.status is JobStatus.RUNNING
+    # ...and the new one, to the microsecond, is the same boundary as claim's.
+    assert backend.reap(now=new_expiry - timedelta(microseconds=1)) == 0
+    assert backend.reap(now=new_expiry) == 1
+
+
+def test_extend_claim_never_moves_the_expiry_earlier(backend: Backend) -> None:
+    backend.enqueue(Job(task="t", run_at=T0))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(minutes=10))
+    expiry = T0 + timedelta(minutes=10)
+
+    # A shorter timeout, and a clock that stepped backwards: neither shortens the claim.
+    shorter = backend.extend_claim(claimed, now=T0, visibility_timeout=timedelta(minutes=1))
+    assert shorter.locked_until == expiry
+    earlier = backend.extend_claim(
+        claimed, now=T0 - timedelta(hours=1), visibility_timeout=timedelta(minutes=10)
+    )
+    assert earlier.locked_until == expiry
+    assert backend.get(claimed.id) == claimed
+    assert backend.reap(now=expiry - timedelta(microseconds=1)) == 0
+
+
+def test_an_expired_claim_that_was_not_reaped_can_be_extended(backend: Backend) -> None:
+    # As for ack (above): the rule is "the claim is current", not "the timeout
+    # has not passed", so a slow worker's heartbeat that arrives before the
+    # reaper does still keeps the job.
+    job = backend.enqueue(Job(task="t", run_at=T0))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=1))
+    now = T0 + timedelta(minutes=5)
+    extended = backend.extend_claim(claimed, now=now, visibility_timeout=timedelta(minutes=1))
+    assert extended.locked_until == now + timedelta(minutes=1)
+    assert backend.reap(now=now) == 0
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.RUNNING
+
+
+def test_extend_claim_after_a_reap_or_a_reclaim_changes_nothing(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    stale = _claim(backend, now=T0, visibility_timeout=timedelta(seconds=1))
+    later = T0 + timedelta(minutes=1)
+
+    assert backend.reap(now=later) == 1
+    reaped = backend.get(job.id)
+    with pytest.raises(ClaimLostError, match="not running under this claim"):
+        backend.extend_claim(stale, now=later)
+    assert backend.get(job.id) == reaped
+
+    # Claimed again by another worker: the old claim must not extend the new one.
+    current = _claim(backend, now=later, visibility_timeout=timedelta(seconds=5))
+    with pytest.raises(ClaimLostError, match="not running under this claim"):
+        backend.extend_claim(stale, now=later, visibility_timeout=timedelta(hours=1))
+    assert backend.get(job.id) == current
+    # The current claim can.
+    extended = backend.extend_claim(current, now=later, visibility_timeout=timedelta(hours=1))
+    assert extended.locked_until == later + timedelta(hours=1)
+
+
+@pytest.mark.parametrize("op", ["ack", "fail"])
+def test_extend_claim_after_the_job_was_finished_changes_nothing(backend: Backend, op: str) -> None:
+    job = backend.enqueue(Job(task="t", run_at=T0, max_attempts=3))
+    claimed = _claim(backend, now=T0)
+    _finish(backend, op, claimed)
+    finished = backend.get(job.id)
+    with pytest.raises(ClaimLostError):
+        backend.extend_claim(claimed, now=T0)
+    assert backend.get(job.id) == finished
+
+
+def test_extend_claim_needs_the_claim_id(backend: Backend) -> None:
+    job = backend.enqueue(Job(task="t"))
+    read_before = backend.get(job.id)
+    assert read_before is not None
+    claimed = _claim(backend)
+    for wrong in (
+        read_before,  # from before the claim: no claim_id
+        dataclasses.replace(claimed, claim_id=None),
+        dataclasses.replace(claimed, claim_id=uuid.uuid4()),
+    ):
+        with pytest.raises(ClaimLostError):
+            backend.extend_claim(wrong)
+    assert backend.get(job.id) == claimed
+
+
+def test_extend_claim_of_an_unknown_job_raises_key_error(backend: Backend) -> None:
+    ghost = Job(task="t", status=JobStatus.RUNNING, claim_id=uuid.uuid4())
+    with pytest.raises(KeyError):
+        backend.extend_claim(ghost)
+
+
+def test_extend_claim_rejects_a_naive_now_and_a_timeout_that_is_not_positive(
+    backend: Backend,
+) -> None:
+    backend.enqueue(Job(task="t", run_at=T0))
+    claimed = _claim(backend, now=T0, visibility_timeout=timedelta(minutes=1))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        backend.extend_claim(claimed, now=datetime(2030, 1, 1))
+    for timeout in (timedelta(0), timedelta(seconds=-1)):
+        with pytest.raises(ValueError, match="visibility_timeout must be positive"):
+            backend.extend_claim(claimed, now=T0, visibility_timeout=timeout)
+    assert backend.get(claimed.id) == claimed
+
+
+def test_concurrent_extend_and_reap_on_expired_claims_have_exactly_one_winner(
+    backend: Backend,
+) -> None:
+    # Heartbeats arrive just as the reaper looks at claims that have expired. For
+    # each job either an extend came first (the claim is current again and the
+    # reap leaves it) or the reap did (and every extend got ClaimLostError). Never
+    # both, never neither.
+    n, n_threads = 50, 2
+    for i in range(n):
+        backend.enqueue(Job(task=f"t{i}", run_at=T0, max_attempts=3))
+    claimed = [_claim(backend, now=T0, visibility_timeout=timedelta(seconds=1)) for _ in range(n)]
+    now = T0 + timedelta(minutes=1)
+
+    extended: set[uuid.UUID] = set()
+    reaped: list[int] = []
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+    extenders_done = threading.Event()
+    start = threading.Barrier(2 * n_threads, timeout=30)
+
+    def extender(jobs: list[Job]) -> None:
+        try:
+            start.wait()
+            for job in jobs:
+                try:
+                    backend.extend_claim(job, now=now, visibility_timeout=timedelta(hours=1))
+                except ClaimLostError:
+                    continue
+                with lock:
+                    extended.add(job.id)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    def reaper() -> None:
+        try:
+            start.wait()
+            while not extenders_done.is_set():
+                count = backend.reap(now=now)
+                with lock:
+                    reaped.append(count)
+        except BaseException as exc:
+            with lock:
+                failures.append(exc)
+
+    # Each extender takes every job, in opposite orders, so extenders also race each other.
+    extender_threads = [
+        threading.Thread(target=extender, args=(claimed,)),
+        threading.Thread(target=extender, args=(claimed[::-1],)),
+    ]
+    reaper_threads = [threading.Thread(target=reaper) for _ in range(n_threads)]
+    for t in extender_threads + reaper_threads:
+        t.start()
+    for t in extender_threads:
+        t.join()
+    extenders_done.set()
+    for t in reaper_threads:
+        t.join()
+    reaped.append(backend.reap(now=now))
+
+    if failures:
+        raise failures[0]
+    assert len(extended) + sum(reaped) == n
+    for job in claimed:
+        stored = backend.get(job.id)
+        assert stored is not None
+        if job.id in extended:
+            assert (stored.status, stored.claim_id) == (JobStatus.RUNNING, job.claim_id)
+            assert stored.locked_until == now + timedelta(hours=1)
+        else:
+            assert (stored.status, stored.last_error) == (JobStatus.QUEUED, CLAIM_EXPIRED_ERROR)
+
+
 def test_concurrent_reaps_and_claims_never_double_claim(backend: Backend) -> None:
     # Claimers keep taking jobs with a claim that has already expired by the
     # reapers' clock, so reapers keep requeueing them while claims race on the

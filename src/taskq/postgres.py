@@ -21,7 +21,8 @@ take turns (D026). `ack` and
 `UPDATE … WHERE status = 'running' AND claim_id = …`, so of two concurrent
 calls on the same claim exactly one wins (D010), and a worker whose claim
 expired cannot finish a job it no longer holds. `reap` returns jobs
-whose claim expired to the queue (D013).
+whose claim expired to the queue (D013), and `extend_claim` pushes a running
+job's expiry out so a long handler is not reaped (D047).
 """
 
 from __future__ import annotations
@@ -156,6 +157,20 @@ _ACK = """
     SET status = 'succeeded', claim_id = NULL, locked_until = NULL, updated_at = now()
     WHERE id = %(id)s AND status = 'running' AND claim_id = %(claim_id)s
     RETURNING queue, task, attempts
+"""
+
+# extend_claim (D047) is a compare-and-set like ack and fail, with the same WHERE,
+# so it too matches nothing for a claim that is no longer current. Of a concurrent
+# extend and reap on one row, the second to lock it re-checks the WHERE under READ
+# COMMITTED: a reap that comes second skips a row the extend holds (SKIP LOCKED)
+# and, once the extend has committed, finds `locked_until` in the future; an
+# extend that comes second finds the job no longer running under that claim. GREATEST
+# keeps the claim from ever moving earlier.
+_EXTEND = f"""
+    UPDATE taskq_jobs
+    SET locked_until = GREATEST(locked_until, %(locked_until)s), updated_at = now()
+    WHERE id = %(id)s AND status = 'running' AND claim_id = %(claim_id)s
+    RETURNING {_JOB_COLUMNS}
 """
 
 # `attempts` was incremented by the claim, so it already counts this run:
@@ -497,6 +512,40 @@ class PostgresBackend:
             "acked job",
             extra={"job_id": str(job.id), "queue": queue, "task": task, "attempt": attempts},
         )
+
+    def extend_claim(
+        self,
+        job: Job,
+        *,
+        now: datetime | None = None,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> Job:
+        """See `Backend.extend_claim`. Committed before this returns.
+
+        `now` is on the workers' clock, like `claim`'s, because `locked_until`
+        is (D013). Each call writes the row, and `locked_until` is in the reap
+        index, so a heartbeat costs one index update; keep the interval a
+        fraction of the timeout, not seconds (D047).
+        """
+        now = _require_aware_now(now)
+        locked_until = _claim_expiry(now, visibility_timeout)
+        params = {"id": job.id, "claim_id": job.claim_id, "locked_until": locked_until}
+        with self._connect() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                row = cur.execute(_EXTEND, params).fetchone()
+            if row is None:
+                raise self._claim_lost_error(conn, job.id)
+        extended = _job_from_row(row)
+        logger.debug(
+            "extended claim",
+            extra={
+                "job_id": str(extended.id),
+                "queue": extended.queue,
+                "task": extended.task,
+                "attempt": extended.attempts,
+            },
+        )
+        return extended
 
     def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
         """See `Backend.fail`. Committed before this returns.

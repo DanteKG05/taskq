@@ -19,10 +19,12 @@ from typing import Protocol
 from taskq.job import Job, JobStatus, _require_aware, _require_aware_now, require_storable_queue
 from taskq.ratelimit import RateLimit, advance, change_limit, refill, token_due_at, try_take
 
-# How long a claim lasts unless the caller asks for another timeout. A job
-# whose handler runs longer than this is reaped and run again by another
-# worker (at-least-once, D002), so it should comfortably exceed normal run
-# times; it is also how long a crashed worker's job waits before it is retried.
+# How long a claim lasts unless the caller asks for another timeout. It is how
+# long a crashed worker's job waits before it is retried. A claim that is not
+# extended (`extend_claim`, which a `Worker` does while its handler runs, D047)
+# and outlives the timeout is reaped and run again by another worker
+# (at-least-once, D002), so a caller that drives claims by hand should keep the
+# timeout above its longest run or extend the claim.
 DEFAULT_VISIBILITY_TIMEOUT = timedelta(minutes=5)
 
 # `last_error` of a job whose claim expired, the same in every backend.
@@ -153,6 +155,36 @@ class Backend(Protocol):
         the claim expired and the job was reaped. The check and the update are
         atomic: of several concurrent ack/fail/reap calls on one claim, exactly
         one takes effect (DECISIONS.md D010, D013).
+        """
+        ...
+
+    def extend_claim(
+        self,
+        job: Job,
+        *,
+        now: datetime | None = None,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> Job:
+        """Push a running job's claim out to `now + visibility_timeout`; return the job.
+
+        This is the heartbeat of a worker whose handler outlives one timeout
+        (D047). `job` is the job `claim` returned; its `id` and `claim_id` are
+        used, and the claim keeps its identity, so `job` can still be passed to
+        `ack`/`fail`. The claim only ever moves later: if `now +
+        visibility_timeout` is not after the current `locked_until` (a shorter
+        timeout, or a clock that went backwards), nothing changes and the
+        returned job shows the unchanged `locked_until`.
+
+        Raises KeyError if there is no such job and ClaimLostError if the job
+        is not RUNNING under that claim, exactly as `ack` does, and changes
+        nothing then. A claim whose `locked_until` has passed but that `reap`
+        has not taken yet is still current and can be extended, as it can still
+        be acked (D013). The check and the update are atomic: of a concurrent
+        `extend_claim` and `reap` on one claim, whichever comes second sees the
+        other's result, so a claim is either extended or reaped, never both.
+        `now` defaults to the current time on the workers' clock and must be
+        timezone-aware, and `visibility_timeout` positive (ValueError
+        otherwise, checked before anything changes).
         """
         ...
 
@@ -465,6 +497,22 @@ class InMemoryBackend:
             stored = self._require_claim(job)
             _release_claim(stored, JobStatus.SUCCEEDED)
             self._touch(stored)
+
+    def extend_claim(
+        self,
+        job: Job,
+        *,
+        now: datetime | None = None,
+        visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+    ) -> Job:
+        now = _require_aware_now(now)
+        locked_until = _claim_expiry(now, visibility_timeout)
+        with self._lock:
+            stored = self._require_claim(job)
+            if stored.locked_until is None or locked_until > stored.locked_until:
+                stored.locked_until = locked_until
+            self._touch(stored)
+            return dataclasses.replace(stored)
 
     def fail(self, job: Job, error: str, *, retry_at: datetime | None = None) -> Job:
         if retry_at is not None:

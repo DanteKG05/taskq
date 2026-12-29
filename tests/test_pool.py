@@ -395,6 +395,47 @@ def test_workers_claim_with_the_pools_visibility_timeout() -> None:
     assert during_run.locked_until == claimed_now + timedelta(seconds=42)
 
 
+def test_workers_extend_their_claims_at_the_pools_heartbeat_interval() -> None:
+    extended = threading.Event()
+    timeouts: list[timedelta] = []
+
+    class SignallingBackend(InMemoryBackend):
+        def extend_claim(
+            self,
+            job: Job,
+            *,
+            now: datetime | None = None,
+            visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        ) -> Job:
+            timeouts.append(visibility_timeout)
+            result = super().extend_claim(job, now=now, visibility_timeout=visibility_timeout)
+            extended.set()
+            return result
+
+    backend = SignallingBackend()
+    registry = TaskRegistry()
+    backend.enqueue(Job(task="t"))
+
+    def handler(job: Job) -> None:
+        # A handler that is still running when its claim needs extending (D047).
+        assert extended.wait(timeout=10)
+        pool.stop()
+
+    registry.register("t", handler)
+    pool = WorkerPool(
+        backend,
+        registry,
+        workers=1,
+        visibility_timeout=timedelta(seconds=42),
+        heartbeat_interval=0.001,
+    )
+
+    assert pool.run() is True
+
+    assert extended.is_set()
+    assert set(timeouts) == {timedelta(seconds=42)}
+
+
 def test_workers_retry_with_the_pools_backoff_and_rng() -> None:
     backend = InMemoryBackend()
     registry = TaskRegistry()
@@ -450,6 +491,10 @@ def test_the_reaper_log_does_not_claim_a_queue(caplog: pytest.LogCaptureFixture)
         {"visibility_timeout": timedelta(seconds=-5)},
         {"idle_wait": 0},
         {"visibility_timeout": timedelta(0)},
+        {"heartbeat_interval": 0},
+        {"heartbeat_interval": float("nan")},
+        {"heartbeat_interval": float("inf")},
+        {"heartbeat_interval": 60.0, "visibility_timeout": timedelta(seconds=60)},
     ],
 )
 def test_invalid_settings_are_rejected(kwargs: dict[str, object]) -> None:

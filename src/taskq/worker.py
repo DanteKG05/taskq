@@ -15,6 +15,9 @@ When nothing was claimed the loop waits `idle_wait`. When a rate limit refused,
 it waits for the next token instead if that is sooner, taking turns with the
 other workers of its pool (DECISIONS.md D028).
 
+While a handler runs, a heartbeat thread keeps extending the job's claim, so a
+handler may outlive the visibility timeout (DECISIONS.md D047).
+
 Handler exceptions never escape the loop. Errors from the backend itself
 (e.g. the database is unreachable) do, so a misconfigured worker stops
 instead of spinning; the one exception is a job whose claim was lost while it
@@ -39,6 +42,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError, ClaimResult
+from taskq.heartbeat import ClaimHeartbeat, default_heartbeat_interval, require_heartbeat_interval
 from taskq.job import Job, JobStatus, require_storable_queue
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
@@ -147,7 +151,13 @@ class Worker:
     worker can take up to that long to leave.
 
     `visibility_timeout` is how long each claim lasts before `reap()` may take
-    the job back (D013); it must exceed the longest normal handler run time.
+    the job back (D013). While a handler runs, the worker extends the claim
+    every `heartbeat_interval` seconds (default: a third of the timeout; it
+    must be positive and shorter than the timeout), so a handler may run for
+    longer than the timeout and the timeout only has to cover a dead worker
+    (D047). The same thread keeps extending as long as the handler runs, so a
+    handler that hangs forever keeps its claim forever; bound its run time
+    yourself.
 
     `backoff` is the retry policy for a failed job whose task did not register
     its own (`TaskRegistry.register(..., backoff=)`), including a job whose task
@@ -175,6 +185,7 @@ class Worker:
         queue: str = "default",
         idle_wait: float = 0.5,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
+        heartbeat_interval: float | None = None,
         backoff: Backoff = DEFAULT_BACKOFF,
         rng: random.Random | None = None,
         clock: Callable[[], datetime] = _utc_now,
@@ -191,11 +202,15 @@ class Worker:
             raise ValueError("idle_wait must be > 0")
         if visibility_timeout <= timedelta(0):
             raise ValueError("visibility_timeout must be > 0")
+        if heartbeat_interval is None:
+            heartbeat_interval = default_heartbeat_interval(visibility_timeout)
+        require_heartbeat_interval(heartbeat_interval, visibility_timeout)
         self.backend = backend
         self.registry = registry
         self.queue = queue
         self.idle_wait = idle_wait
         self.visibility_timeout = visibility_timeout
+        self.heartbeat_interval = heartbeat_interval
         self.backoff = backoff
         self._rng = rng
         self._clock = clock
@@ -295,7 +310,16 @@ class Worker:
             error = _one_line(f"no handler registered for task {job.task!r}")
         else:
             try:
-                result = handler(job)
+                # Stopped, and its thread joined, before ack/fail below, so an
+                # extend never races them; also when the handler raises (D047).
+                with ClaimHeartbeat(
+                    self.backend,
+                    job,
+                    interval=self.heartbeat_interval,
+                    visibility_timeout=self.visibility_timeout,
+                    clock=self._clock,
+                ):
+                    result = handler(job)
             except Exception as e:
                 exc = e
                 # The job keeps a one-line summary; the traceback goes to the log.
