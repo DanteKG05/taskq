@@ -246,8 +246,9 @@ def _parser() -> argparse.ArgumentParser:
         type=_positive_seconds,
         default=DEFAULT_VISIBILITY_TIMEOUT.total_seconds(),
         metavar="SECONDS",
-        help="how long a claim lasts before the job may be reaped; must exceed the longest "
-        "handler run (default: %(default)s)",
+        help="how long a claim lasts before the job may be reaped; a running worker extends "
+        "it every third of this while a handler runs, so it only has to cover a worker that "
+        "died (default: %(default)s)",
     )
     worker.add_argument(
         "--reap-interval",

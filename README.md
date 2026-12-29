@@ -9,7 +9,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M0:** job lifecycle, in-memory reference backend, contract test suite.
 - **M1:** `PostgresBackend` runs the full job lifecycle on Postgres: enqueuing (including inside your own transaction), claiming with `FOR UPDATE SKIP LOCKED` so concurrent workers never get the same job, and acking or failing jobs with retries up to `max_attempts` and then a dead state.
 - **M2:** a task registry, a single-worker run loop, and `WorkerPool`: N worker threads on one queue plus a reaper thread, stopped by SIGINT/SIGTERM after the running jobs finish. `python -m taskq worker --registry myapp.tasks:registry` runs one.
-- **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)).
+- **M3:** a retry can be delayed with exponential backoff and jitter (`taskq.Backoff`). Every claim has a visibility timeout: `reap()` returns jobs whose worker died or overran it to the queue, and a worker that lost its claim can no longer ack or fail the job. The pool's reaper calls `reap()` on an interval, and the worker applies the backoff when a job fails, with a policy per task (see [Retries](#retries)). While a handler runs, the worker extends its job's claim (`extend_claim`), so a handler may take longer than the visibility timeout.
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts; `redrive_dead()` does the same for up to `limit` of them in one step.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs, `redrive` sends one back to the queue and `redrive-dead` sends up to `--limit` of them back in one step; `stats` counts jobs by status, in total, for one queue or for each queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
@@ -35,7 +35,7 @@ QUEUED ──claim──▶ RUNNING ──ack──▶ SUCCEEDED
                      └──────────▶ DEAD (dead-letter, inspectable, re-drivable)
 ```
 
-A claim lasts for its visibility timeout (5 minutes by default). If the job is not acked or failed by then, `reap()` counts the lost run as a failed attempt and requeues it, so a crashed worker's job is not stuck forever. A job whose handler runs longer than the timeout can therefore run twice; the first worker's late `ack`/`fail` is refused with `ClaimLostError`.
+A claim lasts for its visibility timeout (5 minutes by default). If the job is not acked or failed by then, `reap()` counts the lost run as a failed attempt and requeues it, so a crashed worker's job is not stuck forever. A `Worker` extends the claim every third of the timeout while its handler runs (`extend_claim`, [D047](DECISIONS.md)), so the timeout only has to cover a worker that died and a handler may run for hours. If the claim is lost anyway (the worker could not reach the database for a whole timeout, or a claim was driven by hand without extending it), the job can run twice; the first worker's late `ack`/`fail` is refused with `ClaimLostError`. A handler that hangs forever keeps extending its claim, so give your handlers their own time limits.
 
 ## Architecture
 
@@ -45,11 +45,12 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `oldest_due_ages` (the age of each queue's oldest due job, 0 where none is due), `InMemoryBackend` reference impl. Every method that takes a queue name without a `Job` raises `ValueError` for one Postgres cannot store ([D044](DECISIONS.md)) |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead`, `redrive` and `redrive-dead` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
+| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, extend a running claim, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`, `token_due_at`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
-| `taskq.worker` | `Worker`: the run loop (claim, run the handler, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
+| `taskq.worker` | `Worker`: the run loop (claim, run the handler while a heartbeat extends the claim, ack or fail with a retry delay, report the attempt); `AttemptResult` and the observer it is passed to |
+| `taskq.heartbeat` | `ClaimHeartbeat`: a context manager that calls `Backend.extend_claim` on a thread at an interval while a handler runs, and what it does when an extend fails ([D047](DECISIONS.md)) |
 | `taskq.metrics` | `AttemptMetrics`: an observer that counts attempts and sums handler durations per queue, task and outcome; `snapshot()` returns the totals as plain data |
 | `taskq.metrics_server` | `MetricsServer`: serves an `AttemptMetrics` at `GET /metrics` from a thread, on the standard library's HTTP server; what `python -m taskq worker --metrics-port` starts |
 | `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, `job_families`, which turns `Backend.stats()` into `taskq_jobs`, and `oldest_due_age_families`, which turns `taskq.backend.oldest_due_ages` into `taskq_oldest_due_age_seconds` |
@@ -63,7 +64,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M0: Job model, backend contract, in-memory backend, CI
 - [x] M1: Postgres backend with `SKIP LOCKED`, migrations, Docker Compose, CI service container
 - [x] M2: Worker pool + task registry + graceful shutdown
-- [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper
+- [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper; claim heartbeats for long handlers (#35)
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
@@ -225,7 +226,10 @@ You can also drive the lifecycle by hand with `claim`, `ack` and `fail`:
 claimed = backend.claim("default", visibility_timeout=timedelta(minutes=10))
 # Finish it with ack() or fail(), passing the job claim() returned. `Worker`
 # does this for you, with a backoff per task (see Retries above). Both raise
-# ClaimLostError if the claim expired and the job was reaped.
+# ClaimLostError if the claim expired and the job was reaped. A handler that
+# may outlive the timeout needs extend_claim(claimed, visibility_timeout=...)
+# now and then (`Worker` calls it on a thread for you): it moves the expiry
+# later, and raises ClaimLostError too if the claim is already gone.
 if claimed is not None:
     try:
         handle(claimed)  # your code for claimed.task

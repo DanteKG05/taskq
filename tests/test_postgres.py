@@ -12,6 +12,8 @@ afterwards and does not overwrite it (D010).
 Reap: skips rows other sessions are finishing instead of waiting, does not
 deadlock with a concurrent reap, uses the partial reap index, and logs each
 reaped job (D013).
+Extending a claim: a call that waits on a concurrent reap re-checks the claim
+afterwards, and a reap skips a claim whose extend is in flight (D047).
 Dead letters: the dead-job listing is served by the partial dead index without a
 sort, and a re-drive is logged (D015).
 Long queue names: a row whose queue is longer than `Job` accepts still reads back and
@@ -604,6 +606,111 @@ def test_reap_logs_each_reaped_job(
         "attempt": 1,
         "status": "queued",
     }
+
+
+# --- extend_claim (D047) ---------------------------------------------------------
+
+
+def test_extend_claim_sets_updated_at(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = postgres_backend.enqueue(Job(task="t", run_at=t0))
+    claimed = postgres_backend.claim(now=t0)
+    assert claimed is not None
+    long_ago = datetime(2000, 1, 1, tzinfo=UTC)
+    with psycopg.connect(jobs_conninfo, autocommit=True) as conn:
+        conn.execute("UPDATE taskq_jobs SET updated_at = %s WHERE id = %s", (long_ago, job.id))
+        postgres_backend.extend_claim(claimed, now=t0)
+        row = conn.execute("SELECT updated_at FROM taskq_jobs WHERE id = %s", (job.id,)).fetchone()
+    assert row is not None and row[0] > long_ago
+
+
+def test_extend_claim_that_loses_a_race_with_a_reap_does_not_bring_the_job_back(
+    postgres_backend: PostgresBackend, jobs_conninfo: str
+) -> None:
+    # Another session has already locked the running job and is about to requeue
+    # it, as a reap does. The extend must wait for that transaction and then see
+    # that the claim is gone, instead of writing a new expiry onto a queued job.
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = postgres_backend.enqueue(Job(task="t", run_at=t0, max_attempts=3))
+    claimed = postgres_backend.claim(now=t0, visibility_timeout=timedelta(seconds=1))
+    assert claimed is not None
+    name = "taskq-race-extend"
+    # lock_timeout: a regression that waits forever fails instead of hanging.
+    loser = PostgresBackend(
+        make_conninfo(_with_options(jobs_conninfo, "-c lock_timeout=10s"), application_name=name)
+    )
+    outcome: list[BaseException | None] = []
+
+    def extend() -> None:
+        try:
+            loser.extend_claim(claimed, now=t0, visibility_timeout=timedelta(hours=1))
+            outcome.append(None)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    with psycopg.connect(jobs_conninfo) as winner:
+        winner.execute(
+            "UPDATE taskq_jobs SET status = 'queued', claim_id = NULL, locked_until = NULL"
+            " WHERE id = %s",
+            (job.id,),
+        )
+        thread = threading.Thread(target=extend)
+        thread.start()
+        _wait_until_blocked_on_a_lock(jobs_conninfo, name)
+        winner.commit()
+    thread.join(timeout=30)
+
+    assert len(outcome) == 1 and isinstance(outcome[0], ClaimLostError), outcome
+    stored = postgres_backend.get(job.id)
+    assert stored is not None
+    assert (stored.status, stored.claim_id, stored.locked_until) == (JobStatus.QUEUED, None, None)
+
+
+@pytest.mark.parametrize("extend_commits", [True, False])
+def test_reap_skips_a_claim_that_is_being_extended_instead_of_waiting(
+    postgres_backend: PostgresBackend, jobs_conninfo: str, extend_commits: bool
+) -> None:
+    # Another session holds the row of an expired claim, as a heartbeat in flight
+    # would. The reap must neither wait for it (lock_timeout turns waiting into a
+    # failure, not a hang) nor take the job from under it. If the extend commits,
+    # the claim is current for another hour and later reaps leave it; if it rolls
+    # back, the next reap takes the job.
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = postgres_backend.enqueue(Job(task="t", run_at=t0))
+    assert postgres_backend.claim(now=t0, visibility_timeout=timedelta(seconds=1)) is not None
+    impatient = PostgresBackend(_with_options(jobs_conninfo, "-c lock_timeout=2s"))
+    later = t0 + timedelta(minutes=1)
+
+    with psycopg.connect(jobs_conninfo) as worker:
+        worker.execute(
+            "UPDATE taskq_jobs SET locked_until = %s WHERE id = %s",
+            (later + timedelta(hours=1), job.id),
+        )
+        assert impatient.reap(now=later) == 0
+        if extend_commits:
+            worker.commit()
+        else:
+            worker.rollback()
+
+    stored = postgres_backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.RUNNING
+    assert impatient.reap(now=later) == (0 if extend_commits else 1)
+
+
+def test_extend_claim_is_logged_with_the_job_fields(
+    postgres_backend: PostgresBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    t0 = datetime(2030, 1, 1, tzinfo=UTC)
+    job = postgres_backend.enqueue(Job(task="slow", queue="q", run_at=t0))
+    claimed = postgres_backend.claim("q", now=t0)
+    assert claimed is not None
+    with caplog.at_level(logging.DEBUG, logger="taskq.postgres"):
+        postgres_backend.extend_claim(claimed, now=t0)
+    [record] = [r for r in caplog.records if r.getMessage() == "extended claim"]
+    fields = {k: getattr(record, k) for k in ("job_id", "queue", "task", "attempt")}
+    assert fields == {"job_id": str(job.id), "queue": "q", "task": "slow", "attempt": 1}
 
 
 # --- dead letters (D015) ---------------------------------------------------------
