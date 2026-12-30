@@ -507,6 +507,34 @@ def test_the_limit_is_counted_from_when_the_block_is_entered(backend: Backend) -
         assert beat.beat() is False
 
 
+@pytest.mark.parametrize("limit", [timedelta(seconds=1e12), timedelta.max], ids=["1e12s", "max"])
+def test_a_limit_too_large_for_a_datetime_is_no_limit(backend: Backend, limit: timedelta) -> None:
+    # `T0 + limit` overflows `datetime`; the limit can never be reached, and entering the
+    # block must not raise (a Worker would run that as a failure of a handler that never ran).
+    claimed = _claimed(backend)
+    now = [T0]
+    with _limited(backend, claimed, now, limit=limit) as beat:
+        now[0] = T0 + timedelta(days=3650)
+        assert beat.beat() is True
+    assert not beat.run_time_exceeded
+
+
+def test_a_worker_runs_a_handler_under_a_limit_too_large_for_a_datetime(
+    backend: Backend,
+) -> None:
+    registry = TaskRegistry()
+    ran: list[bool] = []
+    registry.register("t", lambda job: ran.append(True))
+    job = backend.enqueue(Job(task="t", run_at=T0))
+    worker = Worker(backend, registry, max_run_time=timedelta(seconds=1e12), clock=lambda: T0)
+
+    assert worker.run_once() is True
+
+    assert ran == [True]
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.SUCCEEDED
+
+
 def test_the_thread_ends_itself_at_the_limit_and_the_claim_is_not_extended_again(
     backend: Backend,
 ) -> None:

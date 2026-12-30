@@ -129,7 +129,14 @@ class ClaimHeartbeat:
 
     def __enter__(self) -> ClaimHeartbeat:
         if self._max_run_time is not None:
-            self._deadline = self._clock() + self._max_run_time
+            try:
+                self._deadline = self._clock() + self._max_run_time
+            except OverflowError:
+                # A limit so large that the deadline is past the last representable
+                # time (`timedelta` takes far more than `datetime` can hold): it can
+                # never be reached, so it is no limit. Raising here would run as a
+                # handler failure and never start the handler.
+                self._deadline = None
         self._thread.start()
         return self
 

@@ -1205,6 +1205,8 @@ def test_worker_names_the_setting_when_the_limit_is_below_the_visibility_timeout
         ["--max-run-time", "nan"],
         ["--max-run-time", "inf"],
         ["--max-run-time", "soon"],
+        # timedelta cannot hold it (OverflowError). Limits that timedelta holds but a
+        # datetime cannot add are no limit instead, see test_heartbeat.py.
         ["--max-run-time", "1e30"],
         # Shorter than the default visibility timeout (300 s), and than one given.
         ["--max-run-time", "299"],
