@@ -26,8 +26,10 @@ from taskq import (
     JobStatus,
     RateLimit,
     TaskRegistry,
+    Worker,
     WorkerPool,
 )
+from taskq import pool as pool_module
 from taskq.backend import CLAIM_EXPIRED_ERROR, DEFAULT_VISIBILITY_TIMEOUT
 
 TIMEOUT = 10.0
@@ -436,6 +438,23 @@ def test_workers_extend_their_claims_at_the_pools_heartbeat_interval() -> None:
     assert set(timeouts) == {timedelta(seconds=42)}
 
 
+def test_workers_get_the_pools_max_run_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[timedelta | None] = []
+    real = pool_module.Worker
+
+    def spy(*args: Any, **kwargs: Any) -> Worker:
+        seen.append(kwargs["max_run_time"])
+        return real(*args, **kwargs)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(pool_module, "Worker", spy)
+    limit = timedelta(hours=1)
+
+    WorkerPool(InMemoryBackend(), TaskRegistry(), workers=3, max_run_time=limit)
+    WorkerPool(InMemoryBackend(), TaskRegistry(), workers=2)
+
+    assert seen == [limit] * 3 + [None] * 2
+
+
 def test_workers_retry_with_the_pools_backoff_and_rng() -> None:
     backend = InMemoryBackend()
     registry = TaskRegistry()
@@ -495,6 +514,8 @@ def test_the_reaper_log_does_not_claim_a_queue(caplog: pytest.LogCaptureFixture)
         {"heartbeat_interval": float("nan")},
         {"heartbeat_interval": float("inf")},
         {"heartbeat_interval": 60.0, "visibility_timeout": timedelta(seconds=60)},
+        {"max_run_time": timedelta(0)},
+        {"max_run_time": timedelta(seconds=59), "visibility_timeout": timedelta(seconds=60)},
     ],
 )
 def test_invalid_settings_are_rejected(kwargs: dict[str, object]) -> None:

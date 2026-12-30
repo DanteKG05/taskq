@@ -27,6 +27,7 @@ from taskq.heartbeat import (
 
 T0 = datetime(2030, 1, 1, tzinfo=UTC)
 MINUTE = timedelta(minutes=1)
+LIMIT = timedelta(minutes=5)
 # Long enough that a worker test fails rather than hangs, short enough not to matter.
 DEADLINE = 10.0
 
@@ -107,6 +108,25 @@ def _heartbeat(
 ) -> ClaimHeartbeat:
     return ClaimHeartbeat(
         backend, job, interval=interval, visibility_timeout=timeout, clock=lambda: now
+    )
+
+
+def _limited(
+    backend: Backend,
+    job: Job,
+    now: list[datetime],
+    *,
+    interval: float = 20.0,
+    limit: timedelta | None = LIMIT,
+) -> ClaimHeartbeat:
+    """A heartbeat whose clock is `now[0]`, so a test can move time by assigning to it."""
+    return ClaimHeartbeat(
+        backend,
+        job,
+        interval=interval,
+        visibility_timeout=MINUTE,
+        clock=lambda: now[0],
+        max_run_time=limit,
     )
 
 
@@ -414,6 +434,227 @@ def test_no_heartbeat_starts_for_a_job_without_a_handler() -> None:
 
     assert backend.extends == 0
     assert _heartbeat_threads() == []
+
+
+# --- a limit on how long a claim is extended (D048) --------------------------------------
+
+
+def test_a_beat_before_the_limit_extends_the_claim(backend: Backend) -> None:
+    claimed = _claimed(backend)
+    now = [T0]
+    # A long interval, so the thread does not beat on its own during the test.
+    with _limited(backend, claimed, now) as beat:
+        now[0] = T0 + LIMIT - timedelta(seconds=1)
+        assert beat.beat() is True
+
+    assert not beat.run_time_exceeded
+    stored = backend.get(claimed.id)
+    assert stored is not None
+    assert stored.locked_until == T0 + LIMIT - timedelta(seconds=1) + MINUTE
+
+
+def test_a_beat_at_the_limit_does_not_extend_and_logs_once(
+    backend: Backend, caplog: pytest.LogCaptureFixture
+) -> None:
+    claimed = _claimed(backend, max_attempts=3)
+    now = [T0]
+    with _limited(backend, claimed, now) as beat:
+        now[0] = T0 + LIMIT
+        before = backend.get(claimed.id)
+        with caplog.at_level(logging.WARNING, logger="taskq.heartbeat"):
+            assert beat.beat() is False
+
+    assert beat.run_time_exceeded
+    assert not beat.claim_lost
+    assert backend.get(claimed.id) == before  # not extended
+    [record] = [r for r in caplog.records if r.name == "taskq.heartbeat"]
+    assert record.levelno == logging.WARNING
+    assert "max_run_time (300.0 seconds)" in record.getMessage()
+    fields = {k: getattr(record, k) for k in ("job_id", "queue", "task", "attempt")}
+    assert fields == {
+        "job_id": str(claimed.id),
+        "queue": "default",
+        "task": "t",
+        "attempt": 1,
+    }
+    # The claim runs out like any other and the job is reaped.
+    assert backend.reap(now=T0 + LIMIT + MINUTE) == 1
+    stored = backend.get(claimed.id)
+    assert stored is not None
+    assert (stored.status, stored.last_error) == (JobStatus.QUEUED, CLAIM_EXPIRED_ERROR)
+
+
+def test_without_a_limit_a_beat_extends_however_long_the_handler_has_run(
+    backend: Backend,
+) -> None:
+    claimed = _claimed(backend)
+    now = [T0]
+    with _limited(backend, claimed, now, limit=None) as beat:
+        now[0] = T0 + timedelta(days=30)
+        assert beat.beat() is True
+    assert not beat.run_time_exceeded
+
+
+def test_the_limit_is_counted_from_when_the_block_is_entered(backend: Backend) -> None:
+    # The claim was made at T0 but the handler starts ten minutes later (a slow start,
+    # or a clock that was set): the limit counts the handler's time.
+    claimed = _claimed(backend)
+    now = [T0 + timedelta(minutes=10)]
+    with _limited(backend, claimed, now) as beat:
+        now[0] = T0 + timedelta(minutes=14)
+        assert beat.beat() is True
+        now[0] = T0 + timedelta(minutes=15)
+        assert beat.beat() is False
+
+
+@pytest.mark.parametrize("limit", [timedelta(seconds=1e12), timedelta.max], ids=["1e12s", "max"])
+def test_a_limit_too_large_for_a_datetime_is_no_limit(backend: Backend, limit: timedelta) -> None:
+    # `T0 + limit` overflows `datetime`; the limit can never be reached, and entering the
+    # block must not raise (a Worker would run that as a failure of a handler that never ran).
+    claimed = _claimed(backend)
+    now = [T0]
+    with _limited(backend, claimed, now, limit=limit) as beat:
+        now[0] = T0 + timedelta(days=3650)
+        assert beat.beat() is True
+    assert not beat.run_time_exceeded
+
+
+def test_a_worker_runs_a_handler_under_a_limit_too_large_for_a_datetime(
+    backend: Backend,
+) -> None:
+    registry = TaskRegistry()
+    ran: list[bool] = []
+    registry.register("t", lambda job: ran.append(True))
+    job = backend.enqueue(Job(task="t", run_at=T0))
+    worker = Worker(backend, registry, max_run_time=timedelta(seconds=1e12), clock=lambda: T0)
+
+    assert worker.run_once() is True
+
+    assert ran == [True]
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.SUCCEEDED
+
+
+def test_the_thread_ends_itself_at_the_limit_and_the_claim_is_not_extended_again(
+    backend: Backend,
+) -> None:
+    claimed = _claimed(backend)
+    recording = RecordingBackend(backend)
+    now = [T0]
+    with _limited(cast(Backend, recording), claimed, now, interval=0.001) as beat:
+        recording.wait_for_extends(2)
+        now[0] = T0 + LIMIT
+        # Still inside the block: the thread must end on its own, not because of __exit__.
+        join_taskq_threads(DEADLINE)
+        assert _heartbeat_threads() == []
+        stopped_at = recording.extends
+        last = backend.get(claimed.id)
+    assert beat.run_time_exceeded
+    assert recording.extends == stopped_at
+    assert backend.get(claimed.id) == last
+
+
+@pytest.mark.parametrize("limit", [MINUTE - timedelta(seconds=1), timedelta(0), -MINUTE])
+def test_the_limit_must_be_at_least_the_visibility_timeout(limit: timedelta) -> None:
+    claimed = Job(task="t", status=JobStatus.RUNNING)
+    with pytest.raises(ValueError, match="max_run_time"):
+        _limited(InMemoryBackend(), claimed, [T0], limit=limit)
+
+
+def test_a_limit_equal_to_the_visibility_timeout_is_allowed() -> None:
+    claimed = Job(task="t", status=JobStatus.RUNNING)
+    _limited(InMemoryBackend(), claimed, [T0], limit=MINUTE)
+
+
+def test_a_handler_that_runs_past_the_limit_loses_its_job_to_the_reaper(
+    backend: Backend, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A handler that hangs: the heartbeat extends while it is within the limit and
+    # stops at the limit, the claim runs out, and the reaper takes the job back. The
+    # handler is not interrupted and its result is refused.
+    recording = RecordingBackend(backend)
+    now = [T0]
+    registry = TaskRegistry()
+    reaped: list[int] = []
+    ran_to_the_end: list[bool] = []
+
+    @registry.task("hang")
+    def hang(job: Job) -> None:
+        now[0] = T0 + timedelta(minutes=4)
+        # An extend that started before the clock moved may be in flight; the next one is not.
+        recording.wait_for_extends(recording.extends + 2)
+        now[0] = T0 + LIMIT
+        join_taskq_threads(DEADLINE)  # the heartbeat has ended itself
+        # The last extend ran at T0 + 4 min, so the claim lasts until T0 + 5 min.
+        reaped.append(backend.reap(now=T0 + LIMIT + timedelta(seconds=1)))
+        ran_to_the_end.append(True)
+
+    job = backend.enqueue(Job(task="hang", run_at=T0, max_attempts=3))
+    worker = Worker(
+        cast(Backend, recording),
+        registry,
+        visibility_timeout=MINUTE,
+        heartbeat_interval=0.001,
+        max_run_time=LIMIT,
+        clock=lambda: now[0],
+    )
+    caplog.set_level(logging.INFO)
+    assert worker.run_once() is True
+
+    assert reaped == [1]
+    assert ran_to_the_end == [True]
+    stored = backend.get(job.id)
+    assert stored is not None
+    assert (stored.status, stored.last_error) == (JobStatus.QUEUED, CLAIM_EXPIRED_ERROR)
+    messages = {r.getMessage().split(":")[0]: r for r in caplog.records}
+    assert messages["job attempt finished"].__dict__["outcome"] == "claim_lost"
+    [limit_record] = [
+        r
+        for r in caplog.records
+        if r.name == "taskq.heartbeat" and "max_run_time" in r.getMessage()
+    ]
+    assert limit_record.levelno == logging.WARNING
+    assert _heartbeat_threads() == []
+
+
+def test_a_worker_has_no_limit_unless_told_otherwise() -> None:
+    assert Worker(InMemoryBackend(), TaskRegistry()).max_run_time is None
+    limited = Worker(InMemoryBackend(), TaskRegistry(), max_run_time=timedelta(hours=1))
+    assert limited.max_run_time == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("limit", [timedelta(0), -MINUTE, timedelta(minutes=4, seconds=59)])
+def test_a_worker_refuses_a_limit_the_claim_would_outlast(limit: timedelta) -> None:
+    with pytest.raises(ValueError, match="max_run_time"):
+        Worker(InMemoryBackend(), TaskRegistry(), max_run_time=limit)  # default timeout: 5 min
+
+
+def test_a_handler_that_returns_after_the_limit_but_before_the_reap_still_succeeds(
+    backend: Backend,
+) -> None:
+    # The limit only stops the extending. A claim that has not been reaped is still
+    # current, so a handler that finishes in that window acks normally.
+    now = [T0]
+    registry = TaskRegistry()
+
+    @registry.task("slow")
+    def slow(job: Job) -> None:
+        now[0] = T0 + LIMIT
+        join_taskq_threads(DEADLINE)  # the heartbeat has ended itself at the limit
+
+    job = backend.enqueue(Job(task="slow", run_at=T0))
+    worker = Worker(
+        backend,
+        registry,
+        visibility_timeout=MINUTE,
+        heartbeat_interval=0.001,
+        max_run_time=LIMIT,
+        clock=lambda: now[0],
+    )
+    assert worker.run_once() is True
+
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.SUCCEEDED
 
 
 # --- worker settings ---------------------------------------------------------------------

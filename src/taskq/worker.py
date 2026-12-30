@@ -42,7 +42,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from taskq.backend import DEFAULT_VISIBILITY_TIMEOUT, Backend, ClaimLostError, ClaimResult
-from taskq.heartbeat import ClaimHeartbeat, default_heartbeat_interval, require_heartbeat_interval
+from taskq.heartbeat import (
+    ClaimHeartbeat,
+    default_heartbeat_interval,
+    require_heartbeat_interval,
+    require_max_run_time,
+)
 from taskq.job import Job, JobStatus, require_storable_queue
 from taskq.registry import TaskRegistry
 from taskq.retry import Backoff
@@ -155,9 +160,13 @@ class Worker:
     every `heartbeat_interval` seconds (default: a third of the timeout; it
     must be positive and shorter than the timeout), so a handler may run for
     longer than the timeout and the timeout only has to cover a dead worker
-    (D047). The same thread keeps extending as long as the handler runs, so a
-    handler that hangs forever keeps its claim forever; bound its run time
-    yourself.
+    (D047). The same thread keeps extending as long as the handler runs, so by
+    default a handler that hangs forever keeps its claim forever. `max_run_time`
+    (a `timedelta`, at least `visibility_timeout`; default None, no limit) stops
+    the extending once a handler has run that long: its claim then runs out and
+    the job may be reaped and retried like any other, while the stuck handler is
+    not interrupted and its result is refused if the job has been reaped by the
+    time it returns (D048). Handlers should still bound their own run time.
 
     `backoff` is the retry policy for a failed job whose task did not register
     its own (`TaskRegistry.register(..., backoff=)`), including a job whose task
@@ -186,6 +195,7 @@ class Worker:
         idle_wait: float = 0.5,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
         heartbeat_interval: float | None = None,
+        max_run_time: timedelta | None = None,
         backoff: Backoff = DEFAULT_BACKOFF,
         rng: random.Random | None = None,
         clock: Callable[[], datetime] = _utc_now,
@@ -205,12 +215,14 @@ class Worker:
         if heartbeat_interval is None:
             heartbeat_interval = default_heartbeat_interval(visibility_timeout)
         require_heartbeat_interval(heartbeat_interval, visibility_timeout)
+        require_max_run_time(max_run_time, visibility_timeout)
         self.backend = backend
         self.registry = registry
         self.queue = queue
         self.idle_wait = idle_wait
         self.visibility_timeout = visibility_timeout
         self.heartbeat_interval = heartbeat_interval
+        self.max_run_time = max_run_time
         self.backoff = backoff
         self._rng = rng
         self._clock = clock
@@ -318,6 +330,7 @@ class Worker:
                     interval=self.heartbeat_interval,
                     visibility_timeout=self.visibility_timeout,
                     clock=self._clock,
+                    max_run_time=self.max_run_time,
                 ):
                     result = handler(job)
             except Exception as e:

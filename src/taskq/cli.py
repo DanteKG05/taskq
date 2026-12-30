@@ -11,7 +11,7 @@
     python -m taskq rate-limit show QUEUE
     python -m taskq rate-limit clear QUEUE
     python -m taskq worker --registry MODULE:ATTR [--queue Q] [--workers N]
-                           [--visibility-timeout S] [--reap-interval S]
+                           [--visibility-timeout S] [--max-run-time S] [--reap-interval S]
                            [--shutdown-timeout S] [--log-format text|json]
                            [--metrics-port PORT [--metrics-host HOST]]
 
@@ -252,6 +252,14 @@ def _parser() -> argparse.ArgumentParser:
         "it to a few seconds on many workers (default: %(default)s)",
     )
     worker.add_argument(
+        "--max-run-time",
+        type=_positive_seconds,
+        metavar="SECONDS",
+        help="stop extending a job's claim once its handler has run this long, so a handler "
+        "that hangs forever loses its job to the reaper, which retries it; at least the "
+        "visibility timeout; the handler itself is not interrupted (default: no limit)",
+    )
+    worker.add_argument(
         "--reap-interval",
         type=_positive_seconds,
         metavar="SECONDS",
@@ -437,12 +445,16 @@ def _worker(args: argparse.Namespace) -> int:
             queue=args.queue,
             workers=args.workers,
             visibility_timeout=timedelta(seconds=args.visibility_timeout),
+            max_run_time=(
+                None if args.max_run_time is None else timedelta(seconds=args.max_run_time)
+            ),
             reap_interval=args.reap_interval,
             shutdown_timeout=args.shutdown_timeout,
             observer=metrics,
         )
     except (ValueError, OverflowError) as exc:
-        # OverflowError: timedelta cannot hold an absurdly large --visibility-timeout.
+        # OverflowError: timedelta cannot hold an absurdly large --visibility-timeout
+        # or --max-run-time.
         raise _UsageError(str(exc) or "a setting is out of range") from None
     _configure_logging(args.log_format)
     with contextlib.ExitStack() as stack:
