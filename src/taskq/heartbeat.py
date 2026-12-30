@@ -5,6 +5,8 @@ longer would be reaped while it is still working and run again on another
 worker. `ClaimHeartbeat` is a context manager that, on a thread of its own,
 calls `Backend.extend_claim` every `interval` seconds for as long as the
 `with` block runs, so the timeout only has to cover a worker that has died.
+`max_run_time` bounds how long that may go on, so a handler that hangs forever
+loses its claim in the end (D048).
 """
 
 from __future__ import annotations
@@ -45,6 +47,20 @@ def require_heartbeat_interval(interval: float, visibility_timeout: timedelta) -
         )
 
 
+def require_max_run_time(max_run_time: timedelta | None, visibility_timeout: timedelta) -> None:
+    """Raise ValueError unless `max_run_time` is None or at least the visibility timeout.
+
+    A claim lasts one timeout with no heartbeat at all, so a limit below that
+    could not take effect: the job would be reaped after the timeout, not after
+    the limit. Refusing it says so, rather than quietly running longer.
+    """
+    if max_run_time is not None and max_run_time < visibility_timeout:
+        raise ValueError(
+            "max_run_time must be at least the visibility timeout (a claim lasts that long "
+            "without a heartbeat), or None for no limit"
+        )
+
+
 class ClaimHeartbeat:
     """Extends `job`'s claim every `interval` seconds, from `__enter__` to `__exit__`.
 
@@ -67,6 +83,16 @@ class ClaimHeartbeat:
     thread extending a claim nobody is working on. The wait has no time limit: a
     beat stuck in a database call that never returns delays the `ack`/`fail`
     that follows, which would wait on the same database anyway (D047).
+
+    With `max_run_time` the heartbeat stops extending once the `with` block has
+    run that long by `clock`, counted from `__enter__`, which is when the handler
+    starts, a moment after the claim. The first beat at or after the limit logs
+    one WARNING, sets `run_time_exceeded`, and ends the thread without extending.
+    The claim then runs out and is reaped like any other (D013): the handler is
+    not interrupted (a thread cannot be stopped safely), and its `ack`/`fail` is
+    refused as a lost claim. The limit is checked at beats, so the claim ends
+    between about `max_run_time` and `max_run_time + visibility_timeout` after
+    the handler started (D048).
     """
 
     def __init__(
@@ -77,9 +103,14 @@ class ClaimHeartbeat:
         interval: float,
         visibility_timeout: timedelta,
         clock: Callable[[], datetime],
+        max_run_time: timedelta | None = None,
     ) -> None:
         require_heartbeat_interval(interval, visibility_timeout)
+        require_max_run_time(max_run_time, visibility_timeout)
         self.claim_lost = False
+        self.run_time_exceeded = False
+        self._max_run_time = max_run_time
+        self._started: datetime | None = None
         self._backend = backend
         self._job = job
         self._interval = interval
@@ -91,6 +122,8 @@ class ClaimHeartbeat:
         )
 
     def __enter__(self) -> ClaimHeartbeat:
+        if self._max_run_time is not None:
+            self._started = self._clock()
         self._thread.start()
         return self
 
@@ -118,8 +151,22 @@ class ClaimHeartbeat:
             "attempt": self._job.attempts,
         }
         try:
+            now = self._clock()
+            if (
+                self._max_run_time is not None
+                and self._started is not None
+                and now - self._started >= self._max_run_time
+            ):
+                self.run_time_exceeded = True
+                logger.warning(
+                    "handler has run for %s, the limit; its claim is no longer extended and "
+                    "the job will be reaped when the claim runs out",
+                    self._max_run_time,
+                    extra=extra,
+                )
+                return False
             self._backend.extend_claim(
-                self._job, now=self._clock(), visibility_timeout=self._visibility_timeout
+                self._job, now=now, visibility_timeout=self._visibility_timeout
             )
         except (ClaimLostError, KeyError) as e:
             self.claim_lost = True

@@ -53,6 +53,9 @@ class WorkerPool:
     is passed to every claim, and each worker extends the claim of the job it is
     running every `heartbeat_interval` seconds (default: a third of the timeout), so
     the timeout needs to cover only a worker that died, not the longest handler (D047).
+    `max_run_time` (default None, no limit) is passed to every worker: once a handler
+    has run that long its claim is no longer extended, so a handler that hangs forever
+    loses its job to the reaper (D048).
     `backoff` is every worker's default retry policy and `rng` the generator they
     all draw its jitter from (D018). The workers share one generator, so a seeded
     pool's delays depend on thread timing; seed a single `Worker` for reproducibility.
@@ -86,6 +89,7 @@ class WorkerPool:
         idle_wait: float = 0.5,
         visibility_timeout: timedelta = DEFAULT_VISIBILITY_TIMEOUT,
         heartbeat_interval: float | None = None,
+        max_run_time: timedelta | None = None,
         backoff: Backoff = DEFAULT_BACKOFF,
         rng: random.Random | None = None,
         reap_interval: float | None = None,
@@ -126,6 +130,7 @@ class WorkerPool:
                 idle_wait=idle_wait,
                 visibility_timeout=visibility_timeout,
                 heartbeat_interval=heartbeat_interval,
+                max_run_time=max_run_time,
                 backoff=backoff,
                 rng=rng,
                 clock=clock,

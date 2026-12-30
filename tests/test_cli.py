@@ -1153,6 +1153,30 @@ def test_worker_rejects_a_registry_it_cannot_load(
     assert message in err
 
 
+def test_worker_passes_max_run_time_to_the_pool(
+    capsys: pytest.CaptureFixture[str],
+    memory_backend: InMemoryBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[timedelta | None] = []
+    real = cli.WorkerPool
+
+    def spy(*args: Any, **kwargs: Any) -> WorkerPool:
+        seen.append(kwargs["max_run_time"])
+        return real(*args, **kwargs)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(cli, "WorkerPool", spy)
+    monkeypatch.setattr(WorkerPool, "run", lambda self: True)
+
+    assert run(capsys, "worker", "--registry", "worker_app:registry")[0] == 0
+    code, _, err = run(
+        capsys, "worker", "--registry", "worker_app:registry", "--max-run-time", "3600"
+    )
+
+    assert code == 0, err
+    assert seen == [None, timedelta(hours=1)]
+
+
 @pytest.mark.parametrize(
     "option",
     [
@@ -1166,6 +1190,15 @@ def test_worker_rejects_a_registry_it_cannot_load(
         ["--visibility-timeout", "nan"],
         ["--visibility-timeout", "inf"],
         ["--visibility-timeout", "1e30"],
+        ["--max-run-time", "0"],
+        ["--max-run-time", "-5"],
+        ["--max-run-time", "nan"],
+        ["--max-run-time", "inf"],
+        ["--max-run-time", "soon"],
+        ["--max-run-time", "1e30"],
+        # Shorter than the default visibility timeout (300 s), and than one given.
+        ["--max-run-time", "299"],
+        ["--visibility-timeout", "60", "--max-run-time", "59"],
         ["--shutdown-timeout", "-1"],
         ["--shutdown-timeout", "nan"],
         ["--shutdown-timeout", "inf"],

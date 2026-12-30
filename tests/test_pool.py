@@ -495,6 +495,8 @@ def test_the_reaper_log_does_not_claim_a_queue(caplog: pytest.LogCaptureFixture)
         {"heartbeat_interval": float("nan")},
         {"heartbeat_interval": float("inf")},
         {"heartbeat_interval": 60.0, "visibility_timeout": timedelta(seconds=60)},
+        {"max_run_time": timedelta(0)},
+        {"max_run_time": timedelta(seconds=59), "visibility_timeout": timedelta(seconds=60)},
     ],
 )
 def test_invalid_settings_are_rejected(kwargs: dict[str, object]) -> None:
