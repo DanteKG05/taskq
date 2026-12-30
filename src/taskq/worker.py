@@ -164,9 +164,9 @@ class Worker:
     default a handler that hangs forever keeps its claim forever. `max_run_time`
     (a `timedelta`, at least `visibility_timeout`; default None, no limit) stops
     the extending once a handler has run that long: its claim then runs out and
-    the job is reaped and retried like any other, while the stuck handler is not
-    interrupted and its result is refused (D048). Handlers should still bound
-    their own run time.
+    the job may be reaped and retried like any other, while the stuck handler is
+    not interrupted and its result is refused if the job has been reaped by the
+    time it returns (D048). Handlers should still bound their own run time.
 
     `backoff` is the retry policy for a failed job whose task did not register
     its own (`TaskRegistry.register(..., backoff=)`), including a job whose task

@@ -1177,6 +1177,16 @@ def test_worker_passes_max_run_time_to_the_pool(
     assert seen == [None, timedelta(hours=1)]
 
 
+def test_worker_names_the_setting_when_the_limit_is_below_the_visibility_timeout(
+    capsys: pytest.CaptureFixture[str], memory_backend: InMemoryBackend
+) -> None:
+    code, _, err = run(
+        capsys, "worker", "--registry", "worker_app:registry", "--max-run-time", "10"
+    )
+    assert code == 2
+    assert err.startswith("error: max_run_time must be at least the visibility timeout")
+
+
 @pytest.mark.parametrize(
     "option",
     [

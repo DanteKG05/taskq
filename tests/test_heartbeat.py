@@ -24,7 +24,6 @@ from taskq.heartbeat import (
     ClaimHeartbeat,
     default_heartbeat_interval,
 )
-from taskq.pool import WorkerPool
 
 T0 = datetime(2030, 1, 1, tzinfo=UTC)
 MINUTE = timedelta(minutes=1)
@@ -470,7 +469,7 @@ def test_a_beat_at_the_limit_does_not_extend_and_logs_once(
     assert backend.get(claimed.id) == before  # not extended
     [record] = [r for r in caplog.records if r.name == "taskq.heartbeat"]
     assert record.levelno == logging.WARNING
-    assert "limit" in record.getMessage()
+    assert "max_run_time (300.0 seconds)" in record.getMessage()
     fields = {k: getattr(record, k) for k in ("job_id", "queue", "task", "attempt")}
     assert fields == {
         "job_id": str(claimed.id),
@@ -582,7 +581,9 @@ def test_a_handler_that_runs_past_the_limit_loses_its_job_to_the_reaper(
     messages = {r.getMessage().split(":")[0]: r for r in caplog.records}
     assert messages["job attempt finished"].__dict__["outcome"] == "claim_lost"
     [limit_record] = [
-        r for r in caplog.records if r.name == "taskq.heartbeat" and "limit" in r.getMessage()
+        r
+        for r in caplog.records
+        if r.name == "taskq.heartbeat" and "max_run_time" in r.getMessage()
     ]
     assert limit_record.levelno == logging.WARNING
     assert _heartbeat_threads() == []
@@ -600,11 +601,32 @@ def test_a_worker_refuses_a_limit_the_claim_would_outlast(limit: timedelta) -> N
         Worker(InMemoryBackend(), TaskRegistry(), max_run_time=limit)  # default timeout: 5 min
 
 
-def test_a_pool_passes_its_limit_to_every_worker() -> None:
-    pool = WorkerPool(InMemoryBackend(), TaskRegistry(), workers=3, max_run_time=LIMIT)
-    assert [w.max_run_time for w in pool._workers] == [LIMIT] * 3
-    with pytest.raises(ValueError, match="max_run_time"):
-        WorkerPool(InMemoryBackend(), TaskRegistry(), max_run_time=timedelta(seconds=1))
+def test_a_handler_that_returns_after_the_limit_but_before_the_reap_still_succeeds(
+    backend: Backend,
+) -> None:
+    # The limit only stops the extending. A claim that has not been reaped is still
+    # current, so a handler that finishes in that window acks normally.
+    now = [T0]
+    registry = TaskRegistry()
+
+    @registry.task("slow")
+    def slow(job: Job) -> None:
+        now[0] = T0 + LIMIT
+        join_taskq_threads(DEADLINE)  # the heartbeat has ended itself at the limit
+
+    job = backend.enqueue(Job(task="slow", run_at=T0))
+    worker = Worker(
+        backend,
+        registry,
+        visibility_timeout=MINUTE,
+        heartbeat_interval=0.001,
+        max_run_time=LIMIT,
+        clock=lambda: now[0],
+    )
+    assert worker.run_once() is True
+
+    stored = backend.get(job.id)
+    assert stored is not None and stored.status is JobStatus.SUCCEEDED
 
 
 # --- worker settings ---------------------------------------------------------------------

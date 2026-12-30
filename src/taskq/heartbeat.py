@@ -87,12 +87,16 @@ class ClaimHeartbeat:
     With `max_run_time` the heartbeat stops extending once the `with` block has
     run that long by `clock`, counted from `__enter__`, which is when the handler
     starts, a moment after the claim. The first beat at or after the limit logs
-    one WARNING, sets `run_time_exceeded`, and ends the thread without extending.
-    The claim then runs out and is reaped like any other (D013): the handler is
-    not interrupted (a thread cannot be stopped safely), and its `ack`/`fail` is
-    refused as a lost claim. The limit is checked at beats, so the claim ends
-    between about `max_run_time` and `max_run_time + visibility_timeout` after
-    the handler started (D048).
+    one WARNING (once per heartbeat thread: the thread ends there), sets
+    `run_time_exceeded`, and does not extend. The claim then runs out and the job
+    may be reaped like any other (D013). The handler is not interrupted (a
+    thread cannot be stopped safely); if the claim has been reaped by the time
+    it returns, its `ack`/`fail` is refused as a lost claim, and if not, it
+    succeeds. The limit is checked at beats, so the claim ends between about
+    `max_run_time` and `max_run_time + visibility_timeout` after the handler
+    started (D048). The limit is checked before the extend, so a claim that was
+    already lost to the reaper is reported as `run_time_exceeded`, not as
+    `claim_lost`, once the limit has passed: the two flags are not exclusive.
     """
 
     def __init__(
@@ -109,8 +113,10 @@ class ClaimHeartbeat:
         require_max_run_time(max_run_time, visibility_timeout)
         self.claim_lost = False
         self.run_time_exceeded = False
+        #: When the limit is reached, set on entering the block; None for no limit.
+        self._deadline: datetime | None = None
         self._max_run_time = max_run_time
-        self._started: datetime | None = None
+        self._limit_seconds = None if max_run_time is None else max_run_time.total_seconds()
         self._backend = backend
         self._job = job
         self._interval = interval
@@ -123,7 +129,7 @@ class ClaimHeartbeat:
 
     def __enter__(self) -> ClaimHeartbeat:
         if self._max_run_time is not None:
-            self._started = self._clock()
+            self._deadline = self._clock() + self._max_run_time
         self._thread.start()
         return self
 
@@ -152,16 +158,12 @@ class ClaimHeartbeat:
         }
         try:
             now = self._clock()
-            if (
-                self._max_run_time is not None
-                and self._started is not None
-                and now - self._started >= self._max_run_time
-            ):
+            if self._deadline is not None and now >= self._deadline:
                 self.run_time_exceeded = True
                 logger.warning(
-                    "handler has run for %s, the limit; its claim is no longer extended and "
-                    "the job will be reaped when the claim runs out",
-                    self._max_run_time,
+                    "handler has run for max_run_time (%s seconds); its claim is no longer "
+                    "extended, so the job may be reaped when the claim runs out",
+                    self._limit_seconds,
                     extra=extra,
                 )
                 return False
