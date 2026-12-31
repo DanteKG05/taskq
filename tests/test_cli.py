@@ -47,7 +47,11 @@ from taskq.ratelimit import MAX_BURST
 # Rates and bursts argparse refuses; a burst of 2**31 it accepts and `RateLimit` refuses (below).
 RATES_REFUSED = ["0", "0.0", "-1", "nan", "inf", "-inf", "1e999", "1e-999", "abc", "", "1_0", " 5",
                  "5 ", "\uff15", "1,5", "0x10", "+5"]  # fmt: skip
-BURSTS_REFUSED = ["0", "-1", "1.5", "many", "", "1_0", " 5", "\uff15", "1e2", str(2**63)]
+BURSTS_REFUSED = [
+    *["0", "-1", "1.5", "many", "", "1_0", " 5", "\uff15", "1e2"],
+    str(2**63),
+    "9" * 5000,
+]
 # Priorities argparse refuses: not plain decimal integers, or outside Job's 32-bit range.
 PRIORITIES_REFUSED = [
     *["many", "", "1.5", "1e2", "1_0", " 5", "5 ", "5\n", "\uff15", "+5", "0x10", "-"],
@@ -111,6 +115,7 @@ def run_json(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
         ["dead", "--limit", "0"],
         ["dead", "--limit", "-1"],
         ["dead", "--limit", str(2**63)],  # more than Postgres accepts as a LIMIT
+        ["dead", "--limit", "9" * 5000],  # more digits than int() converts
         ["redrive"],
         ["redrive", "not-a-uuid"],
         ["redrive", str(uuid.uuid4()), "extra"],

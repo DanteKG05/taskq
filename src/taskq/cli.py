@@ -564,7 +564,11 @@ def _non_negative_seconds(text: str) -> float:
 
 
 def _bounded_int(text: str, low: int, high: int) -> int:
-    """Parse a decimal integer in `[low, high]` for an argparse `type=`; the error says why not."""
+    """Parse a plain decimal integer in `[low, high]` for an argparse `type=`.
+
+    Stricter than `int()` on purpose: a leading `-` is accepted here and left to the range check, so
+    `-3` for `--limit` reports a range error, not a syntax error.
+    """
     # int() alone would also take "1_000", " 5 " and non-ASCII digits.
     if not re.fullmatch(r"-?[0-9]+", text):
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer")
