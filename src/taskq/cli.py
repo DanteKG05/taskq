@@ -563,8 +563,12 @@ def _non_negative_seconds(text: str) -> float:
     return value
 
 
-def _positive_int(text: str) -> int:
-    """argparse `type=` for an integer >= 1 that Postgres accepts as a LIMIT."""
+def _bounded_int(text: str, low: int, high: int) -> int:
+    """Parse a plain decimal integer in `[low, high]` for an argparse `type=`.
+
+    Stricter than `int()` on purpose: a leading `-` is accepted here and left to the range check, so
+    `-3` for `--limit` reports a range error, not a syntax error.
+    """
     # int() alone would also take "1_000", " 5 " and non-ASCII digits.
     if not re.fullmatch(r"-?[0-9]+", text):
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer")
@@ -572,9 +576,14 @@ def _positive_int(text: str) -> int:
         value = int(text)
     except ValueError:  # more digits than int() converts
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
-    if not 1 <= value <= _MAX_LIMIT:
-        raise argparse.ArgumentTypeError(f"{text!r} must be between 1 and {_MAX_LIMIT}")
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError(f"{text!r} must be between {low} and {high}")
     return value
+
+
+def _positive_int(text: str) -> int:
+    """argparse `type=` for an integer >= 1 that Postgres accepts as a LIMIT."""
+    return _bounded_int(text, 1, _MAX_LIMIT)
 
 
 def _port(text: str) -> int:
@@ -590,18 +599,7 @@ def _port(text: str) -> int:
 
 def _priority(text: str) -> int:
     """argparse `type=` for a `Job.priority`: an integer in `Job`'s range, negative allowed."""
-    # Like _positive_int: int() alone would also take "1_000", " 5 " and non-ASCII digits.
-    if not re.fullmatch(r"-?[0-9]+", text):
-        raise argparse.ArgumentTypeError(f"{text!r} is not an integer")
-    try:
-        value = int(text)
-    except ValueError:  # more digits than int() converts
-        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
-    if not MIN_PRIORITY <= value <= MAX_PRIORITY:
-        raise argparse.ArgumentTypeError(
-            f"{text!r} must be between {MIN_PRIORITY} and {MAX_PRIORITY}"
-        )
-    return value
+    return _bounded_int(text, MIN_PRIORITY, MAX_PRIORITY)
 
 
 def _positive_rate(text: str) -> float:
