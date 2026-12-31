@@ -887,3 +887,19 @@ Short, append-only log of design choices. Each entry: context, decision, alterna
 - A hung handler's job comes back after at most about `max_run_time + visibility_timeout`, while the worker thread running it does not. A task that hangs every time is therefore claimed again and can strand one worker thread per attempt, up to `max_attempts` threads, before the job goes dead: the limit protects the job and the queue's progress, not the pool. A pool whose handlers all hang runs out of threads however the limit is set; the limit protects the jobs, and handlers should still bound their own run time (timeouts on network calls). Restarting the process is what returns the threads.
 - The retried job runs while the first handler may still be running, so at-least-once (D002) applies in full: tasks must be idempotent, as D002 already says.
 - *Tests.* `ClaimHeartbeat` on both backends with an injected clock: a beat before the limit extends, a beat at the limit does not and logs once, no limit means no end, the limit counts from entering the block, the thread ends itself at the limit and never extends again, a handler that returns before the reap still acks, and the limit is validated against the timeout; a `Worker` whose handler runs past the limit loses its job to the reaper and its ack is refused; `Worker` and `WorkerPool` settings; and the command-line option, valid and invalid. (PR #136)
+
+---
+
+## D049: One bounded-integer parser for `--limit`, `--burst` and `--priority`
+
+**Context:** #112, raised in review of PR #111. `_positive_int` (`--limit`, `--burst`) and `_priority` (`enqueue --priority`) in `src/taskq/cli.py` repeated the same body: a decimal-only regular expression, `int()` guarded for a number with more digits than it converts, and a range check. D037 and D019 describe the rule once for both, so the code should have one copy of it too.
+**Decision:**
+- `_bounded_int(text, low, high)` holds the rule (`-?[0-9]+`, then `int()`, then `low <= value <= high`); `_positive_int` is `_bounded_int(text, 1, _MAX_LIMIT)` and `_priority` is `_bounded_int(text, MIN_PRIORITY, MAX_PRIORITY)`. Behaviour and messages do not change: the existing tests of `--limit`, `--burst` and `--priority` pin them.
+- `--max-attempts` stays a plain `type=int`, as D037 says, so it still also takes `1_0` and a padded ` 5`. Moving it to the shared parser would be a change in what the command accepts, and needs its own entry.
+- D037's list of tests omitted one: `test_a_reused_idempotency_key_returns_the_stored_priority` (`tests/test_cli.py`) covers its last sentence, a reused key returning the stored job with its stored priority. The log is append-only, so it is named here. `PRIORITIES_REFUSED` also holds a negative over-long number now, so both signs of the digit-count guard are tested.
+
+**Alternatives:**
+- *Pass `name` or a message into `_bounded_int`:* the messages already name the value and the range, and argparse adds the option name; nothing needs it.
+- *Fold `_port` in:* it uses plain `int()` and so accepts `1_0`; it is a different rule and out of scope here.
+
+**Consequences:** A later change to what the integer options accept (a new form, a different error) is made in one place. No new dependency, no change visible to a caller. (PR #139)

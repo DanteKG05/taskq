@@ -54,6 +54,7 @@ PRIORITIES_REFUSED = [
     str(MAX_PRIORITY + 1),
     str(MIN_PRIORITY - 1),
     "9" * 5000,
+    "-" + "9" * 5000,
 ]
 
 
