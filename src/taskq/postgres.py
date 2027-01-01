@@ -352,16 +352,37 @@ _INSERT_LIMIT = """
 
 _DELETE_LIMIT = "DELETE FROM taskq_rate_limits WHERE queue = %s"
 
+# `set_config`, because SET takes no bound parameter; the value is in milliseconds.
+_SET_STATEMENT_TIMEOUT = "SELECT set_config('statement_timeout', %s, false)"
+
+# Seconds `PostgresBackend.ping` allows to connect and, separately, to run its query (D050).
+DEFAULT_PING_TIMEOUT = 3
+# An hour is far beyond any probe, and keeps `timeout * 1000` (tcp_user_timeout, in ms)
+# inside the 32-bit integer libpq reads.
+MAX_PING_TIMEOUT = 3600
+
 
 class PostgresBackend:
     """Backend that stores jobs in Postgres.
 
     `conninfo` is a libpq connection string or URL, e.g.
-    `postgresql://user:pass@localhost:5432/app`.
+    `postgresql://user:pass@localhost:5432/app`. `ping_timeout` is the number of
+    seconds `ping` allows for connecting and for its query (D050); an integer
+    from 1 to `MAX_PING_TIMEOUT`, because libpq reads `connect_timeout` as a whole
+    number of seconds and takes a fraction for 0, which means no limit.
     """
 
-    def __init__(self, conninfo: str) -> None:
+    def __init__(self, conninfo: str, *, ping_timeout: int = DEFAULT_PING_TIMEOUT) -> None:
+        if (
+            not isinstance(ping_timeout, int)
+            or isinstance(ping_timeout, bool)
+            or not 1 <= ping_timeout <= MAX_PING_TIMEOUT
+        ):
+            raise ValueError(
+                f"ping_timeout must be a whole number of seconds from 1 to {MAX_PING_TIMEOUT}"
+            )
         self._conninfo = conninfo
+        self._ping_timeout = ping_timeout
 
     def enqueue(self, job: Job, *, conn: psycopg.Connection[Any] | None = None) -> Job:
         """Insert `job` and return it, or return the job that already has its key.
@@ -702,6 +723,35 @@ class PostgresBackend:
         # An aggregate without GROUP BY always returns one row: NULL for no due job.
         assert row is not None
         return None if row[0] is None else _due_age(row[0], now)
+
+    def ping(self) -> None:
+        """See `Backend.ping`: connect, authenticate and run `SELECT 1`, or raise.
+
+        Raises a `psycopg.Error` (`OperationalError` for a database that cannot be
+        reached or refuses the login). Uses a connection of its own, as every
+        operation does (D007), so it also notices a problem that opening one would
+        hit. Each stage is bounded: `connect_timeout` covers opening the
+        connection and authenticating (libpq never waits less than 2 s for it),
+        `tcp_user_timeout` ends a connection whose packets are no longer acknowledged,
+        and `statement_timeout` ends a query the server accepted but does not
+        answer. A hung database therefore holds the caller for at most about
+        `max(2, ping_timeout)` seconds to connect plus `ping_timeout` for the query,
+        never for the operating system's TCP timeouts (D050). libpq applies the connect
+        limit to each host address separately, so a `conninfo` with several hosts, or a
+        name that resolves to several addresses, can take that many times longer to give
+        up. These settings are passed next to `conninfo`, not inside its `options`, so the
+        caller's own `options` (a `search_path`, say) are kept; a `connect_timeout` inside
+        `conninfo` is replaced by `ping_timeout`.
+        """
+        timeout = self._ping_timeout
+        with psycopg.connect(
+            self._conninfo,
+            autocommit=True,
+            connect_timeout=timeout,
+            tcp_user_timeout=timeout * 1000,
+        ) as conn:
+            conn.execute(_SET_STATEMENT_TIMEOUT, (str(timeout * 1000),))
+            conn.execute("SELECT 1")
 
     @staticmethod
     def _claim_lost_error(

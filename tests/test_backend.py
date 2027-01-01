@@ -2643,3 +2643,53 @@ def test_require_storable_queue_names_the_queue_and_passes_none() -> None:
     require_storable_queue("ok")
     with pytest.raises(ValueError, match="queue must not contain NUL"):
         require_storable_queue("\x00")
+
+
+def test_ping_returns_none_and_changes_nothing(backend: Backend) -> None:
+    """A readiness probe reads no job and writes none (D050), however often it runs."""
+    job = backend.enqueue(Job(task="t", queue="mail"))
+    before = (backend.stats(), backend.get(job.id))
+    assert [backend.ping() for _ in range(3)] == [None, None, None]
+    assert (backend.stats(), backend.get(job.id)) == before
+
+
+def test_ping_works_on_an_empty_backend_and_leaves_the_job_claimable(backend: Backend) -> None:
+    backend.ping()
+    job = backend.enqueue(Job(task="t"))
+    backend.ping()
+    claimed = backend.claim()
+    assert claimed is not None and (claimed.id, claimed.attempts) == (job.id, 1)
+    backend.ping()  # also while a job is running
+    assert backend.get(job.id) == claimed
+
+
+def test_ping_from_many_threads_at_once_is_safe_next_to_claims(backend: Backend) -> None:
+    jobs = [backend.enqueue(Job(task="t")) for _ in range(40)]
+    claimed: list[uuid.UUID] = []
+    errors: list[BaseException] = []
+    start = threading.Barrier(8)
+
+    def pinger() -> None:
+        try:
+            start.wait(10)
+            for _ in range(25):
+                backend.ping()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def claimer() -> None:
+        try:
+            start.wait(10)
+            while (job := backend.claim()) is not None:
+                claimed.append(job.id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=pinger) for _ in range(6)]
+    threads += [threading.Thread(target=claimer) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert errors == []
+    assert sorted(claimed) == sorted(job.id for job in jobs)  # each job exactly once
