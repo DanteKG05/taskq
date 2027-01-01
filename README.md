@@ -521,9 +521,9 @@ The two probes answer different questions, so an orchestrator can treat them dif
 - `GET /healthz` is **liveness**: the process is up and serving. It never asks the database, so a database outage does not fail it and a supervisor does not restart healthy processes for it. It needs no token.
 - `GET /readyz` is **readiness**: the backend can be reached, so route traffic here or hold it back. It asks `backend.ping()` on every request: with `PostgresBackend`, a new connection (login included) and `SELECT 1`. It checks that the database answers, not that the tables exist or that workers are running.
 
-A hung database cannot hold the probe for long: connecting, and the query, are each limited to `ping_timeout` seconds (`PostgresBackend(url, ping_timeout=3)`, a whole number from 1 to 3600; libpq never waits less than 2 s to connect), so `/readyz` gives up after about 6 s with the default, and a connection whose packets are no longer acknowledged is dropped at once by the same limit. libpq applies the connect limit to each host address, so a connection string naming several hosts waits that long for each. While it waits, the request holds one of the server's worker threads, so keep the probe interval above that time. `/healthz` stays 200 meanwhile, also if every worker thread is busy.
+A hung database cannot hold the probe for long: connecting (login included) and the query are each limited to `ping_timeout` seconds (`PostgresBackend(url, ping_timeout=3)`, a whole number from 1 to 3600; libpq never waits less than 2 s to connect), also for a server that logs in and then stops answering. With the default, `/readyz` gives up after about 6 s, and a connection string naming several hosts waits that long to connect to each. While it waits, the request holds one of the server's worker threads, so keep the probe interval above that time and the probe's own timeout above the bound (`max(2, ping_timeout) + ping_timeout`). `/healthz` stays 200 meanwhile, also if every worker thread is busy.
 
-`/readyz` needs the bearer token like every route except `/healthz`: without it, anyone who can reach the port could open a database connection per request and learn when the database is down. Send the token from the probe, for example in Kubernetes:
+`/readyz` needs the bearer token like every route except `/healthz`: without it, anyone who can reach the port could open a database connection per request and learn when the database is down. Send the token from the probe, for example in Kubernetes (`httpHeaders` takes a literal value, not a reference to a Secret, so generate the manifest from your secret store rather than committing the token):
 
 ```yaml
 readinessProbe:
@@ -534,7 +534,7 @@ readinessProbe:
       - name: Authorization
         value: Bearer <the token>
   periodSeconds: 10
-  timeoutSeconds: 8
+  timeoutSeconds: 8   # above the 6 s bound of the default ping_timeout=3
 livenessProbe:
   httpGet: {path: /healthz, port: 8000}
 ```
