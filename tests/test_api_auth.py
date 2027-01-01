@@ -143,6 +143,7 @@ def test_every_route_the_app_has_requires_the_token_except_healthz() -> None:
         for method in methods
     ]
     assert ("GET", "/healthz") in operations
+    assert ("GET", "/readyz") in operations
     assert any(path.startswith("/jobs/") for _, path in operations)
     assert ("GET", "/jobs/dead") in operations
     assert any(path.endswith("/redrive") for _, path in operations)

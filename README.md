@@ -13,7 +13,7 @@ A durable background job queue for Python, backed by Postgres. Think a small, re
 - **M4, idempotency keys:** enqueuing a job with a key its queue already has returns the existing job instead of adding a duplicate.
 - **M4, dead letters:** `list_dead()` shows the jobs that ran out of attempts, newest first, and `redrive()` sends one back to the queue with a fresh set of attempts; `redrive_dead()` does the same for up to `limit` of them in one step.
 - **M5, command line:** `python -m taskq enqueue` and `python -m taskq get` enqueue a job and look one up from a shell, printing it as JSON; `dead` lists the dead jobs, `redrive` sends one back to the queue and `redrive-dead` sends up to `--limit` of them back in one step; `stats` counts jobs by status, in total, for one queue or for each queue; `rate-limit set`, `show` and `clear` manage a queue's rate limit.
-- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check, and job lookup, enqueue, listing of dead jobs, re-drive (one job or up to `limit` at once) and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
+- **M5, HTTP API:** `taskq.api.create_app(backend, token=...)` is a FastAPI app with a health check and a readiness check, and job lookup, enqueue, listing of dead jobs, re-drive (one job or up to `limit` at once) and a queue's rate limit behind a bearer token (see [HTTP API](#http-api)).
 - **M6, rate limits:** `set_rate_limit(queue, RateLimit(rate, burst))` caps how fast `claim` hands out a queue's jobs, in both backends, workers wait for the next token instead of polling past it, and `python -m taskq rate-limit` and `PUT /queues/{queue}/rate-limit` set, show and clear a limit without code (see [Rate limits](#rate-limits)).
 - **M7, job counts for Prometheus:** the admin API's `GET /metrics` serves how many jobs each queue has in each status in the Prometheus text format, counted at most every ten seconds (see [Metrics for Prometheus](#metrics-for-prometheus)).
 - **M7, how long the oldest due job has waited:** `python -m taskq stats` prints it as `oldest_due_age_seconds`, and `GET /metrics` serves it as `taskq_oldest_due_age_seconds{queue}`, the number to alert on (see [Queue statistics](#queue-statistics)).
@@ -45,7 +45,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.backend` | `Backend` protocol, `ClaimResult`, `ClaimLostError`, `NotDeadError`, `oldest_due_ages` (the age of each queue's oldest due job, 0 where none is due), `InMemoryBackend` reference impl. Every method that takes a queue name without a `Job` raises `ValueError` for one Postgres cannot store ([D044](DECISIONS.md)) |
 | `taskq.migrate` | Applies the SQL migrations in `taskq/migrations/` (jobs table, claim and reap indexes, idempotency-key and dead-letter indexes, priorities, rate-limit buckets) |
 | `taskq.cli` | `python -m taskq`: `enqueue`, `get`, `dead`, `redrive` and `redrive-dead` commands, printing jobs as JSON (`taskq.job.job_to_dict`), `stats` (in total, for one queue or for each queue), `rate-limit set`, `show` and `clear`, and `worker`, which runs a pool until SIGINT or SIGTERM |
-| `taskq.postgres` | `PostgresBackend`: enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, extend a running claim, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
+| `taskq.postgres` | `PostgresBackend`: `ping` for a readiness probe, enqueue (optionally in the caller's transaction, optionally idempotent), get, claim with `SKIP LOCKED`, ack and fail, extend a running claim, reap expired claims, list and re-drive dead jobs (one at a time or in bulk), per-queue rate limits, job counts per queue and status, age of the oldest due job |
 | `taskq.retry` | `Backoff`: exponential backoff with full jitter and a cap, for the delay before a failed job is retried |
 | `taskq.registry` | `TaskRegistry`: maps task names to handler functions, and optionally to a retry `Backoff` |
 | `taskq.ratelimit` | `RateLimit` and the token-bucket arithmetic (`refill`, `try_take`, `advance`, `change_limit`, `token_due_at`) for per-queue rate limits: pure functions that both backends call from `claim` and `set_rate_limit`; `rate_limit_to_dict`, the JSON shape the command line and the API share |
@@ -55,7 +55,7 @@ A claim lasts for its visibility timeout (5 minutes by default). If the job is n
 | `taskq.metrics_server` | `MetricsServer`: serves an `AttemptMetrics` at `GET /metrics` from a thread, on the standard library's HTTP server; what `python -m taskq worker --metrics-port` starts |
 | `taskq.prometheus` | Prometheus text exposition: `MetricFamily`, `Sample`, `render` (with the format's escaping), and `attempt_families`, which turns an `AttemptMetrics` snapshot into `taskq_attempts_total` and `taskq_attempt_duration_seconds`, `job_families`, which turns `Backend.stats()` into `taskq_jobs`, and `oldest_due_age_families`, which turns `taskq.backend.oldest_due_ages` into `taskq_oldest_due_age_seconds` |
 | `taskq.pool` | `WorkerPool`: N workers on threads, a reaper thread that calls `reap()` periodically, and graceful shutdown |
-| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health check, job lookup and enqueue, list and re-drive dead jobs (one at a time or in bulk), set, show and clear a queue's rate limit, job counts and the age of each queue's oldest due job at `GET /metrics`, with bearer-token authentication |
+| `taskq.api` | HTTP admin API (FastAPI, optional `api` extra): health and readiness checks, job lookup and enqueue, list and re-drive dead jobs (one at a time or in bulk), set, show and clear a queue's rate limit, job counts and the age of each queue's oldest due job at `GET /metrics`, with bearer-token authentication |
 
 Every backend must pass the same contract tests in `tests/test_backend.py`. Design reasoning lives in [DECISIONS.md](DECISIONS.md).
 
@@ -66,7 +66,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M2: Worker pool + task registry + graceful shutdown
 - [x] M3: Retries with exponential backoff + jitter; visibility timeout / stuck-job reaper; claim heartbeats for long handlers (#35), a limit on how long a claim is extended (#134)
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
-- [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115)
+- [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115; a readiness check, `GET /readyz`, in #120)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
 - [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, the attempt metrics from a worker, `--metrics-port`, #96, and the age of the oldest due job in `stats` and `GET /metrics`, #103, are done; the monitoring guide is still open)
 
@@ -463,6 +463,7 @@ Then, in another shell, set `TASKQ_API_TOKEN` to the printed value and:
 
 ```bash
 curl http://127.0.0.1:8000/healthz       # {"status":"ok"}, no token needed
+curl -H "Authorization: Bearer $TASKQ_API_TOKEN" http://127.0.0.1:8000/readyz   # {"status":"ready"}
 curl -H "Authorization: Bearer $TASKQ_API_TOKEN" \
     http://127.0.0.1:8000/jobs/3f0c8e1a-6d5b-4c58-9a57-1f2d0f6f7a10
 curl -H "Authorization: Bearer $TASKQ_API_TOKEN" -H "Content-Type: application/json" \
@@ -479,6 +480,7 @@ curl -H "Authorization: Bearer $TASKQ_API_TOKEN" http://127.0.0.1:8000/metrics
 | Request | Response |
 |---|---|
 | `GET /healthz` | 200 `{"status": "ok"}`. The process is serving requests; the database is not checked. |
+| `GET /readyz` | 200 `{"status": "ready"}` if the backend can be reached, 503 `{"status": "unavailable"}` if not (the cause is in the server's log, not in the response). Needs the token; see [Health and readiness](#health-and-readiness). |
 | `GET /jobs/{id}` | 200 with the job, the same fields as `python -m taskq get`; 404 `{"detail": "no job <id>"}` if there is none; 422 if the id is not a UUID. |
 | `POST /jobs` | 201 with the job it added; 200 with the stored job, and nothing added, if the queue already has one with that `idempotency_key`; 422 if the body is not a valid job. |
 | `GET /jobs/dead` | 200 with a JSON array of the dead jobs, newest first (`[]` if none), each the same fields as `python -m taskq get`. Optional `?queue=` (one queue; leave it out for every queue, an empty value names the queue `""`) and `?limit=` (1 to 1000, default 100); 422 for anything else. |
@@ -511,6 +513,33 @@ Values are not converted (`"3"` is not 3), unknown fields are refused, and no st
 A client that may retry a request (after a timeout, for example) should send an `idempotency_key`: without one, every request adds a job. taskq does not check that a worker has a handler for `task`, and does not limit the size of a body; set that limit in the server or proxy in front of it.
 
 If the backend fails (for example the database is down), the response is a 500 and the cause is in the server's log. The OpenAPI schema is at `/openapi.json` (it needs the token too, and does not describe the authentication); the interactive docs pages are turned off.
+
+### Health and readiness
+
+The two probes answer different questions, so an orchestrator can treat them differently ([D050](DECISIONS.md)):
+
+- `GET /healthz` is **liveness**: the process is up and serving. It never asks the database, so a database outage does not fail it and a supervisor does not restart healthy processes for it. It needs no token.
+- `GET /readyz` is **readiness**: the backend can be reached, so route traffic here or hold it back. It asks `backend.ping()` on every request: with `PostgresBackend`, a new connection (login included) and `SELECT 1`. It checks that the database answers, not that the tables exist or that workers are running.
+
+A hung database cannot hold the probe for long: connecting (login included) and the query are each limited to `ping_timeout` seconds (`PostgresBackend(url, ping_timeout=3)`, a whole number from 1 to 3600; libpq never waits less than 2 s to connect), also for a server that logs in and then stops answering. With the default, `/readyz` gives up after about 6 s, and a connection string naming several hosts waits that long to connect to each. Name resolution is not bounded by libpq; give `hostaddr` in the connection string if your DNS can hang. While it waits, the request holds one of the server's worker threads, so keep the probe interval above that time and the probe's own timeout above the bound (`max(2, ping_timeout) + ping_timeout`). `/healthz` stays 200 meanwhile, also if every worker thread is busy.
+
+`/readyz` needs the bearer token like every route except `/healthz`: without it, anyone who can reach the port could open a database connection per request and learn when the database is down. Send the token from the probe, for example in Kubernetes (`httpHeaders` takes a literal value, not a reference to a Secret, so generate the manifest from your secret store rather than committing the token):
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 8000
+    httpHeaders:
+      - name: Authorization
+        value: Bearer <the token>
+  periodSeconds: 10
+  timeoutSeconds: 8   # above the 6 s bound of the default ping_timeout=3
+livenessProbe:
+  httpGet: {path: /healthz, port: 8000}
+```
+
+A probe that cannot send a header can use `/healthz` alone, or `allow_unauthenticated=True` behind a proxy that authenticates (which then also exposes `/readyz` to whoever passes the proxy). From Python, `backend.ping()` returns `None` if the storage can be reached and raises (`psycopg.OperationalError` on Postgres) if not; `InMemoryBackend.ping()` does nothing.
 
 ### Metrics for Prometheus
 

@@ -28,11 +28,14 @@ job's expiry out so a long handler is not reaped (D047).
 from __future__ import annotations
 
 import logging
+import selectors
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import psycopg
+from psycopg import pq
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -352,16 +355,33 @@ _INSERT_LIMIT = """
 
 _DELETE_LIMIT = "DELETE FROM taskq_rate_limits WHERE queue = %s"
 
+# Seconds `PostgresBackend.ping` allows to connect and, separately, to run its query (D050).
+DEFAULT_PING_TIMEOUT = 3
+# An hour is far beyond any probe; libpq reads `connect_timeout` as a whole number of seconds.
+MAX_PING_TIMEOUT = 3600
+
 
 class PostgresBackend:
     """Backend that stores jobs in Postgres.
 
     `conninfo` is a libpq connection string or URL, e.g.
-    `postgresql://user:pass@localhost:5432/app`.
+    `postgresql://user:pass@localhost:5432/app`. `ping_timeout` is the number of
+    seconds `ping` allows for connecting and for its query (D050); an integer
+    from 1 to `MAX_PING_TIMEOUT`, because libpq reads `connect_timeout` as a whole
+    number of seconds and takes a fraction for 0, which means no limit.
     """
 
-    def __init__(self, conninfo: str) -> None:
+    def __init__(self, conninfo: str, *, ping_timeout: int = DEFAULT_PING_TIMEOUT) -> None:
+        if (
+            not isinstance(ping_timeout, int)
+            or isinstance(ping_timeout, bool)
+            or not 1 <= ping_timeout <= MAX_PING_TIMEOUT
+        ):
+            raise ValueError(
+                f"ping_timeout must be a whole number of seconds from 1 to {MAX_PING_TIMEOUT}"
+            )
         self._conninfo = conninfo
+        self._ping_timeout = ping_timeout
 
     def enqueue(self, job: Job, *, conn: psycopg.Connection[Any] | None = None) -> Job:
         """Insert `job` and return it, or return the job that already has its key.
@@ -702,6 +722,51 @@ class PostgresBackend:
         # An aggregate without GROUP BY always returns one row: NULL for no due job.
         assert row is not None
         return None if row[0] is None else _due_age(row[0], now)
+
+    def ping(self) -> None:
+        """See `Backend.ping`: connect, authenticate and run `SELECT 1`, or raise.
+
+        Raises a `psycopg.Error` (`OperationalError` for a database that cannot be
+        reached, refuses the login or does not answer in time). Uses a connection of
+        its own, as every operation does (D007). Both stages are bounded by
+        `ping_timeout`, on the client, so a server that has stopped answering cannot
+        hold the caller: libpq's `connect_timeout` covers connecting and logging in
+        (it never waits less than 2 s, and applies to each host address separately),
+        and the query is sent without blocking and given up on after `ping_timeout`
+        seconds. So a hung database holds the caller for at most about
+        `max(2, ping_timeout) + ping_timeout` seconds for one host address (D050),
+        not counting name resolution, which libpq does not bound (use `hostaddr`).
+        Nothing is set on the server or in the caller's `options`; a `connect_timeout`
+        inside `conninfo` is replaced by `ping_timeout`.
+        """
+        timeout = self._ping_timeout
+        conn = psycopg.connect(self._conninfo, autocommit=True, connect_timeout=timeout)
+        try:
+            deadline = time.monotonic() + timeout
+            pgconn = conn.pgconn
+            pgconn.send_query(b"SELECT 1")
+            # A selector, not `select.select`, which refuses a descriptor numbered 1024 or
+            # more: a busy process would then report a healthy database as unavailable.
+            with selectors.DefaultSelector() as selector:
+                selector.register(pgconn.socket, selectors.EVENT_READ)
+                while pgconn.is_busy():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise psycopg.OperationalError(
+                            f"the database accepted the connection but did not answer "
+                            f"SELECT 1 within {timeout} s"
+                        )
+                    pgconn.consume_input()
+            result = pgconn.get_result()
+            if result is None or result.status != pq.ExecStatus.TUPLES_OK:
+                detail = b"" if result is None else result.error_message
+                raise psycopg.OperationalError(
+                    "SELECT 1 failed: " + detail.decode("utf-8", "replace").strip()
+                )
+        finally:
+            # Not `with conn:`, whose exit would try a ROLLBACK on the connection that a
+            # query is still running on, and wait for the answer that is not coming.
+            conn.close()
 
     @staticmethod
     def _claim_lost_error(

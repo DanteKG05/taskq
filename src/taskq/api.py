@@ -1,6 +1,8 @@
 """Admin HTTP API: `create_app(backend, token=...)` returns a FastAPI app (D022-D024).
 
     GET /healthz        200 {"status": "ok"}: the process is serving requests
+    GET /readyz         200 {"status": "ready"} if the backend can be reached, 503
+                        {"status": "unavailable"} if not (D050); needs the token
     GET /jobs/{job_id}  the job as `job_to_dict`; 404 if there is no such job,
                         422 if `job_id` is not a UUID
     GET /jobs/dead      the dead jobs, newest first, as an array of `job_to_dict`
@@ -43,6 +45,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import math
 import re
 import threading
@@ -78,6 +81,8 @@ from taskq.job import (
 )
 from taskq.prometheus import CONTENT_TYPE, job_families, oldest_due_age_families, render
 from taskq.ratelimit import MAX_BURST, RateLimit, rate_limit_to_dict
+
+logger = logging.getLogger(__name__)
 
 # How deeply objects and arrays may nest in a payload, counting the payload itself.
 # Storing a job and sending it back both recurse over the payload, so without a
@@ -271,6 +276,23 @@ def create_app(
 
     # The job routes are plain `def`, so FastAPI runs them on a worker thread:
     # backend calls block.
+
+    # Readiness, as opposed to `/healthz`'s liveness (D050): it does ask the backend, so it
+    # can say the database is down. Behind the token like every route but `/healthz`. The
+    # answer never includes the exception: a connection string may be in its text. It goes
+    # to the log instead. A hung database holds this thread for `Backend.ping`'s bounded
+    # time, not longer.
+    @app.get(
+        "/readyz",
+        responses={503: {"description": "The backend cannot be reached"}},
+    )
+    def readyz() -> JSONResponse:
+        try:
+            backend.ping()
+        except Exception:
+            logger.warning("readiness check failed: the backend cannot be reached", exc_info=True)
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return JSONResponse({"status": "ready"})
 
     # Declared before `/jobs/{job_id}`: routes match in order, and that one would
     # take "dead" for a job id and answer 422. An empty `?queue=` names the queue

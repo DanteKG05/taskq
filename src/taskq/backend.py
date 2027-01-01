@@ -330,6 +330,17 @@ class Backend(Protocol):
 
     def get(self, job_id: uuid.UUID) -> Job | None: ...
 
+    def ping(self) -> None:
+        """Return if the backend's storage can be reached; raise any `Exception` if it cannot.
+
+        A cheap liveness check of the storage for a readiness probe (the admin
+        API's `GET /readyz`, D050): it reads or writes no job and changes nothing.
+        It must not wait longer than a bounded time on an unresponsive store, so
+        that a probe cannot hold a caller's thread for long (`PostgresBackend`
+        gives up after `ping_timeout` seconds).
+        """
+        ...
+
 
 def oldest_due_ages(
     backend: Backend, queues: Iterable[str], now: datetime | None = None
@@ -623,6 +634,9 @@ class InMemoryBackend:
         with self._lock:
             job = self._jobs.get(job_id)
             return None if job is None else dataclasses.replace(job)
+
+    def ping(self) -> None:
+        """Memory is always reachable, so there is nothing to check."""
 
     def _newest_dead(self, queue: str | None, limit: int) -> list[Job]:
         """The stored DEAD jobs in `list_dead`'s order. Hold the lock."""

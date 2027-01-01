@@ -166,6 +166,7 @@ def test_the_api_has_these_operations_and_no_others(memory_client: TestClient) -
         "/jobs/{job_id}/redrive": ["post"],
         "/metrics": ["get"],
         "/queues/{queue}/rate-limit": ["delete", "get", "put"],
+        "/readyz": ["get"],
     }
     assert memory_client.delete(f"/jobs/{uuid.uuid4()}").status_code == 405
 

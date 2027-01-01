@@ -21,11 +21,18 @@ runs (D043).
 Rate limits: the bucket table refuses limits RateLimit refuses, claims on a limited
 queue wait on the bucket row and other queues do not, and a claim that hands out no
 job leaves the bucket's row untouched (D026).
+Ping: fails, within a bounded time, for a database that is not there, that does not
+exist, that accepts a connection and never answers, or that logs in and then stops
+answering; leaves the caller's connection string alone (D050).
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import resource
+import socket
+import struct
 import threading
 import time
 import uuid
@@ -1091,3 +1098,181 @@ def test_a_queue_name_longer_than_job_allows_still_reads_back_and_runs(
     assert postgres_backend.stats(queue)[queue][JobStatus.DEAD] == 1
     redriven = postgres_backend.redrive(job_id)
     assert (redriven.queue, redriven.status) == (queue, JobStatus.QUEUED)
+
+
+def _unused_port() -> int:
+    """A local TCP port nothing listens on (bound, then released)."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_ping_succeeds_against_a_reachable_database(postgres_backend: PostgresBackend) -> None:
+    assert postgres_backend.ping() is None
+
+
+def test_ping_raises_for_a_port_nothing_listens_on() -> None:
+    backend = PostgresBackend(f"host=127.0.0.1 port={_unused_port()} dbname=x user=x")
+    with pytest.raises(psycopg.OperationalError):
+        backend.ping()
+
+
+def test_ping_raises_for_a_database_that_does_not_exist(database_url: str) -> None:
+    """Connecting and logging in count, not only a TCP handshake."""
+    backend = PostgresBackend(
+        make_conninfo(database_url, dbname=f"taskq_absent_{uuid.uuid4().hex}")
+    )
+    with pytest.raises(psycopg.OperationalError):
+        backend.ping()
+
+
+def test_ping_gives_up_on_a_server_that_accepts_a_connection_and_never_answers() -> None:
+    """The bound that keeps a hung database from holding a probe's thread (D050).
+
+    The kernel completes the TCP handshake for a listening socket that never calls
+    accept(), so libpq connects and then waits for a reply that does not come. libpq
+    rounds a `connect_timeout` below 2 s up to 2 s, so this takes about two seconds.
+    """
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        port = silent.getsockname()[1]
+        backend = PostgresBackend(f"host=127.0.0.1 port={port} dbname=x user=x", ping_timeout=1)
+        started = time.monotonic()
+        with pytest.raises(psycopg.OperationalError, match=r"(?i)timeout"):
+            backend.ping()
+        elapsed = time.monotonic() - started
+    assert elapsed < 10  # generous: the limit is about 2 s, and no limit would wait for ever
+
+
+@pytest.mark.parametrize("bad", [0, -1, 3601, True, False, 1.5, 2.0, "3", None])
+def test_ping_timeout_must_be_a_whole_number_of_seconds_from_1_to_3600(bad: Any) -> None:
+    """libpq reads `connect_timeout=0.5` as 0, which means no limit at all: refuse it."""
+    with pytest.raises(ValueError, match="ping_timeout"):
+        PostgresBackend("dbname=x", ping_timeout=bad)
+
+
+@pytest.mark.parametrize("ok", [1, 3, 3600])
+def test_ping_timeout_accepts_the_ends_of_its_range(ok: int) -> None:
+    PostgresBackend("dbname=x", ping_timeout=ok)
+
+
+def _serve_login_then(
+    listener: socket.socket, behaviour: str, done: threading.Event
+) -> threading.Thread:
+    """A fake Postgres that completes the login and then goes quiet or hangs up.
+
+    It reads the startup packet, answers AuthenticationOk, BackendKeyData and
+    ReadyForQuery (so libpq reports a finished connection), reads the client's next
+    message (the query), and then either stays silent until `done` is set
+    (`"silent"`) or closes the connection (`"close"`). The kernel acknowledges
+    everything the client sends, so no TCP-level timeout can notice the silence: only
+    a deadline in the client can.
+    """
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            (length,) = struct.unpack("!I", conn.recv(4))
+            remaining = length - 4
+            while remaining > 0:
+                remaining -= len(conn.recv(remaining))
+            conn.sendall(b"R" + struct.pack("!II", 8, 0))  # AuthenticationOk
+            conn.sendall(b"K" + struct.pack("!III", 12, 1, 2))  # BackendKeyData
+            conn.sendall(b"Z" + struct.pack("!I", 5) + b"I")  # ReadyForQuery, idle
+            conn.recv(1024)  # the query
+            if behaviour == "silent":
+                done.wait(30)  # bounded, so a failing run cannot hang the suite
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_ping_gives_up_on_a_server_that_logs_in_and_then_stops_answering() -> None:
+    """The query stage has its own deadline (D050).
+
+    `connect_timeout` ends only while connecting, and a server-side `statement_timeout`
+    is never applied by a server that has stopped reading. The connection is finished
+    at once, so this takes about `ping_timeout` seconds, not libpq's 2 s minimum for
+    connecting.
+    """
+    done = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = _serve_login_then(listener, "silent", done)
+        backend = PostgresBackend(
+            f"host=127.0.0.1 port={port} dbname=x user=x sslmode=disable", ping_timeout=1
+        )
+        started = time.monotonic()
+        try:
+            with pytest.raises(psycopg.OperationalError, match=r"did not answer"):
+                backend.ping()
+            elapsed = time.monotonic() - started
+        finally:
+            done.set()
+            thread.join(10)
+    assert 1 <= elapsed < 10  # not earlier than the deadline, and far from waiting for ever
+
+
+def test_ping_raises_for_a_server_that_hangs_up_after_the_login() -> None:
+    done = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = _serve_login_then(listener, "close", done)
+        backend = PostgresBackend(
+            f"host=127.0.0.1 port={port} dbname=x user=x sslmode=disable", ping_timeout=5
+        )
+        started = time.monotonic()
+        with pytest.raises(psycopg.OperationalError):
+            backend.ping()
+        thread.join(10)
+    assert time.monotonic() - started < 4  # the closed connection is noticed, not waited out
+
+
+def test_ping_leaves_the_callers_conninfo_alone_and_closes_its_connection(
+    monkeypatch: pytest.MonkeyPatch, jobs_conninfo: str
+) -> None:
+    """Only `connect_timeout` is added, so a caller's `options` (a search_path) survive."""
+    connects: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    opened: list[psycopg.Connection[Any]] = []
+    real_connect = psycopg.connect
+
+    def connect(*args: Any, **kwargs: Any) -> psycopg.Connection[Any]:
+        connects.append((args, kwargs))
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(postgres.psycopg, "connect", connect)
+    assert "options" in conninfo_to_dict(jobs_conninfo)  # the fixture sets a search_path
+    PostgresBackend(jobs_conninfo, ping_timeout=7).ping()
+
+    assert connects == [((jobs_conninfo,), {"autocommit": True, "connect_timeout": 7})]
+    assert [conn.closed for conn in opened] == [True]
+
+
+def test_ping_works_in_a_process_with_more_than_1024_open_descriptors(
+    postgres_backend: PostgresBackend,
+) -> None:
+    """`select.select` raises ValueError for such a descriptor: /readyz would say 503."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 1200
+    if hard != resource.RLIM_INFINITY and hard < wanted + 100:
+        pytest.skip("the hard limit on open files is too low")
+    if soft != resource.RLIM_INFINITY and soft < wanted + 100:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted + 100, hard))
+    held: list[int] = []
+    try:
+        while len(held) < wanted:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        assert held[-1] > 1024  # so the connection's own descriptor is too
+        assert postgres_backend.ping() is None
+    finally:
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
