@@ -28,7 +28,7 @@ job's expiry out so a long handler is not reaped (D047).
 from __future__ import annotations
 
 import logging
-import select
+import selectors
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -734,7 +734,8 @@ class PostgresBackend:
         (it never waits less than 2 s, and applies to each host address separately),
         and the query is sent without blocking and given up on after `ping_timeout`
         seconds. So a hung database holds the caller for at most about
-        `max(2, ping_timeout) + ping_timeout` seconds for one host address (D050).
+        `max(2, ping_timeout) + ping_timeout` seconds for one host address (D050),
+        not counting name resolution, which libpq does not bound (use `hostaddr`).
         Nothing is set on the server or in the caller's `options`; a `connect_timeout`
         inside `conninfo` is replaced by `ping_timeout`.
         """
@@ -744,14 +745,18 @@ class PostgresBackend:
             deadline = time.monotonic() + timeout
             pgconn = conn.pgconn
             pgconn.send_query(b"SELECT 1")
-            while pgconn.is_busy():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([pgconn.socket], [], [], remaining)[0]:
-                    raise psycopg.OperationalError(
-                        f"the database accepted the connection but did not answer SELECT 1 "
-                        f"within {timeout} s"
-                    )
-                pgconn.consume_input()
+            # A selector, not `select.select`, which refuses a descriptor numbered 1024 or
+            # more: a busy process would then report a healthy database as unavailable.
+            with selectors.DefaultSelector() as selector:
+                selector.register(pgconn.socket, selectors.EVENT_READ)
+                while pgconn.is_busy():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise psycopg.OperationalError(
+                            f"the database accepted the connection but did not answer "
+                            f"SELECT 1 within {timeout} s"
+                        )
+                    pgconn.consume_input()
             result = pgconn.get_result()
             if result is None or result.status != pq.ExecStatus.TUPLES_OK:
                 detail = b"" if result is None else result.error_message

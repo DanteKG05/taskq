@@ -29,6 +29,8 @@ answering; leaves the caller's connection string alone (D050).
 from __future__ import annotations
 
 import logging
+import os
+import resource
 import socket
 import struct
 import threading
@@ -1252,3 +1254,25 @@ def test_ping_leaves_the_callers_conninfo_alone_and_closes_its_connection(
 
     assert connects == [((jobs_conninfo,), {"autocommit": True, "connect_timeout": 7})]
     assert [conn.closed for conn in opened] == [True]
+
+
+def test_ping_works_in_a_process_with_more_than_1024_open_descriptors(
+    postgres_backend: PostgresBackend,
+) -> None:
+    """`select.select` raises ValueError for such a descriptor: /readyz would say 503."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 1200
+    if hard != resource.RLIM_INFINITY and hard < wanted + 100:
+        pytest.skip("the hard limit on open files is too low")
+    if soft != resource.RLIM_INFINITY and soft < wanted + 100:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted + 100, hard))
+    held: list[int] = []
+    try:
+        while len(held) < wanted:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        assert held[-1] > 1024  # so the connection's own descriptor is too
+        assert postgres_backend.ping() is None
+    finally:
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
