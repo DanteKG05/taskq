@@ -68,7 +68,7 @@ Every backend must pass the same contract tests in `tests/test_backend.py`. Desi
 - [x] M4: Dead-letter inspection and re-drive (#30); idempotency keys (#37); bulk re-drive from Python (#45)
 - [x] M5: Admin HTTP API (FastAPI) + CLI (`enqueue` and `get` done in #39; `dead` and `redrive` in #42; read-only API in #63; authentication in #65; enqueue in #66; dead jobs and re-drive in #67; rate limits in the CLI and the API in #79; queue statistics in the CLI in #55; `enqueue --priority` in #59; `stats --by-queue` in #90; bulk re-drive in the CLI and the API in #115)
 - [x] M6: Per-queue rate limiting and priorities (priorities done in #58; token-bucket arithmetic in `taskq.ratelimit` done in #61; enforced in `claim` in #60; setting a limit from the command line and the API in #79; workers that wait for the next token in #78)
-- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, the attempt metrics from a worker, `--metrics-port`, #96, and the age of the oldest due job in `stats` and `GET /metrics`, #103, are done; the monitoring guide is still open)
+- [ ] M7: Prometheus metrics, structured logging, load-test benchmarks (job counts per queue and status, `Backend.stats`, done in #43; how long the oldest due job has waited, `Backend.oldest_due_age`, in #81; a throughput benchmark, see [Benchmarks](#benchmarks), in #44, and one for a `WorkerPool`, in #109; an observer the worker reports each attempt to, see [Observing attempts](#observing-attempts), in #48; `AttemptMetrics`, an in-process counter for it, in #56; structured logs from `python -m taskq worker`, see [Command line](#command-line), in #91; rendering them in the Prometheus text format, `taskq.prometheus`, in #99; serving job counts at `GET /metrics`, #95, the attempt metrics from a worker, `--metrics-port`, #96, and the age of the oldest due job in `stats` and `GET /metrics`, #103, are done; the monitoring guide is still open)
 
 ## Usage (so far)
 
@@ -584,6 +584,24 @@ Each thread claims and acks in one loop, so both of those jobs/s figures are the
 Connecting is most of the cost. With `--workers 1` a claim took 12 ms (p50) and opening a connection alone took 8 ms: `PostgresBackend` connects for every operation. Measuring what a pool would save is [#21](https://github.com/DanteKG05/taskq/issues/21).
 
 In the 4-worker run, a claim on a queue with 200,000 jobs of priority 10 due tomorrow and 10 due jobs of priority 0 read 1,210 shared buffers to find its job and took 5.4 ms in the database, against 5 buffers and 0.06 ms when all the jobs have one priority.
+
+### Worker pool
+
+```bash
+export DATABASE_URL=postgresql://taskq:taskq@localhost:5432/taskq
+python benchmarks/pool_throughput.py --jobs 3000 --workers 4
+```
+
+`throughput.py` drives the backend from bare threads. `pool_throughput.py` runs the same due jobs through a `WorkerPool` with a handler that does nothing, and through `throughput.py`'s claim-and-ack loop with the same number of threads, so the cost of the worker layer (handler dispatch, the claim heartbeat, `ack`, the attempt observer, the reaper thread) shows next to the raw figure ([D051](DECISIONS.md)). It prints one JSON object (`drain_seconds` and `jobs_per_second` for the pool, the same two under `raw_loop`, and `relative_to_raw_loop`), works in scratch schemas like `throughput.py`, stops the pool by its own `stop()` once every job has been reported, and exits 1 unless every job succeeded after exactly one claim.
+
+Three runs with `--jobs 3000 --workers 4`, on a 2-vCPU Intel Xeon (2.1 GHz) cloud VM with Postgres 16.16 on the same machine, over TCP with trust authentication (no password exchange, so connecting is cheaper than in the table above):
+
+| | drain time | jobs/s |
+|---|---|---|
+| `WorkerPool`, 4 workers | 15.0 to 15.3 s | 197 to 200 |
+| claim and ack loop, 4 threads | 14.7 to 14.9 s | 202 to 204 |
+
+The pool was 2 to 3% slower than the loop in each run (`relative_to_raw_loop` 0.97 to 0.98). Both are limited by the connection every claim and ack opens (D007), and the worker layer adds little that this setup can show. The raw loop runs first in each invocation, so caches could favour the pool a little, and the pool's clock includes starting its threads: with few jobs that start-up is visible (`--jobs 400` gave 0.91 in one run), so compare ratios only from runs of a few thousand jobs. A handler that does real work, a log handler, or a pool of connections (#21) would change the proportions; the figures are indicative for one small machine, not capacity.
 
 ## Development
 

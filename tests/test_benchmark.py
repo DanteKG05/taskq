@@ -13,30 +13,11 @@ from pathlib import Path
 import psycopg
 import pytest
 import throughput
+from pg_env import existing_schemas
 
 from taskq import ClaimLostError, Job, PostgresBackend
 
 SCRIPT = Path(__file__).parent.parent / "benchmarks" / "throughput.py"
-
-
-@pytest.fixture
-def created_schemas(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Names of the scratch schemas this test creates, and no one else's."""
-    names: list[str] = []
-    new_name = throughput._scratch_name
-
-    def recording() -> str:
-        names.append(new_name())
-        return names[-1]
-
-    monkeypatch.setattr(throughput, "_scratch_name", recording)
-    return names
-
-
-def _existing(database_url: str, schemas: list[str]) -> list[str]:
-    with psycopg.connect(database_url, autocommit=True) as conn:
-        query = "SELECT nspname FROM pg_namespace WHERE nspname = ANY(%s)"
-        return [name for (name,) in conn.execute(query, (schemas,))]
 
 
 def test_run_benchmark_measures_every_operation(
@@ -59,7 +40,7 @@ def test_run_benchmark_measures_every_operation(
         > 2 * priority["one_priority"]["search_buffers"]
     )
     assert len(created_schemas) == 2
-    assert _existing(database_url, created_schemas) == []
+    assert existing_schemas(database_url, created_schemas) == []
 
 
 def test_script_prints_one_json_object(database_url: str) -> None:
@@ -109,7 +90,7 @@ def test_main_fails_and_cleans_up_when_jobs_do_not_succeed(
     assert out == ""
     assert message in err
     assert len(created_schemas) == 1
-    assert _existing(database_url, created_schemas) == []
+    assert existing_schemas(database_url, created_schemas) == []
 
 
 def test_an_error_in_one_thread_stops_the_others(
@@ -149,7 +130,7 @@ def test_nothing_is_written_if_the_connection_ignores_search_path(
     with pytest.raises(throughput.BenchmarkError, match="ignored search_path"):
         throughput.run_benchmark(database_url, jobs=1, workers=1, future_jobs=0)
 
-    assert _existing(database_url, created_schemas) == []
+    assert existing_schemas(database_url, created_schemas) == []
 
 
 def test_a_job_claimed_twice_fails_the_check() -> None:

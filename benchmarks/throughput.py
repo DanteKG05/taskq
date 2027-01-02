@@ -79,13 +79,10 @@ def run_benchmark(
     job was not claimed exactly once and left SUCCEEDED.
     """
     with _scratch_schema(database_url) as conninfo:
-        with psycopg.connect(conninfo, autocommit=True) as conn:
-            row = conn.execute("SHOW server_version").fetchone()
-        assert row is not None
         result: dict[str, Any] = {
             "jobs": jobs,
             "workers": workers,
-            "postgres_version": row[0],
+            "postgres_version": _server_version(conninfo),
             "connect": _percentiles(_time_connects(conninfo)),
             **_measure_throughput(conninfo, jobs, workers),
         }
@@ -94,6 +91,15 @@ def run_benchmark(
         with _scratch_schema(database_url) as conninfo:
             result["priority_claim"] = _measure_priority_claim(conninfo, future_jobs)
     return result
+
+
+def _server_version(conninfo: str) -> str:
+    """The server's `server_version`, as reported in the result."""
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        row = conn.execute("SHOW server_version").fetchone()
+    if row is None:
+        raise BenchmarkError("the server did not report its version")
+    return str(row[0])
 
 
 @contextmanager

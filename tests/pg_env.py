@@ -88,3 +88,10 @@ def fresh_schema(database_url: str) -> Iterator[str]:
     finally:
         with psycopg.connect(database_url, autocommit=True) as admin:
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def existing_schemas(database_url: str, schemas: list[str]) -> list[str]:
+    """The names among `schemas` that exist in the database (were scratch schemas dropped?)."""
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        query = "SELECT nspname FROM pg_namespace WHERE nspname = ANY(%s)"
+        return [name for (name,) in conn.execute(query, (schemas,))]
