@@ -12,6 +12,7 @@ from collections.abc import Iterator
 
 import psycopg
 import pytest
+import throughput
 from pg_env import database_url_or_skip, fresh_schema
 
 from taskq import Backend, InMemoryBackend, PostgresBackend
@@ -50,3 +51,17 @@ def backend(request: pytest.FixtureRequest) -> Iterator[Backend]:
         yield InMemoryBackend()
     else:
         yield request.getfixturevalue("postgres_backend")
+
+
+@pytest.fixture
+def created_schemas(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Names of the benchmark scratch schemas this test creates, and no one else's."""
+    names: list[str] = []
+    new_name = throughput._scratch_name
+
+    def recording() -> str:
+        names.append(new_name())
+        return names[-1]
+
+    monkeypatch.setattr(throughput, "_scratch_name", recording)
+    return names
