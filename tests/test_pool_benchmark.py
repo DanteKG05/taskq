@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from pg_env import existing_schemas
 
-from taskq import ClaimResult, Job, PostgresBackend
+from taskq import ClaimResult, Job, PostgresBackend, WorkerPool
 
 SCRIPT = Path(__file__).parent.parent / "benchmarks" / "pool_throughput.py"
 
@@ -67,13 +67,14 @@ def test_script_prints_one_json_object(database_url: str) -> None:
     }
 
 
+real_ack = PostgresBackend.ack
+
+
 def _ack_that_does_nothing_in_the_pool(backend: PostgresBackend, job: Job) -> None:
     # The raw loop's threads are not the pool's, so only the pool run is sabotaged.
+    # The pool names its worker threads "taskq-worker-N" (WorkerPool.run).
     if not threading.current_thread().name.startswith("taskq-worker"):
         real_ack(backend, job)
-
-
-real_ack = PostgresBackend.ack
 
 
 def test_main_fails_and_cleans_up_when_the_pool_leaves_jobs_unfinished(
@@ -117,6 +118,22 @@ def test_a_pool_that_dies_fails_the_run_instead_of_hanging(
     assert "connection lost" in capsys.readouterr().err
     assert existing_schemas(database_url, created_schemas) == []
     assert _live_taskq_threads() == []
+
+
+def test_a_pool_that_gives_up_on_running_jobs_fails_the_run(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    created_schemas: list[str],
+) -> None:
+    # run() returns False when jobs were still running at its shutdown timeout.
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setattr(WorkerPool, "run", lambda self: False)
+
+    assert pool_throughput.main(["--jobs", "5", "--workers", "2"]) == 1
+
+    assert "shutdown timeout" in capsys.readouterr().err
+    assert existing_schemas(database_url, created_schemas) == []
 
 
 def test_main_needs_a_database_url(

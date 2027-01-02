@@ -30,6 +30,7 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -50,9 +51,7 @@ def run_benchmark(database_url: str, *, jobs: int, workers: int) -> dict[str, An
     # The raw loop goes first. Each run starts on a fresh schema and a new connection
     # per operation (D007), so neither one inherits the other's table or caches.
     with throughput._scratch_schema(database_url) as conninfo:
-        with psycopg.connect(conninfo, autocommit=True) as conn:
-            row = conn.execute("SHOW server_version").fetchone()
-        assert row is not None
+        version = throughput._server_version(conninfo)
         raw_seconds = _drain_raw_loop(conninfo, jobs, workers)
     with throughput._scratch_schema(database_url) as conninfo:
         pool_seconds = _drain_pool(conninfo, jobs, workers)
@@ -61,7 +60,7 @@ def run_benchmark(database_url: str, *, jobs: int, workers: int) -> dict[str, An
     return {
         "jobs": jobs,
         "workers": workers,
-        "postgres_version": row[0],
+        "postgres_version": version,
         **pool,
         "raw_loop": raw,
         "relative_to_raw_loop": round(pool["jobs_per_second"] / raw["jobs_per_second"], 2),
@@ -118,6 +117,14 @@ class _Reports:
                 self.drained.set()
 
 
+@dataclass
+class _PoolRun:
+    """How `WorkerPool.run()` ended, for the thread that waited for it."""
+
+    stopped_cleanly: bool = False
+    error: BaseException | None = None
+
+
 def _no_op(job: Job) -> None:
     pass
 
@@ -135,13 +142,13 @@ def _drain_pool(conninfo: str, jobs: int, workers: int) -> float:
         workers=workers,
         observer=reports,
     )
-    outcome: dict[str, Any] = {}
+    outcome = _PoolRun()
 
     def run_pool() -> None:
         try:
-            outcome["stopped_cleanly"] = pool.run()
+            outcome.stopped_cleanly = pool.run()
         except BaseException as exc:
-            outcome["error"] = exc
+            outcome.error = exc
         finally:
             # If the pool died, `drained` must not be waited on for ever.
             reports.drained.set()
@@ -155,9 +162,9 @@ def _drain_pool(conninfo: str, jobs: int, workers: int) -> float:
         # The pool's own shutdown, also on Ctrl-C in the waiting thread.
         pool.stop()
         thread.join()
-    if "error" in outcome:
-        raise outcome["error"]
-    if not outcome.get("stopped_cleanly"):
+    if outcome.error is not None:
+        raise outcome.error
+    if not outcome.stopped_cleanly:
         raise BenchmarkError("the pool was still running jobs when its shutdown timeout ended")
     throughput._verify(conninfo, enqueued, reports.claimed)
     return reports.finished_at - started

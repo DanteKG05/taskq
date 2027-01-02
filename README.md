@@ -601,7 +601,7 @@ Three runs with `--jobs 3000 --workers 4`, on a 2-vCPU Intel Xeon (2.1 GHz) clou
 | `WorkerPool`, 4 workers | 15.0 to 15.3 s | 197 to 200 |
 | claim and ack loop, 4 threads | 14.7 to 14.9 s | 202 to 204 |
 
-The pool was 2 to 3% slower than the loop in each run (`relative_to_raw_loop` 0.97 to 0.98). Both are limited by the connection every claim and ack opens (D007), and the worker layer adds little next to that. A handler that does real work, a log handler, or a pool of connections (#21) would change the proportions; the figures are indicative for one small machine, not capacity.
+The pool was 2 to 3% slower than the loop in each run (`relative_to_raw_loop` 0.97 to 0.98). Both are limited by the connection every claim and ack opens (D007), and the worker layer adds little that this setup can show. The raw loop runs first in each invocation, so caches could favour the pool a little, and the pool's clock includes starting its threads: with few jobs that start-up is visible (`--jobs 400` gave 0.91 in one run), so compare ratios only from runs of a few thousand jobs. A handler that does real work, a log handler, or a pool of connections (#21) would change the proportions; the figures are indicative for one small machine, not capacity.
 
 ## Development
 
